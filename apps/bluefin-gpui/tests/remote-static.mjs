@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { runNativeControl } from './remote-control-fixture.mjs'
 import { readFileSync, existsSync } from 'node:fs'
 import { extname, join, resolve } from 'node:path'
-import { brotliDecompressSync } from 'node:zlib'
+import { brotliDecompressSync, gunzipSync } from 'node:zlib'
 
 const { chromium } = createRequire(import.meta.url)('playwright')
 const live = process.argv[2] === '--live'
@@ -131,11 +131,6 @@ async function fresh(standalone = false, credentials = [], inheritedPrf = null) 
     if (live) return route.continue()
     const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(1)
     if (!existsSync(join(root, file))) return route.abort()
-    // Playwright route.fulfill supplies decoded bytes, as on the public edge.
-    if (file.endsWith('.br.bin')) return route.fulfill({
-      body: brotliDecompressSync(readFileSync(join(root, file))),
-      headers: {...headers, 'Content-Encoding': 'br'}, contentType: 'application/wasm'
-    })
     return route.fulfill({path: join(root, file), headers, contentType: mime[extname(file)] || 'application/octet-stream'})
   })
   await context.routeWebSocket(url => desktop || url.protocol !== 'wss:' || !relays.has(url.hostname), ws => {
@@ -222,7 +217,7 @@ async function fresh(standalone = false, credentials = [], inheritedPrf = null) 
   const assets = new Map()
   page.on('response', response => {
     const file = new URL(response.url()).pathname.split('/').pop()
-    if (['bluefin.wasm.br.bin', 'remote.js', 'bluefin_gpui.js'].includes(file)) assets.set(file, response)
+    if (['bluefin.wasm.br.bin', 'bluefin.wasm.bin', 'remote.js', 'bluefin_gpui.js'].includes(file)) assets.set(file, response)
   })
   if (standalone) {
     stage = 'retired standalone URL'
@@ -257,7 +252,7 @@ async function fresh(standalone = false, credentials = [], inheritedPrf = null) 
   }
   await page.locator('#gate').waitFor({state:'detached',timeout:90000})
   await page.locator('canvas').first().waitFor({state: 'visible', timeout: 90000})
-  for (const [name, file] of [['remote', 'remote.js'], ['bindings', 'bluefin_gpui.js'], ['wasm', 'bluefin.wasm.br.bin']]) {
+  for (const [name, file] of [['remote', 'remote.js'], ['bindings', 'bluefin_gpui.js'], ['wasm', assets.has('bluefin.wasm.bin') ? 'bluefin.wasm.bin' : 'bluefin.wasm.br.bin']]) {
     const response = assets.get(file)
     assert(response?.ok() && response.url().startsWith(origin+'/assets/'+build+'/'))
     const digest = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -277,7 +272,8 @@ async function fresh(standalone = false, credentials = [], inheritedPrf = null) 
     assert.match(hash, /^[a-f0-9]{64}$/)
     if (root) {
       const packaged = readFileSync(join(root, new URL(response.url()).pathname))
-      assert.equal(hash, digest(name === 'wasm' ? brotliDecompressSync(packaged) : packaged))
+      const decode = file.endsWith('.br.bin') ? brotliDecompressSync : gunzipSync
+      assert.equal(hash, digest(name === 'wasm' ? decode(packaged) : packaged))
     }
     const key = name+'Sha256'
     if (result[key]) assert.equal(hash, result[key])

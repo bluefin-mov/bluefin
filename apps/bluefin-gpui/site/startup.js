@@ -254,6 +254,25 @@ async function download(url, meta, signal, progress, reload) {
   return data
 }
 
+// Static hosting serves the compressed bytes as an opaque file. Pick the
+// supported representation before fetching, so a cold start needs one GET.
+// Bound the input as well as the output (receive) without a second file buffer.
+function brotliStream(size) {
+  const decoder = new DecompressionStream('brotli')
+  let remaining = size
+  const limit = new TransformStream({
+    transform(chunk, controller) {
+      remaining -= chunk.byteLength
+      if (remaining < 0) throw Error('Oversized Brotli file')
+      controller.enqueue(chunk)
+    },
+    flush() {
+      if (remaining !== 0) throw Error('Incomplete Brotli file')
+    }
+  })
+  return body => new Response(body.pipeThrough(limit).pipeThrough(decoder))
+}
+
 function readPlayer(manifest) {
   // Storage is optional. A broken cache must never prevent a network start.
   return timed(cached(manifest), 2500).catch(() => null)
@@ -290,13 +309,15 @@ async function binary(manifest, signal, progress, retry, local) {
     const abort = () => request.abort()
     signal.addEventListener('abort',abort,{once:true})
     try {
+      const decode = manifest.encoded.transport === 'static' ? brotliStream(manifest.encoded.size) : null
       const response = await timed(fetch(new URL(manifest.encoded.file,file), {
         credentials:'omit', mode:'same-origin', redirect:'error', signal:request.signal
       }),18000)
-      // Fetch decodes Content-Encoding before exposing bytes. Verify the raw
-      // module, and do not count expanded bytes as network throughput.
-      if (response.headers.get('Content-Encoding') !== 'br') throw Error('Missing encoding')
-      const bytes = await receive(response,manifest.unpacked,
+      // Older releases used HTTP content encoding and arrived decoded.
+      // In both cases authenticate the exact module before compiling it.
+      if (!response.ok || !response.body) throw Error('Missing player')
+      if (!decode && response.headers.get('Content-Encoding') !== 'br') throw Error('Missing encoding')
+      const bytes = await receive(decode ? decode(response.body) : response,manifest.unpacked,
         (used,total) => progress(used,total,undefined,0,true))
       if (!await trusted(bytes,{size:manifest.unpacked,digest:manifest.raw})) throw Error('Invalid module')
       signal.throwIfAborted()

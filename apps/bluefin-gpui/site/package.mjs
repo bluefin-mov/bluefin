@@ -73,7 +73,7 @@ const parts = blocks('player',compressed)
 // or a host without its encoding header uses the verified gzip download.
 const brotli = brotliCompressSync(wasm, {params:{[constants.BROTLI_PARAM_QUALITY]:11}})
 if (!brotliDecompressSync(brotli).equals(wasm)) throw Error('Brotli module mismatch')
-const encoded = brotli.length < compressed.length ? {file:'bluefin.wasm.br.bin',size:brotli.length,digest:sha(brotli)} : null
+const encoded = brotli.length < compressed.length ? {file:'bluefin.wasm.br.bin',size:brotli.length,digest:sha(brotli),transport:'static'} : null
 if (encoded) recovery.set(encoded.file,brotli)
 const bases = [process.env.BLUEFIN_PREVIOUS_WASM,
   ...(process.env.BLUEFIN_EARLIER_WASM || '').split(delimiter)].filter(Boolean)
@@ -142,7 +142,7 @@ copyFileSync('remote.html', join(stage, 'remote.html'))
 writeFileSync(join(stage, 'play.html'), readFileSync('site/play.html','utf8').replaceAll('BUILD_ID',id))
 writeFileSync(join(stage, '_headers'),readFileSync('site/_headers','utf8')
   .replace("style-src ", "script-src-elem 'self' https://js-cdn.music.apple.com '" + sha(arrival) + "'; style-src ") +
-  (encoded ? '\n/assets/' + id + '/' + encoded.file + '\n  Content-Encoding: br\n  Content-Type: application/wasm\n' : ''))
+  (encoded ? '\n/assets/' + id + '/' + encoded.file + '\n  Content-Type: application/octet-stream\n' : ''))
 writeFileSync(join(stage, 'manifest.webmanifest'), JSON.stringify({
   bluefin: {id, resources},
   id: '/', name: 'bluefin', short_name: 'bluefin', start_url: '/', scope: '/',

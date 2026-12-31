@@ -51,13 +51,13 @@ supports those personal features subject to the relevant server approvals.
 Packaging drops WebAssembly debug names and
 producer metadata and verifies the compressed player. Compare the byte
 counts of `bluefin.wasm.bin` and its decompressed module separately.
-The static release also offers a smaller HTTP Brotli representation. Its exact
-asset path carries the Content-Encoding header, and the client verifies the
-expanded size and raw module digest before compilation. A missing asset, missing
-header or rejected digest falls back to the gzip player. A matching incremental
-update or verified gzip recovery checkpoint takes priority. Expanded bytes are
-shown as preparation progress and do not inflate the reported download speed.
-The supplemental representation stays outside the portable desktop download.
+The static release offers opaque Brotli and gzip files. A browser with
+streaming Brotli support fetches the smaller representation, checks both
+byte counts and authenticates the expanded module before compilation. Other
+browsers fetch gzip directly. A rejected Brotli response falls back to checked
+gzip. A matching patch or verified gzip recovery checkpoint takes priority.
+Preparation progress excludes expanded bytes from the network speed calculation.
+The supplemental file stays outside the portable desktop download.
 
 A returning visitor can transfer ownership of the cached module into the warm
 compiler worker. If the worker fails after taking that buffer, startup reopens
@@ -628,8 +628,7 @@ chooses a different presentation mode.
 Upload the **contents** of the generated directory as Cloudflare Workers Static
 Assets. Use the custom domain `bluefin.mov`. The domain and scheme are part of
 the passkey identity. Local development is also allowed on localhost. Leave
-the admin feature disabled. The static files can run alone if the host serves
-the compressed player with exactly one Brotli encoding.
+the admin feature disabled. Serve both compressed player files as opaque static bytes.
 
 Run `node tests/remote-passkey.mjs` to check real browser PRF outputs with a
 disposable virtual authenticator. Test Remote from two clean profiles with `node tests/remote-static.mjs SITE`.
@@ -647,19 +646,18 @@ For Workers Static Assets, deploy `scripts/bluefin-edge/player.mjs` as the
 entry module with `site/availability.mjs` and `site/apple-music-token.mjs` under
 their respective filenames. Keep the existing `SCORES` binding and bind assets as
 `ASSETS`. Set `run_worker_first` to
-`["/assets/<build-id>/bluefin.wasm.br.bin", "/remote.html", "/catalog/apple-music/token", "/.well-known/apple-app-site-association"]` using the current build ID.
-The second route serves the inert return link for old Remote bookmarks.
-The third serves the MusicKit developer token only for configured origins.
-The fourth requires the verified JSON binding `BLUEFIN_REMOTE_WEB_CREDENTIALS`
+`["/remote.html", "/catalog/apple-music/token", "/.well-known/apple-app-site-association"]`.
+The first route serves the inert return link for old Remote bookmarks.
+The second serves the MusicKit developer token only for configured origins.
+The third requires the verified JSON binding `BLUEFIN_REMOTE_WEB_CREDENTIALS`
 from [the two signed Remote apps](../../bluefin-apple/native-remote/README.md#signed-device-qualification).
 Without it that path returns an uncached 404. Keep the file out of static assets,
 retain the existing HTTPS policy and confirm both the origin and Apple CDN.
 Check that a GET returns 200 without redirecting and run
 `node tests/remote-static.mjs --live --receiver` on the published build.
-Omit the static Content-Encoding rule for that backing object. The worker
-streams the precompressed bytes with manual encoding. Applying both rules
-can cause a second compression pass. Check that a browser fetch decodes
-to the expected Wasm hash after deployment.
+Leave the new player paths out of Worker-first routing. Retain any old
+version-specific routes while clients still use HTTP-encoded manifests.
+Verify the downloaded bytes and expanded Wasm hash after deployment.
 Versioned assets are immutable for a year. The root document and update
 manifest revalidate. Preserve player verification and partial updates.
 

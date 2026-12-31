@@ -17,8 +17,8 @@ const server=createServer((req,res)=>{
   if(path==='/startup.js') {res.setHeader('Content-Type','text/javascript');return res.end(readFileSync(new URL('../site/startup.js',import.meta.url),'utf8')+'\nexport {binary};')}
   if(path==='/bluefin_gpui.js'){res.setHeader('Content-Type','text/javascript');return res.end('export default ()=>{}')}
   if(path==='/bluefin.wasm.br.bin'){
-    if(fault!=='header')res.setHeader('Content-Encoding','br')
-    return res.end(fault==='corrupt'?brotliCompressSync(Buffer.alloc(raw.length)):br)
+    if(fault!=='header'&&!fault.startsWith('static'))res.setHeader('Content-Encoding','br')
+    return res.end(fault.endsWith('corrupt')?brotliCompressSync(Buffer.alloc(raw.length)):br)
   }
   if(path==='/bluefin.wasm.bin')return res.end(gzip)
   res.statusCode=404;res.end()
@@ -29,10 +29,27 @@ try {
   for(const [name,engine] of [['chromium',chromium],['webkit',webkit]].filter(([name])=>!process.env.ENGINE || process.env.ENGINE===name)) {
     const browser=await engine.launch()
     try {
-      for(const mode of ['','header','corrupt','worker']) {
+      for(const mode of ['','header','corrupt','worker','static','static-short','static-extra','static-corrupt','static-gzip-only']) {
         const context=await browser.newContext();const page=await context.newPage()
         fault=mode;seen=[];await page.goto(origin)
-        const result=await page.evaluate(async ({manifest,failWorker})=>{
+        const result=await page.evaluate(async ({manifest,mode})=>{
+          const failWorker=mode==='worker'
+          let native=false
+          if(mode.startsWith('static')) {
+            manifest.encoded.transport='static'
+            if(mode==='static-short')manifest.encoded.size++
+            if(mode==='static-extra')manifest.encoded.size--
+            if(mode==='static-gzip-only'){
+              const DS=DecompressionStream
+              globalThis.DecompressionStream=class extends DS {
+                constructor(format) {
+                  if(format==='brotli')throw new TypeError('unsupported')
+                  super(format)
+                }
+              }
+            }
+            try { new DecompressionStream('brotli');native=true } catch {}
+          }
           const {binary,warmPlayer}=await import('/startup.js')
           const hit=await binary(manifest,new AbortController().signal,()=>{},false)
           await new Promise(resolve=>setTimeout(resolve,100))
@@ -47,9 +64,11 @@ try {
             }
           }
           const warmed=await warmPlayer(manifest)
-          return {raw:hit.raw,size:hit.bytes.length,warmModule:warmed?.module instanceof WebAssembly.Module,warmSize:warmed?.bytes?.length}
-        },{manifest,failWorker:mode==='worker'})
-        const compressed=mode==='header'||mode==='corrupt'
+          return {native,raw:hit.raw,size:hit.bytes.length,warmModule:warmed?.module instanceof WebAssembly.Module,warmSize:warmed?.bytes?.length}
+        },{manifest,mode})
+        const compressed=mode.startsWith('static') ? mode!=='static'||!result.native : mode==='header'||mode==='corrupt'
+        if(mode.startsWith('static'))assert.equal(seen.includes('/bluefin.wasm.br.bin'),result.native)
+        if(mode==='static')assert.equal(seen.filter(url=>url.endsWith('.bin')).length,1)
         assert.equal(result.raw,!compressed);assert.equal(result.size,compressed?gzip.length:raw.length)
         assert(result.warmModule || result.warmSize===result.size,'worker fallback lost verified bytes')
         assert.equal(seen.includes('/bluefin.wasm.bin'),compressed)

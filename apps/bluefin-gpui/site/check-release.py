@@ -284,10 +284,11 @@ def verify_package(site, extra=()):
             raise ValueError("Brotli player mismatch") from exc
         require(decoded == module, "Brotli player mismatch")
         require(manifest["encoded"] == dict(file=encoded.name, size=encoded.stat().st_size,
-                                            digest=sri(encoded.read_bytes())), "Brotli player hash mismatch")
+                                            digest=sri(encoded.read_bytes()), transport="static"), "Brotli player hash mismatch")
         require(len(encoded.read_bytes()) < len(wasm), "Brotli player is not smaller")
-        require(f"/assets/{build}/bluefin.wasm.br.bin\n  Content-Encoding: br\n"
-                in (site / "_headers").read_text(), "Missing Brotli decoding header")
+        require(f"/assets/{build}/bluefin.wasm.br.bin\n  Content-Type: application/octet-stream\n"
+                in callback_headers and "content-encoding:" not in callback_headers.lower(),
+                "Brotli player must be a static binary")
     desktop = assets / "desktop.bin"
     require(desktop.is_file() == (f'href="/assets/{build}/desktop.bin"' in index),
             "Portable download availability mismatch")

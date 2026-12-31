@@ -2,7 +2,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { gunzipSync } from 'node:zlib'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 
@@ -42,14 +41,12 @@ try {
     const hash = await page.evaluate(async file => {
       const response = await fetch('/' + file, {cache:'no-store', credentials:'omit'})
       if (response.status !== 200) throw Error('Asset status ' + response.status)
-      if (file.endsWith('.br.bin') && response.headers.get('content-encoding') !== 'br')
-        throw Error('Brotli response is missing its encoding')
+      if (file.endsWith('.br.bin') && !response.headers.get('content-type')?.startsWith('application/octet-stream'))
+        throw Error('Expected a static Brotli binary')
       const digest = await crypto.subtle.digest('SHA-256', await response.arrayBuffer())
       return [...new Uint8Array(digest)].map(x => x.toString(16).padStart(2, '0')).join('')
     }, file)
-    const expected = file === brotli
-      ? gunzipSync(readFileSync(join(site, 'assets', id, 'bluefin.wasm.bin')))
-      : readFileSync(join(site, file))
+    const expected = readFileSync(join(site, file))
     assert.equal(hash, createHash('sha256').update(expected).digest('hex'), file)
   }
   const edition = await page.evaluate(async () => {

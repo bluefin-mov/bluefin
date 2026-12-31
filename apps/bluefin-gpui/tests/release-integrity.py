@@ -93,8 +93,8 @@ with tempfile.TemporaryDirectory() as temp:
             path.write_bytes(data)
             path = site / "_headers"
             data = path.read_bytes()
-            path.write_bytes(data.replace(b"Content-Encoding: br", b"Content-Encoding: gzip"))
-            reject("Missing Brotli decoding header")
+            path.write_bytes(data + b"\n/assets/*\n  Content-Encoding: br\n")
+            reject("Brotli player must be a static binary")
             path.write_bytes(data)
 
         path = site / "font-notices.txt"

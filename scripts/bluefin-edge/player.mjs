@@ -1,7 +1,6 @@
-// Deploy as the entry module with the existing availability.mjs module.
-// Route /remote.html, /catalog/apple-music/token and the current immutable .br.bin through
-// the Worker before assets. Do not apply the static host's Content-Encoding
-// rule to the backing object. Its bytes have already been compressed.
+// Serve new player files through static assets. The encoded response below
+// supports older manifests whose versioned routes still select this Worker.
+// Keep Remote, MusicKit and association handling as documented in site/README.md.
 import availability from './availability.mjs'
 import {appleMusicToken} from './apple-music-token.mjs'
 

@@ -16,7 +16,9 @@ All player files remain unchanged. Only the public manifest and game files
 get cross-origin read permission for other Bluefin clients.
 
 Publish the whole staging folder together with the corresponding header
-rules. Keep the existing Worker, bindings and single Brotli asset route.
+rules. Keep existing bindings and legacy version-specific Brotli routes.
+New static player downloads bypass the Worker. Follow the [hosting
+instructions](../../apps/bluefin-gpui/site/README.md#hosting).
 After publishing, verify all asset hashes, including the downloadable ZIP,
 then use **Games → My games → Add game source** with
 `https://bluefin.mov/games.json` in a fresh profile. Check the host prompt,
