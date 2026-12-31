@@ -542,9 +542,16 @@ try {
     await page.keyboard.press('Enter')
     await page.waitForTimeout(650)
     await capture('settings')
+    const settingsRoute = await page.evaluate(() => history.state)
     await page.touchscreen.tap(114,164)
     await accessTab.waitFor({timeout:7000})
+    await page.waitForFunction(previous => history.state !== previous, settingsRoute, {timeout:7000})
     await done.tap()
+    // Settings opens storage directly. Its parent Connect dialog is already
+    // hidden. Wait for the sheet and the asynchronous history.back() before
+    // clearing the profile, or that navigation can cancel the next reload.
+    await management.waitFor({state:'hidden',timeout:7000})
+    await page.waitForFunction(previous => history.state === previous, settingsRoute, {timeout:7000})
     await page.locator('#connect-dialog').waitFor({state:'hidden',timeout:7000})
     // A second browser profile with the same discoverable credential creates
     // fresh encrypted local state, without registering another passkey.
