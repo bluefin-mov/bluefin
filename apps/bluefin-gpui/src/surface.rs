@@ -17,6 +17,9 @@ pub(super) struct Rail {
 
 #[derive(Default)]
 pub(super) struct Rails {
+    pub order: RefCell<Option<crate::browse::Order>>,
+    #[cfg(test)]
+    pub order_builds: Cell<usize>,
     handles: RefCell<HashMap<String, Rail>>,
     measured: Cell<Option<(f32, f32, Pixels)>>,
     display: Cell<Option<(f32, Pixels)>>,
@@ -108,6 +111,7 @@ impl Rails {
         self.invalidate();
     }
     pub fn invalidate(&self) {
+        self.order.borrow_mut().take();
         self.measured.set(None);
         self.home_sections.borrow_mut().clear();
         self.titles.borrow_mut().clear();
@@ -379,7 +383,7 @@ pub(super) fn spacer(count: usize, width: f32) -> gpui::Div {
 
 // A button captures an identity. It never holds a playback plan or an index
 // that could have been reassigned by a late source response.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Target {
     source: String,
     id: String,

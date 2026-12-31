@@ -118,7 +118,10 @@ impl Audit {
         let index = catalog::TABS.iter().position(|s| *s == shelf).unwrap();
         for i in 1..=index {
             self.press("down");
-            self.read(|ui| assert_eq!(ui.selected, i, "More → {shelf:?}"));
+            self.read(|ui| {
+                assert_eq!(ui.selected, i, "More → {shelf:?}");
+                assert!(ui.more_keyboard_focus && !ui.in_menu);
+            });
         }
         self.press("enter");
         self.page(shelf);
@@ -474,4 +477,66 @@ fn search_categories_follow_the_rendered_column_count() {
         a.press("enter");
         a.page(Shelf::Podcasts);
     }
+}
+
+#[test]
+fn search_shortcut_owns_focus_and_preserves_the_current_query() {
+    for (w, h) in [(390., 844.), (1280., 800.)] {
+        let mut a = Audit::new(w, h, false);
+        a.leave(Shelf::Home);
+        a.press(if a.layout.side { "down" } else { "right" });
+        a.read(|ui| assert!(ui.menu_slot.is_some()));
+        a.press("/");
+        a.page(Shelf::Search);
+        a.window.update(&mut a.app, |ui, _, _| {
+            ui.query = "rain".into();
+            ui.text_selection = 1..3;
+            ui.marked = Some(0..3);
+        }).unwrap();
+        a.press("ctrl-f");
+        a.read(|ui| {
+            assert_eq!(ui.query, "rain");
+            assert_eq!(ui.marked, Some(0..3));
+            assert_eq!(ui.text_selection, 1..3);
+        });
+        a.press("escape");
+        a.read(|ui| assert!(!ui.in_menu && !ui.searching));
+    }
+}
+
+#[test]
+fn sideways_navigation_does_not_reorder_more_outside_edit() {
+    let mut a = Audit::new(390., 844., false);
+    a.leave(Shelf::Home);
+    a.focus(Entry::Page(Shelf::More));
+    a.press("enter");
+    a.press("down");
+    let order = a.read(|ui| ui.order.clone());
+    for key in ["left", "right"] {
+        a.press(key);
+        a.read(|ui| {
+            assert_eq!(ui.order, order);
+            assert_eq!(ui.selected, 1);
+            assert!(ui.more_keyboard_focus);
+        });
+    }
+    a.press("enter");
+    a.page(order[1]);
+}
+
+#[test]
+fn replay_only_restores_current_results_without_activating_them() {
+    let mut a = Audit::new(390., 844., false);
+    a.window.update(&mut a.app, |ui, _, _| {
+        ui.browse(Shelf::Movies);
+        let id = ui.results().into_iter().find(|tile| tile.action == Action::Play)
+            .expect("movie available in the audit catalog").id.clone();
+        ui.restore_browse_target(Some(&id), None);
+        assert!(ui.parent.is_none() && ui.player.is_none());
+        ui.restore_browse_target(None, Some(&id));
+        assert_eq!(ui.detail.as_ref().map(|t| &t.id), Some(&id));
+        assert!(ui.player.is_none());
+        ui.restore_browse_target(None, Some("no-longer-available"));
+        assert!(ui.detail.is_none() && ui.player.is_none());
+    }).unwrap();
 }

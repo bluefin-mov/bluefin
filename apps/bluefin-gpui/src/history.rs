@@ -17,7 +17,7 @@ struct Route {
     player: bool,
     game: bool,
     room: bool,
-    settings: &'static str,
+    settings: Option<(settings::Page, bool)>,
 }
 impl Route {
     fn current(app: &Bluefin) -> Self {
@@ -33,16 +33,16 @@ impl Route {
             player: app.player.is_some(),
             game: app.games.active(),
             room: app.room_separate(),
-            settings: if matches!(app.shelf, Shelf::Settings | Shelf::Remote) {
-                app.settings.title()
-            } else {
-                ""
-            },
+            settings: matches!(app.shelf, Shelf::Settings | Shelf::Remote)
+                .then(|| app.settings.history_target()),
         }
     }
 }
 struct Entry {
     route: Route,
+    // Editing a query updates this entry without creating a route per key.
+    // Never capture text from settings, sign-in, or another input field.
+    search_text: Option<String>,
     scroll: ScrollHandle,
 }
 #[derive(Default)]
@@ -101,11 +101,21 @@ impl Trail {
         }
         trail
     }
+    pub(super) fn forget_session(&mut self) {
+        // Keep old popstate numbers out of the next session's range, even
+        // if a user signs out several pages back in the browser's history.
+        self.first = self.first.saturating_add(self.entries.len().max(96));
+        self.at = 0;
+        self.pending = None;
+        self.reversing = false;
+        self.entries.clear();
+    }
+
     fn save(&mut self, entry: Entry) {
         let Some(history) = web_sys::window().and_then(|w| w.history().ok()) else {
             return;
         };
-        if entry.route.shelf == Shelf::More || self.listener.is_none() || self.reversing {
+        if self.listener.is_none() || self.reversing {
             return;
         }
         if !self.entries.is_empty() {
@@ -159,16 +169,21 @@ impl Bluefin {
                 let route = Route::current(self);
                 self.trail.save(Entry {
                     route,
+                    search_text: (self.shelf == Shelf::Search).then(|| self.query.clone()),
                     scroll: self.scroll.clone(),
                 });
             }
             return;
         };
-        let idx = index.saturating_sub(self.trail.first);
+        let Some(idx) = index.checked_sub(self.trail.first) else {
+            self.trail.reversing = false;
+            return;
+        };
         if idx >= self.trail.entries.len() {
             self.trail.reversing = false;
             return;
         }
+        let backwards = idx < self.trail.at;
         self.trail.at = idx;
         if std::mem::take(&mut self.trail.reversing) {
             return;
@@ -195,34 +210,13 @@ impl Bluefin {
         }
         if self.shelf != target.shelf {
             self.browse(target.shelf);
-        } else {
-            if self.detail.as_ref().map(|t| &t.id) != target.title.as_ref() {
-                if target.title.is_none() {
-                    self.close_detail();
-                } else if let Some(tile) = self
-                    .results()
-                    .iter()
-                    .find(|t| Some(&t.id) == target.title.as_ref())
-                    .copied()
-                    .cloned()
-                {
-                    self.show_search_detail(tile);
-                }
-            }
-            if self.parent.as_ref().map(|t| &t.id) != target.folder.as_ref() {
-                if self.parent.is_some() {
-                    self.up_folder();
-                } else if let Some(tile) = self
-                    .results()
-                    .iter()
-                    .find(|t| Some(&t.id) == target.folder.as_ref())
-                    .copied()
-                    .cloned()
-                {
-                    self.activate(tile, cx);
-                }
-            }
-            if matches!(self.shelf, Shelf::Settings | Shelf::Remote) && target.settings != self.settings.title() {
+        }
+        if let Some(page) = target.settings
+            && page != self.settings.history_target()
+        {
+            if self.shelf == Shelf::Settings && page.0 == settings::Page::Sources {
+                self.open_library_sources();
+            } else if backwards {
                 self.settings_key("escape");
             }
         }
@@ -243,12 +237,20 @@ impl Bluefin {
         }
         self.all_titles = target.library;
         self.finder.scope = target.scope;
+        if let Some(text) = &self.trail.entries[idx].search_text {
+            self.query.clone_from(text);
+            let end = self.query.encode_utf16().count();
+            self.text_selection = end..end;
+        }
+        self.searching = false;
+        self.restore_browse_target(target.folder.as_deref(), target.title.as_deref());
         self.guide.expanded = target.guide;
         if !target.guide {
             self.guide.genre = None;
         }
         self.scroll = scroll;
         self.in_menu = false;
+        self.menu_slot = None;
         self.rails.invalidate();
         // Forward must never resurrect a stream or grant from a prior account.
         self.trail.entries[idx].route = Route::current(self);

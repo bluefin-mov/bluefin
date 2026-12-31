@@ -14,6 +14,7 @@ const KEY: &str = "bluefin.gpui.progress.v1";
 // A chapter and its parent share a rank. The most recent child wins.
 #[derive(Default)]
 struct History {
+    revision: u64,
     records: Vec<Record>,
     ranks: OnceCell<HashMap<String, HashMap<String, usize>>>,
 }
@@ -43,6 +44,11 @@ impl History {
 thread_local! {
     static SAVED: RefCell<History> = RefCell::new(History { records: load(), ..Default::default() });
 }
+// Home and Continue can change order without a provider refresh.
+pub(super) fn revision() -> u64 {
+    SAVED.with_borrow(|saved| saved.revision)
+}
+
 // Only actual playback can replace a saved position. Pointer, volume and
 // layout events can fire before the seek to the saved position completes.
 #[cfg(any(target_family = "wasm", test))]
@@ -132,6 +138,7 @@ impl Key {
                 return;
             }
             saved.ranks.take();
+            saved.revision = saved.revision.wrapping_add(1);
             items.retain(|r| r.0 != self.0);
             if position > 0 && (position < total || !self.1.is_empty()) {
                 items.insert(0, (self.0.clone(), self.1.clone(), position, total));

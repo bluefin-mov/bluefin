@@ -1149,6 +1149,155 @@ fn measure_large_library_scroll() {
     measure_incremental_cover_scroll();
 }
 
+#[test]
+fn warmed_home_tracks_history_and_feature_changes_without_source_updates() {
+    let mut p = library_phone(120, false);
+    p.draw();
+    let passes = p.read(|ui| ui.data_passes);
+    let keys = p.read(|ui| [30, 70].map(|i| progress::Key::new(&ui.library.rows[i])));
+    keys[0].save(15, 90);
+    keys[1].save(25, 90);
+    p.draw();
+    let check = |p: &mut Phone, hero: &str, other: &str| {
+        p.read(|ui| {
+            let rows = ui.draw_results();
+            assert_eq!(ui.feature(&rows).unwrap().id, hero);
+            let groups = ui.draw_groups(&rows);
+            assert_eq!(groups[0].0, "Continue Watching");
+            assert_eq!(groups[0].1.len(), 1);
+            assert_eq!(groups[0].1[0].id, other);
+        });
+    };
+    check(&mut p, "sample-70", "sample-30");
+    p.window
+        .update(&mut p.app, |ui, _, cx| {
+            ui.rotate_feature(true);
+            cx.notify();
+        })
+        .unwrap();
+    p.draw();
+    check(&mut p, "sample-30", "sample-70");
+    for key in keys {
+        key.save(0, 90);
+    }
+    p.draw();
+    p.read(|ui| {
+        assert_eq!(ui.data_passes, passes);
+        assert_eq!(ui.draw_groups(&ui.draw_results())[0].0, "Collection 0");
+    });
+}
+
+#[test]
+fn cached_titles_keep_live_art_and_refresh_same_length_source_replacements() {
+    let mut p = library_phone(320, true);
+    let id = uuid::Uuid::from_u128(1);
+    p.window
+        .update(&mut p.app, |ui, _, cx| {
+            ui.shelf = Shelf::Movies;
+            ui.sort = Sort::Title;
+            for row in &mut ui.library.rows {
+                row.category = "Films".into();
+            }
+            ui.library.rows[0].id = id.to_string();
+            let mut other = ui.library.rows[0].clone();
+            other.source = instance::DEVICE.into();
+            other.category = "Movie".into();
+            ui.on_device.rows.push(other);
+            cx.set_reduce_motion(true);
+            ui.changed(cx);
+        })
+        .unwrap();
+    p.draw();
+    let builds = p.read(|ui| ui.rails.order_builds.get());
+    p.window
+        .update(&mut p.app, |ui, _, cx| {
+            instance::Library::deliver_test_cover(ui, id, cx);
+        })
+        .unwrap();
+    p.draw();
+    p.read(|ui| {
+        let rows = ui.draw_results();
+        assert_eq!(rows.len(), 321);
+        assert_eq!(rows[0].source, instance::DEVICE);
+        assert_eq!(rows[1].source, instance::LIBRARY);
+        assert!(ui.artwork(rows[1]).is_some());
+        assert_eq!(ui.rails.order_builds.get(), builds);
+    });
+    p.window
+        .update(&mut p.app, |ui, _, cx| {
+            ui.on_device.rows[0].title = "Updated movie".into();
+            ui.on_device.rows[0].category = "Films".into();
+            ui.changed(cx);
+        })
+        .unwrap();
+    p.draw();
+    p.read(|ui| {
+        let rows = ui.draw_results();
+        assert_eq!(rows.last().unwrap().title, "Updated movie");
+        assert_eq!(rows[0].source, instance::LIBRARY);
+        assert_eq!(ui.draw_filters().0, ["Films"]);
+        assert_eq!(ui.rails.order_builds.get(), builds + 1);
+    });
+}
+
+/// Include the complete warmed view, including ranking, groups, category
+/// controls, layout and paint. No network, GPU presentation or vsync.
+#[test]
+#[ignore = "local performance comparison"]
+fn measure_library_page_draws() {
+    let mut p = library_phone(10_000, false);
+    p.window
+        .update(&mut p.app, |ui, _, cx| {
+            for (i, tile) in ui.library.rows.iter_mut().enumerate() {
+                tile.source_title = format!("Collection {}", i / 1000);
+            }
+            for tile in ui.library.rows.iter().step_by(77).take(128) {
+                progress::Key::new(tile).save(15, 90);
+            }
+            ui.changed(cx);
+        })
+        .unwrap();
+    for (name, shelf, sort) in [
+        ("Home", Shelf::Home, Sort::Featured),
+        ("Movies A-Z", Shelf::Movies, Sort::Title),
+    ] {
+        p.window
+            .update(&mut p.app, |ui, _, cx| {
+                ui.shelf = shelf;
+                ui.sort = sort;
+                ui.all_titles = shelf == Shelf::Movies;
+                ui.reset_scroll();
+                ui.changed(cx);
+            })
+            .unwrap();
+        p.draw();
+        p.draw();
+        let scroll = p.read(|ui| ui.scroll.clone());
+        let extent = scroll.max_offset();
+        assert!(extent.y > px(1280.));
+        let mut samples = vec![];
+        for frame in 1..=64 {
+            let y = px(-20. * frame as f32);
+            scroll.set_offset(point(px(0.), y));
+            let start = std::time::Instant::now();
+            p.draw();
+            samples.push(start.elapsed().as_micros());
+            assert_eq!(scroll.offset().y, y);
+            assert_eq!(scroll.max_offset(), extent);
+        }
+        samples.sort_unstable();
+        println!(
+            "10000 titles, {name}, 128 positions, median {} us, p95 {} us, max {} us",
+            (samples[31] + samples[32]) / 2, samples[60], samples[63],
+        );
+    }
+    p.read(|ui| {
+        for tile in ui.library.rows.iter().step_by(77).take(128) {
+            progress::Key::new(tile).save(0, 90);
+        }
+    });
+}
+
 // Measure the UI work from delivery of a decoded thumbnail through painting
 // a scrolling list. Keep cold layout separate and report the entire tail.
 // This headless test cannot measure a physical display or network fetch.

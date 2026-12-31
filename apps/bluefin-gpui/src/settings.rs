@@ -621,6 +621,11 @@ impl Settings {
         }
         protocol::server(self.address.trim())
     }
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    pub(super) fn history_target(&self) -> (Page, bool) {
+        (self.page, self.page == Page::Pair && self.reviewing_browser())
+    }
+
     pub(super) fn overview(&self) -> bool {
         self.page == Page::Overview
     }
@@ -1708,6 +1713,8 @@ impl Bluefin {
                         self.error = e;
                     }
                 }
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                self.trail.forget_session();
                 self.reset_music_assistant();
                 self.library = Default::default();
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
@@ -1735,6 +1742,8 @@ impl Bluefin {
                 if let Err(e) = host::remember_connect(false) {
                     self.error = e;
                 }
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                self.trail.forget_session();
                 self.reset_music_assistant();
                 self.library = Default::default();
                 if self.on_device.session.is_some() {

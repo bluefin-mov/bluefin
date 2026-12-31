@@ -410,6 +410,38 @@ impl Bluefin {
             .child(actions)
     }
 
+    /// Replay only passive destinations that are still in the current
+    /// results. History cannot start a stream, open a URL, or request access.
+    #[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
+    pub(super) fn restore_browse_target(&mut self, folder: Option<&str>, title: Option<&str>) {
+        if self.parent.as_ref().map(|t| t.id.as_str()) != folder {
+            self.close_detail();
+            if self.parent.is_some() {
+                self.up_folder();
+            }
+            if let Some(id) = folder
+                && self.parent.as_ref().is_none_or(|p| p.id != id)
+                && let Some(tile) = self.results().into_iter()
+                    .find(|t| t.id == id && matches!(t.action, Action::Browse | Action::Chapters))
+                    .cloned()
+            {
+                if self.parent.is_some() {
+                    self.library.ancestors.extend(self.parent.clone());
+                    self.on_device.ancestors = self.library.ancestors.clone();
+                }
+                self.browse_children(tile);
+            }
+        }
+        if self.detail.as_ref().map(|t| t.id.as_str()) != title {
+            self.close_detail();
+            if let Some(id) = title
+                && let Some(tile) = self.results().into_iter().find(|t| t.id == id).cloned()
+            {
+                self.show_search_detail(tile);
+            }
+        }
+    }
+
     pub fn go_to(&mut self, entry: Entry) {
         self.in_menu = false;
         self.menu_slot = None;

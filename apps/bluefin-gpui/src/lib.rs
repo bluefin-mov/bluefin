@@ -6,6 +6,7 @@ mod attached;
 mod apple_music;
 mod availability;
 mod backlight;
+mod browse;
 #[cfg(all(target_family = "wasm", feature = "static-site"))]
 mod browser_files;
 mod cabinets;
@@ -282,6 +283,7 @@ struct Bluefin {
     sidebar: navigation::Sidebar,
     in_menu: bool,
     menu_slot: Option<usize>,
+    more_keyboard_focus: bool,
     television: bool,
     error: String,
     settings: settings::Settings,
@@ -407,6 +409,7 @@ impl Bluefin {
             sidebar: navigation::Sidebar::load(),
             in_menu: false,
             menu_slot: None,
+            more_keyboard_focus: false,
             scroll: ScrollHandle::new(),
             more_scroll: ScrollHandle::new(),
             rails: Default::default(),
@@ -566,6 +569,7 @@ impl Bluefin {
         self.settings.public_from_settings = false;
         self.settings.market_page = None;
         self.shelf = shelf;
+        self.more_keyboard_focus = false;
         if shelf == Shelf::Remote {
             self.settings.show_remote(true);
         }
@@ -964,7 +968,14 @@ impl Bluefin {
         } else if (e.keystroke.modifiers.platform || e.keystroke.modifiers.control) && key == "f"
             || key == "/" && !self.searching
         {
-            self.browse(Shelf::Search);
+            if self.shelf != Shelf::Search || self.parent.is_some() {
+                self.go_to(Entry::Page(Shelf::Search));
+            } else {
+                // Refocusing a field must not discard an IME composition,
+                // filters or the current selection.
+                self.in_menu = false;
+                self.menu_slot = None;
+            }
             self.searching = true;
         } else if self.searching {
             match key {
@@ -1085,7 +1096,9 @@ impl Bluefin {
                 "escape" | "back" if self.editing_menu => self.editing_menu = false,
                 "tab" | "escape" | "back" => self.in_menu = true,
                 "up" if self.selected == 0 && !e.keystroke.modifiers.alt => self.in_menu = true,
-                "left" | "right" => self.reorder(self.selected, if key == "left" { -1 } else { 1 }),
+                "left" | "right" if self.editing_menu || self.television => {
+                    self.reorder(self.selected, if key == "left" { -1 } else { 1 });
+                }
                 "up" if e.keystroke.modifiers.alt => {
                     self.reorder(self.selected, -1);
                 }
@@ -1094,9 +1107,14 @@ impl Bluefin {
                 }
                 "up" => self.selected = self.selected.saturating_sub(1),
                 "down" => self.selected = (self.selected + 1).min(self.order.len() - 1),
-                "enter" | "space" => self.browse(self.order[self.selected]),
+                "enter" | "space" => {
+                    self.go_to(Entry::Page(self.order[self.selected]));
+                    self.changed(cx);
+                    return;
+                }
                 _ => return,
             }
+            self.more_keyboard_focus = !self.in_menu;
             self.scroll.scroll_to_item(self.selected + 1);
         } else if self.shelf == Shelf::Sources {
             let sources = markets::choices(&self.preferences.country);
@@ -1681,8 +1699,7 @@ impl Bluefin {
                 }),
         ));
         for (i, shelf) in self.order.iter().copied().enumerate() {
-            let selected =
-                self.selected == i && !self.in_menu && (editing || self.menu_slot.is_some());
+            let selected = self.selected == i && !self.in_menu && (editing || self.more_keyboard_focus);
             let color = if selected { NAVY } else { ink };
             let step = |delta: isize, label: &'static str| {
                 div()
@@ -1949,10 +1966,12 @@ impl Bluefin {
             .min_w_0()
             .gap_4()
             .pb_4();
-        let groups = self.display_groups(tiles);
+        let groups = self.draw_groups(tiles);
         let editable = self.shelf != Shelf::Home && !self.television;
         let home = self.home_root() && !self.television;
-        let deck = shelves::Deck::new(groups.iter().map(|g| g.0.as_str()), &self.scroll);
+        let deck = editable.then(|| {
+            shelves::Deck::new(groups.iter().map(|g| g.0.as_str()), &self.scroll)
+        });
         let columns = self.shelf == Shelf::Home
             && !self.television
             && stage_width >= 960.
@@ -1995,7 +2014,9 @@ impl Bluefin {
                 1
             };
             let topic = self.topic_name(&title);
-            let head = editable.then(|| self.shelf_header(&deck, index, title.clone(), ink, cx));
+            let head = deck.as_ref().map(|deck| {
+                self.shelf_header(deck, index, title.clone(), ink, cx)
+            });
             if mode == 0 {
                 page = page.children(head);
                 continue;
@@ -2740,7 +2761,6 @@ impl Bluefin {
         let mut header = div().flex().flex_col().flex_none().gap_3().pb_2();
         let title = self.browse_title();
         let home = self.shelf == Shelf::Home && self.parent.is_none();
-        let home_tiles = home.then(|| self.results());
         let stage = if home && !portrait {
             stage.home(compact, top, scroll_insets.map(|(a, b)| (a.into(), b.into())))
         } else {
@@ -2898,7 +2918,7 @@ impl Bluefin {
                 .when(!self.error.is_empty(), |d| d.child(self.error.clone()))
                 .child(self.sources(ink, cx));
         }
-        let filtered = home_tiles.unwrap_or_else(|| self.results());
+        let filtered = self.draw_results();
         #[cfg(target_family = "wasm")]
         if self.shelf == Shelf::Music && self.parent.as_ref().is_some_and(|p| p.source == apple_music::SOURCE) {
             header = header.child(self.apple_music_controls(ink, cx));
@@ -3139,18 +3159,13 @@ impl Bluefin {
                 ),
             );
         } else if self.shelf != Shelf::Music && (self.all_titles || !self.category.is_empty() || !self.source.is_empty()) {
-            let mut categories = Vec::new();
-            for item in self
-                .filter_choices()
-                .filter(|t| t.parent.is_none() && self.shelf.accepts_title(t))
-            {
-                if !categories.contains(&item.category.as_str()) {
-                    categories.push(item.category.as_str());
-                }
-            }
+            let (categories, source_label) = self.draw_filters();
             if categories.len() > 1 && (self.shelf != Shelf::Home || self.all_titles) {
                 let mut chips = div().flex().flex_wrap().gap_2();
-                for (i, label) in std::iter::once("All").chain(categories).enumerate() {
+                for (i, label) in std::iter::once("All")
+                    .chain(categories.iter().map(String::as_str))
+                    .enumerate()
+                {
                     let category = if i == 0 { String::new() } else { label.into() };
                     let active = category == self.category;
                     chips = chips.child(
@@ -3184,13 +3199,6 @@ impl Bluefin {
                 }
                 header = header.child(chips);
             }
-            let source_label = if self.source.is_empty() {
-                "All sources".to_owned()
-            } else {
-                self.filter_choices()
-                    .find(|t| t.source == self.source)
-                    .map_or(self.source.clone(), |t| t.source_title.clone())
-            };
             header = header.child(
                 div()
                     .flex()
@@ -4172,7 +4180,7 @@ impl Bluefin {
         }
         let full = nav.top
             && self.detail.as_ref().map_or_else(
-                || self.feature(&self.results()).is_some_and(cinema::is_video),
+                || self.feature(&self.draw_results()).is_some_and(cinema::is_video),
                 |t| t.source != requests::SOURCE && cinema::is_video(t),
             );
         let mut stage = if full {
@@ -4842,6 +4850,10 @@ fn capture_layouts() {
             app.run_until_parked();
         }
         let image = app.capture_screenshot(handle.into()).unwrap();
+        // Keep a diagnostic on a failed layout assertion. Only a validated
+        // image can acquire the expected comparison filename.
+        let pending = folder.join(format!("{name}.pending.png"));
+        image.save(&pending).unwrap();
         assert_eq!(
             image.dimensions(),
             ((width * scale) as u32, (height * scale) as u32)
@@ -4877,9 +4889,24 @@ fn capture_layouts() {
             // The TV feature extends underneath the navigation to both edges.
             // The 1279×720 opening still leaves one physical pixel of
             // pillarboxing per side at 2x in a 1280×720 window.
+            // The rounded Home card stops above the 42 pt shortcuts, the
+            // 12 pt gap and the 8 pt inset. Only its straight sides should
+            // contain artwork. Verify both sides and all four corners.
+            let mut sides = 0..image.height();
+            if shelf == Shelf::Home {
+                let r = (material::PANEL_RADIUS * scale) as u32;
+                let bottom = image.height() - (62. * scale) as u32;
+                sides = r..bottom - r;
+                for x in [2, image.width() - 3] {
+                    for y in [2, bottom - 3] {
+                        assert!(matches_material(x, y), "{name} lost a rounded corner at {x},{y}");
+                    }
+                }
+            }
             for edge in [
                 (0..image.width()).map(|x| (x, 3)).collect::<Vec<_>>(),
-                (0..image.height()).map(|y| (3, y)).collect::<Vec<_>>(),
+                sides.clone().map(|y| (3, y)).collect::<Vec<_>>(),
+                sides.map(|y| (image.width() - 4, y)).collect::<Vec<_>>(),
             ] {
                 let painted = edge
                     .iter()
@@ -4897,10 +4924,11 @@ fn capture_layouts() {
             for x in [image.width() / 4, image.width() * 3 / 4] {
                 assert!(!matches_material(x, 0), "Music clipped the album at x={x}");
             }
-        } else if shelf == Shelf::Home && width < 580. && !tv {
-            // The phone feature begins just below the floating controls.
-            // Check both edges of the artwork and the clear margin above it.
-            let start = (72. * scale) as u32;
+        } else if !tv && width < height && (shelf == Shelf::Home || name == "title-phone") {
+            // Portrait home has a toolbar above the art. Details start
+            // directly below the compact page inset, without a toolbar.
+            let inset = if name == "title-phone" { 18. } else { 72. };
+            let start = (inset * scale) as u32;
             for (x, y) in top.chain(left.filter(|&(_, y)| y < start)) {
                 assert!(matches_material(x, y), "{name} changed the texture at {x},{y}");
             }
@@ -4944,7 +4972,7 @@ fn capture_layouts() {
                 );
             }
         }
-        image.save(folder.join(format!("{name}.png"))).unwrap();
+        std::fs::rename(pending, folder.join(format!("{name}.png"))).unwrap();
         // Release this view and drain its pending image and guide wakes while
         // the test dispatcher is still running. Retaining every open window
         // until dispatcher teardown can deadlock its scheduler on a late wake.
