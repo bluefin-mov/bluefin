@@ -5,6 +5,13 @@ import SwiftUI
 /// ABR variants stay under AVPlayer's control. For a stalled single-file
 /// stream, use the existing one-shot, position-preserving renegotiation.
 enum VideoNetworkPolicy {
+    // Give the native direct stream a small lead over the one-second
+    // immediate-play threshold. AVPlayer still chooses when it is safe to
+    // start. Segmented conversion needs its original fragment-sized window.
+    static func startupSeconds(playMethod: String?, localRemux: Bool) -> Double {
+        playMethod == "DirectPlay" && !localRemux ? 1.25 : 4
+    }
+
     static func recoveryLimit(quality: VideoQualityPreference, source: Int?, throughput: Double?) -> Int? {
         guard quality == .automatic else { return nil }
         // The final hop can be a very fast localhost proxy. Its transfer

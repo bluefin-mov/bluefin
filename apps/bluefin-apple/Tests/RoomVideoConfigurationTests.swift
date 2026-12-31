@@ -57,6 +57,14 @@ final class RoomVideoConfigurationTests: XCTestCase {
         }
     }
 
+    func testDirectStartupWindowLeavesConversionAndRemuxBuffersIntact() {
+        XCTAssertEqual(VideoNetworkPolicy.startupSeconds(playMethod: "DirectPlay", localRemux: false), 1.25)
+        XCTAssertEqual(VideoNetworkPolicy.startupSeconds(playMethod: "DirectPlay", localRemux: true), 4)
+        for method in [nil, "Transcode", "DirectStream"] {
+            XCTAssertEqual(VideoNetworkPolicy.startupSeconds(playMethod: method, localRemux: false), 4)
+        }
+    }
+
     func testNetworkRecoveryDoesNotOverrideQualityOrTrustLoopbackThroughput() {
         for mode in [VideoQualityPreference.original, .balanced, .dataSaver] {
             XCTAssertNil(VideoNetworkPolicy.recoveryLimit(quality: mode, source: 12_000_000, throughput: 500_000))

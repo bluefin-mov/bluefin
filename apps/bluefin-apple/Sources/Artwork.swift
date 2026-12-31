@@ -16,6 +16,15 @@ private final class SameOriginImages: NSObject, URLSessionTaskDelegate, URLSessi
     // Memory lookups must not wait behind disk compression, writes or pruning.
     private let stateLock = NSLock()
     private var epoch = UUID()
+    private var diskBytes: Int?
+    private var encoder = ArtworkEncoder()
+
+    func encoded(_ image: UIImage, png: Bool, generation: UUID) async -> Data? {
+        let worker = stateLock.withLock { epoch == generation ? encoder : nil }
+        guard let worker, let data = await worker.encode(image, png: png),
+              !Task.isCancelled, generation == self.generation() else { return nil }
+        return data
+    }
     private var directory: URL? {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?.appendingPathComponent("Bluefin/Artwork", isDirectory: true)
     }
@@ -36,16 +45,30 @@ private final class SameOriginImages: NSObject, URLSessionTaskDelegate, URLSessi
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try data.write(to: file, options: .atomic)
+            // All cache writes hold diskLock. A replacement can overcount, never
+            // undercount. Reconcile at first write and only near the limit after that.
+            let capacity = 64 * 1024 * 1024
+            if let previous = diskBytes, previous + data.count <= capacity {
+                diskBytes = previous + data.count
+                return
+            }
+            diskBytes = nil
             let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])
             var entries = files.compactMap { file -> (URL, Int, Date)? in
                 guard let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else { return nil }
                 return (file, values.fileSize ?? 0, values.contentModificationDate ?? .distantPast)
             }
             var total = entries.reduce(0) { $0 + $1.1 }
-            entries.sort { $0.2 < $1.2 }
-            for entry in entries where total > 64 * 1024 * 1024 {
-                try FileManager.default.removeItem(at: entry.0); total -= entry.1
+            if total > capacity {
+                // Leave headroom for the next shelf of covers.
+                entries.sort { $0.2 < $1.2 }
+                for entry in entries {
+                    if total <= capacity * 7 / 8 { break }
+                    try FileManager.default.removeItem(at: entry.0)
+                    total -= entry.1
+                }
             }
+            diskBytes = total
         } catch { /* Artwork caching never prevents browsing or playback. */ }
     }
     func cachedImage(_ key: NSString, generation: UUID) -> UIImage? {
@@ -63,6 +86,8 @@ private final class SameOriginImages: NSObject, URLSessionTaskDelegate, URLSessi
         diskLock.lock(); defer { diskLock.unlock() }
         stateLock.lock()
         epoch = UUID()
+        encoder = ArtworkEncoder()
+        diskBytes = nil
         cache.removeAllObjects()
         stateLock.unlock()
         if let directory { try? FileManager.default.removeItem(at: directory) }
@@ -83,6 +108,31 @@ private final class SameOriginImages: NSObject, URLSessionTaskDelegate, URLSessi
         if totalBytesWritten > 8 * 1024 * 1024 || totalBytesExpectedToWrite > 8 * 1024 * 1024 { downloadTask.cancel() }
     }
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+}
+
+// Serializing on a separate actor keeps compression off the UI thread
+// and lets simultaneous GPUI and disk requests share the same compressed
+// bytes. Entries do not keep the much larger decoded bitmaps alive.
+private actor ArtworkEncoder {
+    private final class Entry {
+        weak var image: UIImage?
+        let bytes: Data
+        init(_ image: UIImage, _ bytes: Data) { self.image = image; self.bytes = bytes }
+    }
+    private let encoded = NSCache<NSString, Entry>()
+    init() {
+        encoded.totalCostLimit = 6 * 1024 * 1024
+        encoded.countLimit = 120
+    }
+    func encode(_ image: UIImage, png: Bool) -> Data? {
+        guard !Task.isCancelled else { return nil }
+        let key = "\(ObjectIdentifier(image))-\(png)" as NSString
+        if let entry = encoded.object(forKey: key), entry.image === image { return entry.bytes }
+        guard let bytes = png ? image.pngData() : image.jpegData(compressionQuality: 0.87),
+              !Task.isCancelled, bytes.count <= 3_145_728 else { return nil }
+        encoded.setObject(Entry(image, bytes), forKey: key, cost: bytes.count)
+        return bytes
+    }
 }
 
 struct Artwork: View {
@@ -189,6 +239,15 @@ struct Artwork: View {
         titleLogo: Bool = false
     ) async -> UIImage? {
         await nativeImage(for: item, session: session, backdrop: backdrop, thumbnailWidth: thumbnailWidth, retryTransient: true, titleLogo: titleLogo)
+    }
+
+    @MainActor static func rendererData(for item: MediaItem, session: AccountSession, backdrop: Bool,
+                                         thumbnailWidth: Int, titleLogo: Bool) async -> Data? {
+        let cache = SameOriginImages.shared
+        let generation = cache.generation()
+        guard let image = await nativeImage(for: item, session: session, backdrop: backdrop,
+                                            thumbnailWidth: thumbnailWidth, titleLogo: titleLogo) else { return nil }
+        return await cache.encoded(image, png: titleLogo, generation: generation)
     }
 
     @MainActor private static func nativeImage(
@@ -367,7 +426,7 @@ struct Artwork: View {
             let alpha = image.cgImage?.alphaInfo
             let transparent = alpha == .premultipliedFirst || alpha == .premultipliedLast || alpha == .first || alpha == .last
             // Keep transparency in channel logos and other PNG artwork.
-            let data = transparent ? image.pngData() : image.jpegData(compressionQuality: 0.82)
+            let data = await SameOriginImages.shared.encoded(image, png: transparent, generation: generation)
             if let data { SameOriginImages.shared.storeFile(data, key: key, generation: generation) }
         }
     }

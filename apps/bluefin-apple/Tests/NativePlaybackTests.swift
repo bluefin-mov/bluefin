@@ -508,7 +508,6 @@ import CryptoKit
         await server.stop()
     }
 
-    #if os(tvOS) && BLUEFIN_GPUI_TV
     /// Use the normal Home handle, media plan, HTTP ranges, decoder and presentation.
     /// The short intro fixture cannot detect a restart followed by eight seconds of play.
     func testContinueWatchingResumesOnAbsoluteTimeline() async throws {
@@ -572,6 +571,19 @@ import CryptoKit
             XCTAssertFalse(stalled)
             XCTAssertEqual(stalls, 0)
             XCTAssertTrue(store.playback === playback)
+            // A paused seek has to reach the decoder, not just update a UI label.
+            playback.pause()
+            let beforeSeek = ProcessInfo.processInfo.systemUptime
+            playback.seek(seconds: 3.25)
+            try await waitForPlayback(playback) {
+                abs(playback.player.currentTime().seconds - 3.25) < 0.1 &&
+                    abs(playback.positionSeconds - 3.25) < 0.1
+            }
+            let seekMs = Int((ProcessInfo.processInfo.systemUptime - beforeSeek) * 1000)
+            XCTAssertEqual(playback.player.rate, 0)
+            playback.resume()
+            try await waitForPlayback(playback) { playback.player.currentTime().seconds > 3.5 }
+            print("GPUI paused seekMs=\(seekMs)")
             let requests = await server.requests()
             XCTAssertEqual(requests.filter { $0.path.hasPrefix("/Items/video/PlaybackInfo") }.count, 1)
             XCTAssertTrue(requests.contains { $0.path.hasPrefix("/Videos/video/stream.mp4") && $0.headers["range"] != nil })
@@ -587,7 +599,6 @@ import CryptoKit
         catch { await server.stop(); throw error }
         await server.stop()
     }
-    #endif
 
     func testGPUIPrivateVideoStartup() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -1253,6 +1264,11 @@ import CryptoKit
         XCTAssertNotNil(detailImage)
         let again = await Artwork.nativeImage(for: item, session: fixtureSession, backdrop: true)
         XCTAssertNotNil(again)
+        let bytes = await Artwork.rendererData(for: item, session: fixtureSession, backdrop: true,
+                                                thumbnailWidth: 1600, titleLogo: false)
+        let jpeg = try XCTUnwrap(bytes)
+        XCTAssertTrue(jpeg.starts(with: [0xff, 0xd8]))
+        XCTAssertEqual(UIImage(data: jpeg)?.cgImage?.width, again?.cgImage?.width)
         let requests = await server.requests()
         XCTAssertEqual(requests.count, 1)
         XCTAssertTrue(requests.first?.path.hasPrefix("/Items/series/Images/Backdrop/0?") == true)

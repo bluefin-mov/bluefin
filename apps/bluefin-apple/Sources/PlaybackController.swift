@@ -292,6 +292,7 @@ import Network
         !started && !stopped && failure == nil && item.Type != "Audio" &&
             (videoAutoplayPending || isBuffering || player.rate > 0 || recoveringVideo)
     }
+    private let expandVideoBufferOnStart: Bool
     private var seekingInitialPosition = false
     @Published private(set) var skipSegments: [MediaSkipSegment] = []
     private var segmentRequest: Task<Void, Never>?
@@ -327,10 +328,13 @@ import Network
         let native = nativeAsset.map { AVPlayerItem(asset: $0) } ?? AVPlayerItem(url: url)
         if item.Type != "Audio" { native.appliesPerFrameHDRDisplayMetadata = true }
         if isSharedSong { native.preferredForwardBufferDuration = 6 }
-        if plan != nil, item.Type != "Audio", item.Type != "TvChannel" {
+        let plannedVideo = plan != nil && item.Type != "Audio" && item.Type != "TvChannel"
+        expandVideoBufferOnStart = plannedVideo && !limitedNetwork && session != nil
+        if let plan, plannedVideo, !limitedNetwork {
             // Request the first playable window first. Once time is moving,
             // build the longer seek buffer in the background.
-            native.preferredForwardBufferDuration = 4
+            native.preferredForwardBufferDuration = VideoNetworkPolicy.startupSeconds(
+                playMethod: plan.playMethod, localRemux: plan.localRemux == true)
         }
         if limitedNetwork && item.Type != "Audio" {
             native.preferredForwardBufferDuration = 5
@@ -975,7 +979,7 @@ import Network
               player.timeControlStatus == .playing, let native = currentNativeItem,
               native === player.currentItem, native.status == .readyToPlay else { return }
         started = true
-        if native.preferredForwardBufferDuration == 4, accountSession != nil, item.Type != "TvChannel" {
+        if expandVideoBufferOnStart {
             native.preferredForwardBufferDuration = VideoNetworkPolicy.forwardSeconds(
                 bitrate: source?.Bitrate, lowMemory: ProcessInfo.processInfo.physicalMemory < 2_300_000_000)
         }

@@ -671,9 +671,8 @@ import UIKit
             let logo = input["variant"] as? String == "logo"
             let landscape = hero || wide || ["Episode", "Video", "Season", "BoxSet", "Trailer"].contains(media.Type ?? "")
             guard let session = store.session,
-                  let image = await Artwork.nativeImage(for: media, session: session, backdrop: landscape,
-                    thumbnailWidth: logo ? 800 : (hero ? 1920 : 512), titleLogo: logo),
-                  let bytes = logo ? image.pngData() : image.jpegData(compressionQuality: 0.87) else { throw CancellationError() }
+                  let bytes = await Artwork.rendererData(for: media, session: session, backdrop: landscape,
+                    thumbnailWidth: logo ? 800 : (hero ? 1920 : 512), titleLogo: logo) else { throw CancellationError() }
             response = bytes
         case "download":
             let media = try item(input)
