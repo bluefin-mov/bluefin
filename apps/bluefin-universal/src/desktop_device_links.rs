@@ -24,8 +24,13 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 
+#[path = "desktop_browser_consent.rs"]
+mod browser_consent;
+pub use browser_consent::provision as provision_browser_approver;
+
 #[derive(Clone, Default)]
 pub struct Snapshot {
+    pub browser_review: Option<(Peer, Option<[u8; 32]>)>,
     pub loaded: bool,
     pub busy: bool,
     pub peers: Vec<Peer>,
@@ -40,6 +45,8 @@ pub struct Snapshot {
     pub protocols: crate::mesh_protocols::View,
 }
 pub enum Command {
+    ReviewBrowser(Peer),
+    DecideBrowser(Option<[u8;32]>),
     Sharing([u8; 32], Option<Peer>, bool),
     Issue {
         lifetime_seconds: u64,
@@ -238,6 +245,7 @@ struct DirectoryPublication {
     task: tokio::task::JoinHandle<Result<String>>,
 }
 struct Owner {
+    review: Option<browser_consent::Review>,
     vault: Vault,
     staged_audio: bool,
     host: Option<DeviceLinkHost>,
@@ -264,6 +272,7 @@ impl Owner {
         }
         let auto_resume = vault.profile.pending.is_some();
         Ok(Self {
+            review: None,
             vault,
             staged_audio,
             host: None,
@@ -278,6 +287,7 @@ impl Owner {
     }
     fn snapshot(&self) -> Result<Snapshot> {
         let mut result = Snapshot {
+            browser_review: self.review.as_ref().map(|r|(r.peer, *r.pending.borrow())),
             loaded: true,
             short_code: self.short_code.clone(),
             peers: self.vault.profile.peers.clone(),
@@ -496,6 +506,10 @@ impl Owner {
     }
 
     async fn reconcile(&mut self) -> Result<()> {
+        if self.review.as_ref().is_some_and(|r| r.task.is_finished()) {
+            let review = self.review.take().ok_or("Review closed.")?;
+            review.task.await.map_err(|_| "Review closed.")??;
+        }
         self.restore_issuer().await?;
         self.persist_issuer()?;
         self.poll_short_code().await;
@@ -810,7 +824,22 @@ impl Owner {
         Ok(())
     }
     async fn execute(&mut self, command: Command, cancel: Arc<AtomicBool>) -> Result<()> {
+        if self.review.is_some() && !matches!(command, Command::DecideBrowser(_)) {
+            return Err("Finish or cancel the current browser review first.".into());
+        }
         match command {
+            Command::ReviewBrowser(peer) => {
+                self.review = Some(browser_consent::Review::start(&self.vault,peer)?);
+                Ok(())
+            }
+            Command::DecideBrowser(answer) => {
+                let review = self.review.take().ok_or("No browser review in progress.")?;
+                if self.vault.profile.mesh_paused || !self.vault.profile.peers.contains(&review.peer) {
+                    review.finish(None).await?;
+                    return Err("The device link changed.".into());
+                }
+                review.finish(answer).await
+            }
             Command::Protocols(command) => {
                 let result = match policy() {
                     Ok(relays) => {
@@ -911,6 +940,9 @@ impl Owner {
         }
     }
     async fn shutdown(&mut self) -> Result<()> {
+        if let Some(review) = self.review.take() {
+            review.finish(None).await?;
+        }
         self.auto_resume = false;
         let library = self.library.shutdown().await;
         self.protocols.shutdown().await;
@@ -1128,6 +1160,7 @@ mod tests {
             "a local probe is never exposed as received music"
         );
         let mut owner = Owner {
+            review: None,
             staged_audio: false,
             vault: Vault::open_at(fixture.0.clone()).unwrap(),
             host: None,

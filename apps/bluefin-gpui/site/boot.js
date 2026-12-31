@@ -178,6 +178,17 @@ globalThis.bluefinHomeProgress = (waiting, done, total, rate) => {
 }
 const browse = document.querySelector('#browse-now')
 browse.onclick = () => finishHome?.()
+const retryLibrary = document.querySelector('#retry-library')
+retryLibrary.onclick = () => {
+  if (!finishHome || homeProgress?.total || retryLibrary.disabled) return
+  retryLibrary.disabled = true
+  retryLibrary.textContent = 'Checking connection…'
+  window.dispatchEvent(new Event('bluefin-retry-library'))
+  setTimeout(() => {
+    retryLibrary.disabled = false
+    retryLibrary.textContent = 'Retry library connection'
+  }, 3500)
+}
 
 function speed(bytes) {
   return bytes >= 1e6 ? (bytes / 1e6).toFixed(1) + ' MB/s' :
@@ -201,22 +212,28 @@ async function start(retry) {
   function show() {
     const elapsed = (performance.now() - began) / 1000
     const library = waitingAt === undefined ? undefined : homeProgress
-    const text = library?.total ? 'Loading your library' : waitingAt !== undefined ? 'Connecting to your library' :
+    const connecting = waitingAt !== undefined && !library?.total
+    const stalled = connecting && performance.now() - waitingAt >= 6000
+    const text = library?.total ? 'Loading your library' : stalled ? 'Still waiting for your library to respond' :
+      connecting ? 'Connecting to your library' :
       transfer ? transfer.attempt && !transfer.bytes ? 'Reconnecting…' :
       transfer.decoded ? 'Preparing the player' : transfer.total === manifest.size ? 'Downloading the player' : 'Updating the player' :
       phase === 'graphics' ? 'Opening your library' :
       phase === 'compile' ? 'Preparing the player' : 'Checking this device'
     if (hint.textContent !== text) hint.textContent = text
-    meter.hidden = !transfer && !library?.total
+    meter.hidden = !transfer && waitingAt === undefined
     if (transfer) meter.value = transfer.percent
     else if (library?.total) meter.value = Math.floor(100 * library.done / library.total)
+    else meter.removeAttribute('value')
     const amount = transfer ? (transfer.bytes / 1e6).toFixed(1) + ' of ' +
       (transfer.total / 1e6).toFixed(1) + ' MB' :
-      library?.total ? library.done + ' of ' + library.total + ' sections' : ''
+      library?.total ? library.done + ' of ' + library.total + ' sections' :
+      connecting ? 'Profile unlocked' : ''
     const rate = transfer ? transfer.rate() : library?.rate
     const status = [amount, rate >= 0 ? speed(rate) : '', Math.floor(elapsed) + 's elapsed']
       .filter(Boolean).join(' · ')
     browse.hidden = waitingAt === undefined || (saved && performance.now() - waitingAt < 3500)
+    retryLibrary.hidden = !stalled || !saved
     if (label.textContent !== status) label.textContent = status
     restart.hidden = elapsed < 6
   }

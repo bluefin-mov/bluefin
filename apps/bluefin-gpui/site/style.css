@@ -213,7 +213,15 @@ body > video:not([hidden]):fullscreen { transform: none !important; inset: 0 !im
 #load-progress::-webkit-progress-value { background: var(--accent); border-radius: 8px }
 #load-progress::-moz-progress-bar { background: var(--accent); border-radius: 8px }
 #gate[data-opening] #unlock { font-size:clamp(.77rem,3.4vw,.91rem); line-height:1.4; text-wrap:balance; background: none; color: var(--ink); border: none; box-shadow: none; min-height: 1.5rem; padding: 0; font-variant-numeric: tabular-nums; opacity: 1 }
-#gate[data-opening] #unlock svg, #load-progress:indeterminate { display: none }
+#gate[data-opening] #unlock svg { display: none }
+#load-progress:indeterminate {
+  background: linear-gradient(90deg,transparent,var(--accent),transparent) no-repeat #8088a534;
+  background-size: 50% 100%; background-position: center;
+}
+@media (prefers-reduced-motion:no-preference) {
+  #load-progress:indeterminate {animation: library-wait 1.6s ease-in-out infinite alternate}
+  @keyframes library-wait { from {background-position: left} to {background-position: right} }
+}
 
 
 /* Browser-owned text selection, paste, image and download controls. */
@@ -295,7 +303,8 @@ body #connect-dialog::backdrop {background:transparent;backdrop-filter:none}
 #connect-dialog select {-webkit-appearance:none;appearance:none;max-width:100%;font:inherit;font-size:16px;color:inherit;background:var(--tile);border:1px solid var(--ring);border-radius:16px;min-height:44px;padding:0 35px 0 14px}
 #connect-dialog option {color:CanvasText;background:Canvas}
 #connect-dialog #pair-custom {margin-top:8px}
-#connect-dialog #pair-system {margin:0 auto 10px}
+#connect-dialog #pair-scan {margin:12px auto 6px}
+#connect-dialog #pair-linked-info {text-align:start}
 #connect-dialog .split {display:flex; align-items:center; gap:12px; margin:14px 0; opacity:.75;font-size:.84rem}
 #connect-dialog .split::before,#connect-dialog .split::after {content:"";height:1px;flex:1;background:var(--ring)}
 #connect-dialog label {display:block; text-align:left; font-size:.84rem; font-weight:600; margin:11px 0 6px}
@@ -421,7 +430,7 @@ body:has(> #media-storage[open]) #connect-dialog {visibility:hidden;pointer-even
   :is(#connect-dialog,#media-storage,#request-site) {--faded:var(--ink);--ring:currentColor}
 }
 
-@media (max-width:355px) {#connect-dialog #pair-copy svg {display:none} #connect-dialog #pair-code {letter-spacing:0}}
+@media (max-width:355px) {#connect-dialog #pair-copy-code svg {display:none} #connect-dialog #pair-code {letter-spacing:0;padding-inline:4px}}
 #gate nav button:focus-visible { outline: none; text-decoration: underline; text-underline-offset: .28em; text-decoration-thickness: 2px }
 
 .download, #use-prompt {

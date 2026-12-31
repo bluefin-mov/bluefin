@@ -30,13 +30,24 @@ pub struct History {
 }
 impl History {
     pub fn verify(&self, expected: Checkpoint) -> Result<Account> {
+        self.verify_extension(expected, expected)
+    }
+
+    /// Check both externally trusted checkpoints in one signed replay. A
+    /// larger sequence alone does not establish descent from a trusted head.
+    pub fn verify_extension(&self, previous: Checkpoint, expected: Checkpoint) -> Result<Account> {
         require(
-            (1..=LIMIT).contains(&expected.sequence)
+            previous.account == expected.account
+                && (1..=LIMIT).contains(&expected.sequence)
+                && (1..=expected.sequence).contains(&previous.sequence)
                 && self.changes.len() as u64 == expected.sequence,
         )?;
         let mut account = Account::new(self.root.clone(), expected.account)?;
-        for change in &self.changes {
+        for (index, change) in self.changes.iter().enumerate() {
             account.apply(change)?;
+            if index as u64 + 1 == previous.sequence {
+                require(account.head() == previous.head)?;
+            }
         }
         require(account.head() == expected.head)?;
         Ok(account)
@@ -330,16 +341,21 @@ impl Ledger {
         self.account
             .replace_with_votes(&self.device, replacement, votes)
     }
+    /// Compute the only admissible next pin for durable intent recording.
+    /// This does not change the ledger or authorize use of the proposed tip.
+    pub fn successor(&self, change: &Change) -> Result<Checkpoint> {
+        require(self.sequence < LIMIT)?;
+        Ok(Checkpoint {
+            account: self.account.id(),
+            head: self.account.verify_change(change)?,
+            sequence: self.sequence + 1,
+        })
+    }
+
     /// Commit before publication. Never merge concurrent heads or treat a
     /// successful write to a replica as authorization by the account owner.
     pub fn commit(&mut self, change: &Change) -> Result<Checkpoint> {
-        require(self.sequence < LIMIT)?;
-        let head = self.account.verify_change(change)?;
-        let next = Checkpoint {
-            account: self.account.id(),
-            head,
-            sequence: self.sequence + 1,
-        };
+        let next = self.successor(change)?;
         let tx = storage(self.db.begin_write())?;
         {
             let mut t = storage(tx.open_table(TABLE))?;
@@ -355,7 +371,7 @@ impl Ledger {
             storage(t.insert(TIP, tip.as_slice()))?;
         }
         storage(tx.commit())?;
-        self.account.advance(change, head);
+        self.account.advance(change, next.head);
         self.sequence = next.sequence;
         Ok(next)
     }

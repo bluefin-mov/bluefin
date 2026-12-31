@@ -48,7 +48,10 @@ const live = env.BLUEFIN_LIVE_RELEASE === '1'
 // The fixture owner always supplies the first full enrollment invitation.
 // For both later links, optionally exercise the in-page short-code flow.
 const useShortCode = env.BLUEFIN_TEST_SHORT_WEB === '1'
-const site = resolve(process.argv[2])
+let site = resolve(process.argv[2])
+const upgrade = env.BLUEFIN_TEST_FRIEND_UPGRADE
+if (upgrade) assert(friends && useShortCode && !bridge && !live,
+  'Use a local legacy build and enable the three-browser short-code test')
 const relay = env.BLUEFIN_TEST_RELAY_URL
 const allowed = ['https://use1-1.relay.n0.iroh.link./', 'https://usw1-1.relay.n0.iroh.link./']
 assert(allowed.includes(relay), 'Choose a test relay from the static site allowlist')
@@ -79,7 +82,7 @@ async function until(check, ms = 30000) {
 }
 
 // Bootstrap only. No HTTP session, password or local server address goes to a browser.
-async function admin(method, path, body, status = 200, retry = false) {
+async function admin(method, path, body, status = 200) {
   const response = await fetch(base + path, {
     method, redirect: 'error', signal: AbortSignal.timeout(20000),
     headers: {
@@ -88,15 +91,6 @@ async function admin(method, path, body, status = 200, retry = false) {
     },
     body: JSON.stringify(body)
   })
-  if (response.status === 428 && !retry && path === '/Bluefin/Accounts/Mesh/Invite') {
-    const {id,code} = await response.json()
-    assert.equal(code,'native_approval_required')
-    const pending = await owner({action:'pendingApprovals'})
-    assert.equal(pending.length,1)
-    assert(pending[0].id === id && pending[0].action === 'Issue an invitation')
-    assert((await owner({action:'approveRequest',id})).approved)
-    return admin(method,path,body,status,true)
-  }
   assert.equal(response.status, status, method + ' ' + path.split('?')[0])
   if (status !== 204) return response.json()
 }
@@ -126,7 +120,7 @@ async function startFixture() {
   writeFileSync(join(root, 'config/network.json'), JSON.stringify({ AutoDiscovery: false, EnableRemoteAccess: true }))
   writeFileSync(join(root, 'mesh.json'), JSON.stringify({
     secret_seed_file: join(root, 'identity/key'), bind_address: '127.0.0.1:' + udp.address().port,
-    relay_urls: [relay], allow_experimental_pqc: true
+    relay_urls: [relay], compatibility_only: true, allow_experimental_pqc: true
   }))
   tcp.close()
   udp.close()
@@ -186,9 +180,27 @@ async function startFixture() {
     .Items.some(item => item.Name === 'Bluefin Relay Fixture'))
   if (bridge) return (await admin('POST','/Bluefin/Connect/Devices',{action:'issue',lifetimeSeconds:300})).code
   await until(() => existsSync(join(root, 'identity/control.sock')))
-  const invite = await admin('POST', '/Bluefin/Accounts/Mesh/Invite', {
-    intent: 'device_connect', includeImages: false, lifetimeSeconds: 300
-  })
+  // A disposable native reviewer verifies exactly one outstanding prompt
+  // for this request. Never use a real operator socket or browser credential.
+  const path = '/Bluefin/Accounts/Mesh/Invite'
+  const body = { intent: 'device_connect', includeImages: false, lifetimeSeconds: 300 }
+  const prompt = await admin('POST', path, body, 428)
+  assert.equal(prompt.code, 'native_approval_required')
+  assert.equal(prompt.action, 'Issue an invitation')
+  const inbox = await owner({action:'pendingApprovals'})
+  assert.equal(inbox.length, 1)
+  const [entry] = inbox
+  assert(entry.id === prompt.id && entry.action === prompt.action && entry.approved === false)
+  const digest = createHash('sha256')
+  for (const part of ['POST', path, '', JSON.stringify(body)]) {
+    const length = Buffer.alloc(8)
+    length.writeBigUInt64BE(BigInt(Buffer.byteLength(part)))
+    digest.update(length).update(part)
+  }
+  assert(entry.requestDigest === digest.digest('hex'), 'Invitation review did not match')
+  assert((await owner({action:'approveRequest',id:prompt.id})).approved === true)
+  const invite = await admin('POST', path, body)
+  assert.deepEqual(await owner({action:'pendingApprovals'}), [])
   assert(invite.code && invite.singleUse && invite.intent === 'device_connect')
   return invite.code
 }
@@ -250,9 +262,14 @@ async function startBrowser() {
 
 async function unlock(page, existing = false) {
   await page.locator(existing ? '#existing' : '#unlock').click()
-  await page.waitForFunction(() => !document.querySelector('#gate') || !document.querySelector('#unlock').disabled)
-  if (await page.locator('#gate').count()) await page.locator('#unlock').click()
+  await page.waitForFunction(() => !!document.querySelector('canvas') ||
+    !document.querySelector('#gate') || !document.querySelector('#unlock').disabled)
+  if (await page.locator('#gate #unlock:enabled').count()) await page.locator('#unlock').click()
   await page.locator('canvas').first().waitFor({ state:'attached', timeout: 30000 })
+  await loadClient(page)
+}
+
+async function loadClient(page) {
   await page.waitForFunction(() => !!navigator.serviceWorker.controller)
   const assets = '/assets/' + readdirSync(join(site, 'assets'))[0]
   if (live) {
@@ -269,6 +286,38 @@ async function unlock(page, existing = false) {
 
 let firstBrowser
 const authorizedPeers = new Map()
+async function resumeMatchedBrowsers(issuer, recipient) {
+  stage = 'Save a matched device and a pending recipient on the earlier release'
+  const pair = [issuer, recipient]
+  const records = () => Promise.all(pair.map(page => page.evaluate(async () => {
+    const state = JSON.parse(await client.webDeviceLinks('{"operation":"status"}',true))
+    return {peer:state.peers.length === 1 && state.peers[0].id, pending:!!state.pending,
+      issuing:!!state.issuing, profile:bluefinConnectStorage.namespace}
+  })))
+  let before
+  await until(async () => {
+    before = await records()
+    // The old library offer can hold the recipient at Confirming even
+    // though the issuer has already persisted that recipient's identity.
+    return before[0].peer && before[0].issuing && before[1].pending
+  },75000)
+  assert(before.every(r => r.profile))
+  await Promise.all(pair.map(p => p.goto('about:blank')))
+  site = resolve(upgrade)
+  stage = 'Resume existing browsers with the original passkeys and no new invitation'
+  await Promise.all(pair.map(async page => {
+    await page.goto(origin + '/')
+    await unlock(page)
+    await page.locator('#gate').waitFor({state:'detached',timeout:90000})
+  }))
+  await until(async () => (await records()).every((r,i) =>
+    r.peer && (!before[i].peer || r.peer === before[i].peer) &&
+    r.profile === before[i].profile && !r.pending && !r.issuing),75000)
+  await until(() => issuer.evaluate(async () => (await sources()).length === 1))
+  if (!await issuer.locator('#connect-dialog').isVisible()) await issuer.touchscreen.tap(307,29)
+  console.log('Both original profiles resumed the matched link without another code.')
+}
+
 async function receive(name, code, count, issuer) {
   stage = name + ' profile unlock'
   const context = await browser.newContext({
@@ -390,6 +439,7 @@ async function receive(name, code, count, issuer) {
     assert.equal((await owner({action:'grantLibrary',endpoint})).autoShareLibrary,false)
     authorizedPeers.set(endpoint.join('.'),endpoint)
   } else if (issuer) {
+    if (upgrade && name === 'B') await resumeMatchedBrowsers(issuer,page)
     stage = name + ' device only, then explicit sharing'
     const list = issuer.locator('#pair-devices')
     const introduced = friends && name === 'C'
@@ -397,7 +447,13 @@ async function receive(name, code, count, issuer) {
     const share = target.getByRole('button',{name:introduced ? /^Share / : 'Share Original library'})
     await share.waitFor({timeout:60000})
     assert.equal(await page.evaluate(async () => (await sources()).length), 0)
-    checkGrants(count-1)
+    if (upgrade && name === 'B') {
+      // An old automatic offer may have registered a pending request.
+      // It must never become a library session without explicit review.
+      assert.equal(db.prepare('SELECT count(*) n FROM BluefinMeshSessions').get().n,1)
+      const rows = db.prepare('SELECT State FROM BluefinDeviceAccess').all()
+      assert(rows.length <= 1 && rows.every(row => row.State === 'pending'))
+    } else checkGrants(count-1)
     await share.tap()
     stage = name + ' library and permission selection'
     const mode = list.getByRole('combobox',{name:'Access'})
@@ -440,9 +496,14 @@ async function issue(page, name) {
   stage = name + ' QR issuance'
   if (!await page.locator('#connect-dialog').isVisible()) await page.touchscreen.tap(307, 29) // Connect in the phone toolbar
   await page.locator('#pair-show').waitFor({timeout:10000})
-  await page.setViewportSize({ width: 1366, height: 850 })
-  assert.equal(await page.locator('#pair-scope').inputValue(),'device')
-  assert.equal(await page.locator('#pair-auto').count(),0)
+  // Keep both screens at phone size through the comparison and library review.
+  if (!useShortCode) await page.setViewportSize({ width: 1366, height: 850 })
+  if (upgrade && name === 'A') {
+    await page.locator('#pair-scope').selectOption('libraries')
+  } else {
+    assert.equal(await page.locator('#pair-scope').inputValue(),'device')
+    assert.equal(await page.locator('#pair-auto').count(),0)
+  }
   if (friends) await page.locator('#pair-expiry').selectOption('86400')
   await page.locator('#pair-show').tap()
   await page.locator('#pair-qr[src]').waitFor({timeout:6000})
@@ -461,6 +522,20 @@ async function issue(page, name) {
   })
   console.log(name, 'decoded the displayed invitation')
   return code
+}
+
+async function playFromHome(viewer) {
+  // In this 390 x 844 fixture the only library title is the Home hero.
+  await viewer.touchscreen.tap(95, 340)
+  await viewer.waitForFunction(() => {
+    const video = document.querySelector('#media')
+    return video && video.videoWidth && !video.paused && video.readyState >= 2
+  }, null, {timeout:20000})
+  const start = await viewer.evaluate(() => document.querySelector('#media').currentTime)
+  await viewer.waitForFunction(t => {
+    const video = document.querySelector('#media')
+    return video && !video.paused && video.currentTime > t + 4 && video.getVideoPlaybackQuality().totalVideoFrames > 1
+  }, start, {timeout:12000})
 }
 
 async function verifyMedia(page, name, play = false, lan = false) {
@@ -646,9 +721,19 @@ async function restore(page, name, count, play = false) {
   const early = useShortCode && name.startsWith('A ')
   await wait(early ? 1200 : 2500)
   if (early) {
+    // A slow host can still have the launch surface over the toolbar.
+    // Exercise early Connect when available without tapping through that surface.
+    await page.waitForFunction(() => !document.querySelector('#gate') ||
+      document.querySelector('#browse-now')?.getClientRects().length)
+    if (await page.locator('#browse-now').isVisible()) {
+      await page.locator('#browse-now').tap({timeout:2000}).catch(async error => {
+        if (await page.locator('#gate').count()) throw error
+      })
+    }
+    await page.locator('#gate').waitFor({state:'detached'})
     await page.touchscreen.tap(307, 29)
     await page.locator('#pair-show').waitFor({timeout:5500})
-    console.log('A opened Connect while its saved library was restoring')
+    console.log('A opened Connect after unlocking the saved profile')
   }
   await until(() => page.evaluate(async n => platform.meshRemembered() && (await sources()).length === n, count))
   if (count) await verifyMedia(page, name, play)
@@ -868,7 +953,45 @@ try {
     assert(await a.evaluate(async () => (await platform.recentMeshHome('0'.repeat(64))) === undefined))
     console.log('Protected Home metadata saved. Different account scope returned no rows.')
   }
-  if (automaticStorage) {
+  if (env.BLUEFIN_TEST_INVITE_RESTORE === '1') {
+    stage = 'Restore verified Home while a 24-hour invitation is open'
+    await a.touchscreen.tap(307,29)
+    await a.locator('#pair-expiry').selectOption('86400')
+    await a.locator('#pair-show').tap()
+    await a.locator('#pair-qr[src]').waitFor()
+    const original = await a.locator('#pair-link').inputValue()
+    assert(original.length > 0)
+    // Hold only this test's disposable library. A retry must preserve the
+    // profile, keep Home private and finish with the original invitation.
+    assert(server.kill('SIGSTOP'))
+    try {
+      await a.reload({waitUntil:'domcontentloaded'})
+      await a.locator('#unlock').tap()
+      await a.locator('#retry-library').waitFor({timeout:30000})
+      assert(await a.locator('#load-progress:indeterminate').isVisible())
+      assert.match(await a.locator('#unlock').innerText(),/Profile unlocked/)
+      assert(!(await a.locator('#gate').innerText()).includes('Bluefin Relay Fixture'))
+      await a.locator('#retry-library').tap()
+      assert(await a.locator('#retry-library').isDisabled())
+    } finally {
+      server.kill('SIGCONT')
+    }
+    await a.locator('#gate').waitFor({state:'detached',timeout:90000})
+    await loadClient(a)
+    await verifyMedia(a,'Restored library with invitation open')
+    await a.touchscreen.tap(307,29)
+    await a.locator('#pair-qr[src]').waitFor()
+    assert(original === await a.locator('#pair-link').inputValue(), 'Invitation changed on reload')
+    stage = 'Close Connect and play from the restored Home with the invitation still active'
+    await a.locator('#pair-close').tap()
+    await a.locator('#connect-dialog').waitFor({state:'hidden'})
+    await a.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))
+    await playFromHome(a)
+    checkGrants(1)
+    assert.deepEqual(failures,[])
+    clearTimeout(timer)
+    console.log('Home reopened with the same library and the original invitation still open.')
+  } else if (automaticStorage) {
     await automaticStorageTest(a)
     assert.deepEqual(failures, [])
     clearTimeout(timer)
@@ -898,17 +1021,7 @@ try {
       controlObserver.observe(document.body, {subtree:true, childList:true, attributes:true,
         attributeFilter:['data-flat','hidden','data-ready']})
     })
-    // In this 390 x 844 fixture the only library title is the Home hero.
-    await viewer.touchscreen.tap(95, 340)
-    await viewer.waitForFunction(() => {
-      const video = document.querySelector('#media')
-      return video && video.videoWidth && !video.paused && video.readyState >= 2
-    }, null, {timeout:20000})
-    const start = await viewer.evaluate(() => document.querySelector('#media').currentTime)
-    await viewer.waitForFunction(t => {
-      const video = document.querySelector('#media')
-      return video && !video.paused && video.currentTime > t + 4 && video.getVideoPlaybackQuality().totalVideoFrames > 1
-    }, start, {timeout:12000})
+    await playFromHome(viewer)
     if (roomEnd) {
       stage = 'Retire and replay a connected movie without replacing the seated Den'
       const room = viewer.locator('#bf-room[data-ready]')

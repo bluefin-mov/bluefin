@@ -687,7 +687,7 @@ pub(crate) fn update_profile(profile: Profile, remember: bool, suspended: bool) 
                             } else if store.journal.receivers.iter().any(|receiver| {
                                 receiver.adopted && receiver.state == DeviceAccessStatus::Approved
                             }) && store.journal.handoffs.pending() {
-                                "Library access saved. Sharing with other devices in the background."
+                                "Your library is available here. A share is still pending."
                             } else if store.journal.handoffs.pending()
                                 || store
                                     .journal

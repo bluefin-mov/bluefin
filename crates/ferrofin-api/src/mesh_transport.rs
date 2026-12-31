@@ -198,9 +198,11 @@ pub async fn run(
                     // Bound each device connection lifetime independently from
                     // individual frame deadlines; a reconnect proves the key again.
                     let Some(owner) = state.mesh_accounts().cloned() else { return; };
+                    let Some(device) = connection.peer_device() else { return; };
+                    let peer = device.public_key().to_owned();
                     tokio::select! {
                         biased;
-                        () = owner.wait_for_retirement() => {},
+                        () = owner.wait_for_retirement(&peer, None) => {},
                         _ = tokio::time::timeout(Duration::from_hours(6), serve_connection(&mut connection, state, app)) => {},
                     }
                     connection.close().await;
@@ -265,6 +267,7 @@ async fn serve_connection(
             tokio::pin!(path);
             loop {
                 tokio::select! {
+                    () = service.wait_for_retirement(&peer, Some(&session_id)) => return Err(denied()),
                     result = &mut path => return result.map_err(transport),
                     _ = tokio::time::sleep(Duration::from_secs(15)) => {
                         require_network(&state)?;
@@ -320,16 +323,12 @@ async fn serve_connection(
             if request.version != 1 || request.body.binding != connection.binding() {
                 return Err(denied());
             }
-            forward(
-                connection,
-                &state,
-                &service,
-                &peer,
-                &origin,
-                &app,
-                request.body,
-            )
-            .await?;
+            let session_id = request.body.session_id.clone();
+            tokio::select! {
+                biased;
+                () = service.wait_for_retirement(&peer, Some(&session_id)) => return Err(denied()),
+                result = forward(connection, &state, &service, &peer, &origin, &app, request.body) => result?,
+            }
         } else {
             let native_options = kind == Some("passkey_options");
             let request_id = request

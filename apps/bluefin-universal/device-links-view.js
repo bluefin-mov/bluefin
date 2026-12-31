@@ -81,6 +81,7 @@ function create({engine,changed,logo,account,playPeer,stopPeer,beforeForgetPeer,
    if(old?.invitation&&!state.invitation&&state.peers.length>=(old.peers.length||0))notice='This code has been used or retired. Select the fin when you are ready for another device.';
    if(old?.pending&&!state.pending)notice=operation==='cancelPending'?'The saved device request was canceled.':operation==='clearExpired'?'The expired device request was cleared.':'Devices linked. Choose a resource separately when you want to share it.';
    if(operation==='claim')code='';
+   if(operation==='joinBrowser')notice='Browser approved. Only separately shared libraries are available.';
    try{await image();}catch(error){problem=String(error.message||error);}
   }catch(error){if(current()){
    problem=String(error.message||error);automatic=false;
@@ -281,7 +282,12 @@ function create({engine,changed,logo,account,playPeer,stopPeer,beforeForgetPeer,
   if(!state){const refresh=button('Show linked devices',()=>act('status'),'plain');refresh.id='bluefin-device-refresh';management.append(refresh);}
   if(state){const peers=node('section',undefined,'group');peers.append(node('h3','Linked devices'));
    if(!state.peers.length)peers.append(node('p','No device is linked yet.','secondary'));
-   for(const peer of state.peers){const row=node('article',undefined,'connection-peer');row.append(node('strong',peer.label),node('p',peer.id,'code'),button('Remove link',async()=>{await beforeForgetPeer?.(peer.id);await act('forget',{id:peer.id});},'plain'));peers.append(row);}management.append(peers);
+   for(const peer of state.peers){const row=node('article',undefined,'connection-peer');row.append(node('strong',peer.label),node('p',peer.id,'code'),button('Remove link',async()=>{await beforeForgetPeer?.(peer.id);await act('forget',{id:peer.id});},'plain'));
+    if(!server&&!requestOwner&&remember&&globalThis.bluefinConnectStorage?.restricted===true){
+     row.append(button('Request browser approval',()=>act('joinBrowser',{id:peer.id}),'plain'),
+      node('p','Choose Review browser on this linked device first. Approval does not share any libraries or allow Remote.','secondary'));
+    }
+    peers.append(row);}management.append(peers);
   }
   if(!server&&state?.peers.length){
    const songs=node('section',undefined,'group');songs.append(node('h3','Share a selected song'));

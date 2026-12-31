@@ -506,7 +506,7 @@ pub mod web_match {
             .await
             .and_then(|invite| invite.to_code())
             .map_err(|_| {
-                "No match confirmed. For a typed code, compare both screens. On this phone, choose Copy for Bluefin in the app, then paste here."
+                "No match confirmed. Keep both screens open and compare the numbers, or ask for a private invitation link."
                     .into()
             })
     }

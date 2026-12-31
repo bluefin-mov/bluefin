@@ -24,7 +24,7 @@ covers the Connect model and verifier, schema upgrade, NAS handoffs, stream
 revocation, native identity, update verifier, operator CLI and approval page.
 The unchanged client-boundary scanner runs for all native clients. The
 release verifier reassembles the signed stdout records per step. It checks
-27 Connect, 19 Remote and 42 Screen counterexamples separately and requires
+39 Connect, 19 Remote and 42 Screen counterexamples separately and requires
 the exact [ignored Rust test inventory](../../docs/bluefin/connect-test-exclusions.md).
 These checks cover source evidence only. Open device, relay and timing
 qualification items still block deployment.
@@ -100,7 +100,7 @@ Test signed apps on actual devices separately.
 Provision the protected release worker outside the source checkout. Set
 `BLUEFIN_FORGE_CHECKOUT` to a trusted checkout of the latest Forge main.
 The executable must also match the reviewed Bluefin checksum. Store
-`run.prov` and `apple.prov` under `$BLUEFIN_FORGE_RECEIPTS/$COMMIT/`
+`run.prov`, `apple.prov` and `latency.prov` under `$BLUEFIN_FORGE_RECEIPTS/$COMMIT/`
 on a private read-only mount. Retain these protected values independently
 of incoming evidence and review any change before accepting a new pin.
 
@@ -108,13 +108,21 @@ of incoming evidence and review any change before accepting a new pin.
 | --- | --- | --- |
 | Linux | `BLUEFIN_FORGE_PUBLIC_KEY` | `BLUEFIN_FORGE_WORKFLOW_SHA256` |
 | Apple | `BLUEFIN_APPLE_FORGE_PUBLIC_KEY` | `BLUEFIN_APPLE_FORGE_WORKFLOW_SHA256` |
+| Linux game timing | `BLUEFIN_FORGE_PUBLIC_KEY` | `BLUEFIN_LATENCY_FORGE_WORKFLOW_SHA256` |
+
+Run the wall-clock test separately on the same clean source revision.
+Use the Linux producer commands above with `gates/connect/latency.json`,
+a unique ID and `latency.prov`. Retain failed attempts too. Verify the
+digest from `ci check` independently. The release gate reads the signed
+stdout and requires the exact ignored test to run once with all 64 samples
+under each of the four schedules. Source CI alone cannot satisfy this check.
 
 Run `python3 -I -B gates/connect/release.py "$COMMIT"` from the clean
 Bluefin checkout. Configure GitHub's protected `bluefin-release` environment
 and `BLUEFIN_FORGE_RUNNER` or the equivalent protected GitLab worker tagged
 `bluefin-forge`. On a mirror, provide `BLUEFIN_GITHUB_CHECKOUT` pointing
 at the matching official GitHub checkout for Forge's repository check.
-After verifying both statements the CLI refuses publication while the
+After verifying all three statements the CLI refuses publication while the
 Consolidation and release acceptance section in the Connect checklist
 contains incomplete items or the test inventory has open blockers. A
 signed source result remains useful for review while deployment is on hold.
@@ -123,11 +131,37 @@ Missing evidence must block publication. A successful status on GitHub
 alone is insufficient. Never grant untrusted pull requests these mounts.
 
 Both releases and manual web signing or Apple package preparation require
-the two signed runs. The local web preflight and inventory listing remain
+the three signed runs. The local web preflight and inventory listing remain
 available without release access. Evidence covers the tested source and
 the named checks. Continue verifying final artifact signatures, publisher
 checkpoints, deployment identity, device results and rollback readiness
 separately. No release job should infer a device approval from a CI run.
+
+## Independent qualification of a candidate artifact
+
+Use `python3 -I -B gates/connect/qualify.py "$COMMIT" "$ARTIFACT"` on a
+protected worker. This command has no signing, publication or activation
+authority. Production and web signing still require full qualification.
+It classifies the complete delta from the protected deployed revision
+`BLUEFIN_PRODUCTION_BASE`. It checks the same three source receipts.
+
+* `application` accepts only reviewed presentation files. Require regression,
+  security-baseline, package-isolation and rollback evidence.
+* `browser-approval` is the first scoped Connect feature. Also require
+  authenticated-consent, withdrawal, migration and physical-acceptance.
+* `rollout` requires the entire release checklist and full-acceptance as
+  well. Changes to the kernel, storage, dependencies or an unclassified
+  combination need this level. A product label cannot lower it.
+
+Set `BLUEFIN_SCOPE_REVIEW` to the absolute path of the independently
+reviewed private JSON manifest outside the checkout. Pin its digest as
+`BLUEFIN_SCOPE_REVIEW_SHA256` in protected configuration. Include `schema`
+(`bluefin-qualification/v1`), `base`, `commit`, `category`, `artifact_sha256`,
+the sorted repository-relative `files`, `statements` (Linux, Apple and
+game statement hashes in order) and `evidence` mapping the exact names above
+to hashes of sibling files named `<name>.evidence`. Review the evidence
+and package isolation before pinning. Matching hashes establish which
+material was reviewed. They cannot evaluate the reviewer's conclusions.
 
 ## Live relay qualification
 

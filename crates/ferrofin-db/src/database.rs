@@ -263,7 +263,7 @@ impl Database {
             crate::normalized_usernames::preflight(&mut conn).await?;
             adopt_jellyfin_database(&mut conn, path).await?;
             let snapshot = backup_before_migrations(&mut conn, path).await?;
-            MIGRATOR.run(&mut conn).await?;
+            crate::bluefin_upgrade::migrate(&mut conn, &MIGRATOR).await?;
             // Every boot, and never fatal (a failure warns and the next boot
             // tries again): see `drop_planner_statistics`.
             match drop_planner_statistics(&mut conn).await {
@@ -1598,7 +1598,7 @@ const JELLYFIN_12_2_OPTIONAL_MIGRATIONS: [&str; 4] = [
 /// aside — anything newer, older or partial is
 /// refused rather than half-adopted. `baselined_versions` are the Ferrofin
 /// migrations whose *shape* the database already has, or whose data change it
-/// must not get (`0010`, `0054`), recorded as applied without executing; every other
+/// must not get (`0010`, `0067`), recorded as applied without executing; every other
 /// migration runs.
 #[derive(Debug, Clone, Copy)]
 pub struct JellyfinGeneration {
@@ -1625,7 +1625,7 @@ pub struct JellyfinGeneration {
 /// Ferrofin left undated) is baselined everywhere, because Jellyfin leaves a
 /// played row undated on purpose (`Video.PropagatePlayedState`, a
 /// `Played`-only `POST /UserItems/{id}/UserData`) and the adoption time is no
-/// play date; so is `0054` (which clears the resume positions builds before
+/// play date; so is `0067` (which clears the resume positions builds before
 /// v1.4.0 saved for songs and some video extras), because a Jellyfin database
 /// holds one only where a client set it through that endpoint, and Jellyfin
 /// keeps it; `0030` (the `NormalizedUsername` column and index)
@@ -1644,35 +1644,35 @@ pub const JELLYFIN_GENERATIONS: [JellyfinGeneration; 5] = [
         migration_ids: &JELLYFIN_10_11_8_MIGRATIONS,
         additional_ids: &[],
         optional_ids: &[],
-        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 10, 54],
+        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 10, 67],
     },
     JellyfinGeneration {
         name: "10.11.11",
         migration_ids: &JELLYFIN_10_11_8_MIGRATIONS,
         additional_ids: &JELLYFIN_10_11_X_ADDITIVE_MIGRATIONS,
         optional_ids: &[],
-        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 10, 30, 54],
+        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 10, 30, 67],
     },
     JellyfinGeneration {
         name: "12.0.0",
         migration_ids: &JELLYFIN_12_0_MIGRATIONS,
         additional_ids: &[],
         optional_ids: &JELLYFIN_12_0_OPTIONAL_MIGRATIONS,
-        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 10, 30, 32, 54],
+        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 10, 30, 32, 67],
     },
     JellyfinGeneration {
         name: "12.1.0",
         migration_ids: &JELLYFIN_12_0_MIGRATIONS,
         additional_ids: &JELLYFIN_12_1_ADDITIVE_MIGRATIONS,
         optional_ids: &JELLYFIN_12_1_OPTIONAL_MIGRATIONS,
-        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 10, 30, 32, 54],
+        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 10, 30, 32, 67],
     },
     JellyfinGeneration {
         name: "12.2.0",
         migration_ids: &JELLYFIN_12_0_MIGRATIONS,
         additional_ids: &JELLYFIN_12_2_ADDITIVE_MIGRATIONS,
         optional_ids: &JELLYFIN_12_2_OPTIONAL_MIGRATIONS,
-        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 10, 30, 32, 40, 54],
+        baselined_versions: &[1, 2, 3, 4, 5, 6, 7, 10, 30, 32, 40, 67],
     },
 ];
 
@@ -4087,10 +4087,12 @@ mod tests {
                 "{}: 0010 must not run on an adopted database",
                 generation.name
             );
-            // `0054` would clear a position a client set on a song through the API.
+            // 0054 creates the durable mesh revocation ledger on every path.
+            assert!(!generation.baselined_versions.contains(&54));
+            // `0067` would clear a position a client set on a song through the API.
             assert!(
-                generation.baselined_versions.contains(&54),
-                "{}: 0054 must not run on an adopted database",
+                generation.baselined_versions.contains(&67),
+                "{}: 0067 must not run on an adopted database",
                 generation.name
             );
         }
@@ -4295,7 +4297,7 @@ mod tests {
     }
 
     /// A position a client set on a song through `POST /UserItems/{id}/UserData`
-    /// is one Jellyfin keeps, so adoption keeps it: `0054`, which clears the
+    /// is one Jellyfin keeps, so adoption keeps it: `0067`, which clears the
     /// positions Ferrofin builds before v1.4.0 saved for songs, is recorded for
     /// an adopted database without running.
     #[tokio::test]
@@ -4348,12 +4350,12 @@ mod tests {
             "adoption keeps the song's position"
         );
         let ran_for: i64 = sqlx::query_scalar(
-            r#"SELECT execution_time FROM "_sqlx_migrations" WHERE version = 54"#,
+            r#"SELECT execution_time FROM "_sqlx_migrations" WHERE version = 67"#,
         )
         .fetch_one(db.pool())
         .await
-        .expect("0054 is recorded");
-        assert_eq!(ran_for, 0, "0054 is recorded without running");
+        .expect("0067 is recorded");
+        assert_eq!(ran_for, 0, "0067 is recorded without running");
     }
 
     /// A Ferrofin-native database keeps `0010`'s backfill: there a played row

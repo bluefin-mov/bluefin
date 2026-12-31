@@ -67,7 +67,13 @@ async fn actual_binary_receiver_isolates_public_http_and_retires_idle_browser() 
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
-    let scope = root.join("independent");
+    let mesh = root.join("mesh.json");
+    let legacy = std::fs::read(&mesh).unwrap();
+    let mut config: Value = serde_json::from_slice(&legacy).unwrap();
+    config.as_object_mut().unwrap().remove("compatibility_only");
+    std::fs::write(&mesh, serde_json::to_vec(&config).unwrap()).unwrap();
+    refused(root, Some(&mesh), "Provision signed Connect membership").await;
+    let scope = root.join("identity/membership");
     std::fs::create_dir(&scope).unwrap();
     // The signed installation has an allowlist but no corresponding SQL grant.
     // Neither its proof nor a working compatibility credential should serve data.
@@ -84,6 +90,17 @@ async fn actual_binary_receiver_isolates_public_http_and_retires_idle_browser() 
     private_file(&scope.join("members.json"), &policy);
     private_file(&pin, &Sha256::digest(&policy));
     let mut running = Process::start_with_controls(root, &[], false, None, Some(&scope)).await;
+    let witness = root.join("identity/.bluefin-membership-head");
+    assert_eq!(
+        std::fs::read(&witness).unwrap(),
+        Sha256::digest(&policy).to_vec()
+    );
+    for base in ["identity", "data"] {
+        assert_eq!(
+            std::fs::read(root.join(base).join(".bluefin-signed-membership")).unwrap(),
+            b"v1\n"
+        );
+    }
     let route = |path: &str| format!("{}{path}", running.base);
     assert_eq!(
         client
@@ -186,5 +203,55 @@ async fn actual_binary_receiver_isolates_public_http_and_retires_idle_browser() 
             .await
             .unwrap()
             .contains("PQ mesh transport stopped")
+    );
+    private_file(&pin, &Sha256::digest(&policy));
+    std::fs::remove_file(&witness).unwrap();
+    refused(
+        root,
+        Some(&mesh),
+        "Missing independently retained Connect policy head",
+    )
+    .await;
+    std::fs::write(&mesh, legacy).unwrap();
+    refused(
+        root,
+        Some(&mesh),
+        "Cannot activate compatibility credentials",
+    )
+    .await;
+    refused(
+        root,
+        None,
+        "Signed Connect membership requires the mesh listener",
+    )
+    .await;
+}
+
+/// The server must refuse a missing policy before opening an HTTP listener.
+/// Check both the normal startup default and accidental changes after adoption.
+async fn refused(root: &Path, mesh: Option<&Path>, expected: &str) {
+    let mut command = tokio::process::Command::new(candidate());
+    command
+        .env_clear()
+        .current_dir(root)
+        .kill_on_drop(true)
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("FERROFIN_DATA_DIR", root.join("data"))
+        .env("FERROFIN_CONFIG_DIR", root.join("config"))
+        .env("FERROFIN_CACHE_DIR", root.join("cache"))
+        .env("FERROFIN_WEB_DIR", root.join("web"))
+        .env("FERROFIN_BIND_ADDR", "127.0.0.1");
+    if let Some(config) = mesh {
+        command.env("BLUEFIN_MESH_CONNECT_CONFIG", config);
+    }
+    let output = tokio::time::timeout(DEADLINE, command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!output.status.success());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        message.contains(expected) || String::from_utf8_lossy(&output.stdout).contains(expected),
+        "missing startup refusal for {expected}"
     );
 }

@@ -19,7 +19,7 @@ INPUTS = (GRANT, TRUST, GRANT.parent / 'native/identity.rs', GRANT.parent / 'nat
           GRANT.parent / 'native/updates.rs', GRANT.parent / 'native/review.rs',
           GRANT.parent / 'native/tls.rs', GRANT.parent / 'transport.rs', GRANT.parent / 'watch.rs',
           GRANT.parent / 'framing.rs', GRANT.parent / 'library_forward.rs', GRANT.parent / 'account/mesh_proxy.rs',
-          GRANT.parent / 'membership.rs', GRANT.parent / 'device_link_journal.rs',
+          GRANT.parent / 'personal_screen.rs', GRANT.parent / 'membership.rs', GRANT.parent / 'membership_consent.rs', GRANT.parent / 'device_link_journal.rs',
           GRANT.parent / 'account/authority.rs', GRANT.parent / 'account/authority/operation.rs',
           GRANT.parent / 'account/authority/ledger.rs', GRANT.parent / 'account/mesh_connection.rs',
           GRANT.parent / 'library_link.rs', GRANT.parent / 'library_link_runtime.rs',
@@ -30,7 +30,7 @@ INPUTS = (GRANT, TRUST, GRANT.parent / 'native/identity.rs', GRANT.parent / 'nat
           ROOT / 'apps/bluefin-universal/src/mesh_library_links.rs',
           ROOT / 'apps/bluefin-universal/src/mesh.rs', ROOT / 'apps/bluefin-universal/src/web_device_links.rs',
           HERE / 'authority.in', HERE / 'Connect.tla', HERE / 'Connect.cfg', HERE / 'Membership.tla', HERE / 'Membership.cfg',
-          HERE / 'verify.py', forge.HERE / 'verify.py', forge.HERE / 'tools.sha256')
+          HERE / 'Receiver.tla', HERE / 'Receiver.cfg', HERE / 'verify.py', forge.HERE / 'verify.py', forge.HERE / 'tools.sha256')
 
 
 def snapshot():
@@ -56,9 +56,14 @@ def run(out, archive=None):
         shutil.copyfile(HERE / 'authority.in', k / 'lib.rs')
         cmd = [tools['kani-driver'], 'lib.rs', '--solver', 'cadical']
         kani = forge.prove(k, tools['forge'], cmd, [GRANT.name, TRUST.name, 'lib.rs'],
-                           dict(kind='kani', harnesses=dict(bounded_session=3, exact_service_and_lifetime=6, exact_trust=5, pinned_library=3, receiver_scope=3)),
+                           dict(kind='kani', harnesses=dict(bounded_session=3, exact_service_and_lifetime=6, exact_trust=5, pinned_library=3, receiver_activation=3, receiver_rotation=3, receiver_scope=3)),
                            binding, name='bluefin-connect')
         for before, after, reason in [
+            ('mesh && !compatibility', 'mesh', 'signed listener by default'),
+            ('!provisioned && !adopted', '!provisioned', 'no compatibility after adoption'),
+            ('!provisioned && !adopted', '!adopted', 'no standalone after adoption'),
+            ('sequence >= prior', 'true', 'no extended lease or stale head'),
+            ('next.1 <= old.1', 'true', 'no extended lease or stale head'),
             ('start_ms <= now_ms', 'true', 'bounded session interval'),
             ('end_ms - start_ms <= SESSION_MS', 'true', 'bounded session interval'),
             ('generation == expected', 'true', 'current issuer and unambiguous session'),
@@ -110,12 +115,26 @@ def run(out, archive=None):
                               ("replacement' = c /\\ head' = head + 1 /\\ active' = {}",
                                "replacement' = c /\\ head' = head + 1 /\\ UNCHANGED active")]:
             forge.reject(t, cmd, 'Membership.tla', before, after, 'Invariant Current is violated', 12)
+        for filename in ('Receiver.tla', 'Receiver.cfg'):
+            shutil.copyfile(HERE / filename, t / filename)
+        cmd[-2:] = ['Receiver.cfg', 'Receiver.tla']
+        receiver = forge.prove(t, tools['forge'], cmd,
+                               ['Receiver.cfg', 'Receiver.tla', 'tla2tools.jar'],
+                               dict(kind='tlc', states=956), binding, name='bluefin-receiver')
+        for before, after in [(r'image=pin /\ ready', r'TRUE /\ ready'),
+                              ('staged=pending', 'db=pending'),
+                              (r"live'=live \cap Rights(i)", "live'=live"),
+                              (r'g \in Rights(image)', r'g \in All'),
+                              (r'age<2 /\ live', r'age<=2 /\ live'),
+                              ("consent'=TRUE", "consent'=FALSE"),
+                              ('i<=tip', 'TRUE')]:
+            forge.reject(t, cmd, 'Receiver.tla', before, after, 'Invariant Safe is violated', 12)
     forge.require(snapshot() == sources and forge.check_tools() == tools, 'Inputs changed')
     if archive:
         forge.require(archive_hash == forge.digest(archive.read_bytes()), 'Source archive changed')
     with out.open('x') as f:
         json.dump(dict(sources=sources, source_archive_sha256=archive_hash,
-                       proofs=[kani, tlc, membership]), f, indent=2)
+                       proofs=[kani, tlc, membership, receiver]), f, indent=2)
 
 
 if __name__ == '__main__':
