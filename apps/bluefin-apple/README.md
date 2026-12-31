@@ -488,3 +488,12 @@ Run `RemoteDestinationTests` and
 the iOS and tvOS host test targets. Check that opening Remote alone starts
 no browser or gateway session, dismissing Safari returns to Remote, and
 cancelling a gateway review or leaving the app requires a fresh review.
+
+## Playback test compilation
+
+Run `bash tools/check-playback.sh` on a Mac with Xcode and both device SDKs.
+Set `TMPDIR` to a writable build volume to confine generated modules there.
+The check imports the GPUI builds into the native playback and room XCTest
+sources. Run `testContinueWatchingResumesOnAbsoluteTimeline` in the hosted
+test target on each device to measure its own fixture results. Keep those
+loopback timings separate from cold playback with an actual library.
