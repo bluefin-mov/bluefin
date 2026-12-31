@@ -61,6 +61,7 @@ class NativeRemoteActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        BrowserDisplayRefresh(this).attach()
         getSystemService(InputManager::class.java)?.registerInputDeviceListener(devices, null)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         onBackPressedDispatcher.addCallback(this) { leave() }

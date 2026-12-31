@@ -8,7 +8,7 @@ import QuartzCore
 
 @MainActor final class DisplayRefreshTests: XCTestCase {
     func testRequestsTheScreensMaximumWithoutAHardCodedCeiling() {
-        for maximum in [30, 60, 90, 120, 144, 165, 240] {
+        for maximum in [30, 60, 90, 120, 144, 165, 166, 240] {
             let range = BluefinDisplayRefresh.range(maximumFramesPerSecond: maximum)
             XCTAssertEqual(range.maximum, Float(maximum))
             XCTAssertEqual(range.preferred, Float(maximum))

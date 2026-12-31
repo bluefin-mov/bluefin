@@ -5,7 +5,7 @@ import org.junit.Test
 
 class DisplayRefreshPolicyTest {
     @Test fun supportsTheDisplaysActualMaximumWithoutA120HzCap() {
-        for (maximum in listOf(60f, 90f, 120f, 144f, 165f, 240f)) {
+        for (maximum in listOf(60f, 90f, 120f, 144f, 165f, 166f, 240f)) {
             assertEquals(maximum, browserRefreshRate(1440, 3200,
                 listOf(DisplayRefreshMode(1440, 3200, 60f), DisplayRefreshMode(1440, 3200, maximum))), 0f)
         }

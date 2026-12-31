@@ -12,6 +12,7 @@ import androidx.compose.ui.Modifier
 class MusicAssistantManagementActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState:Bundle?) {
         super.onCreate(savedInstanceState)
+        BrowserDisplayRefresh(this).attach()
         if(android.os.Build.VERSION.SDK_INT<28) { finish();return }
         val address=musicAssistantHttps(intent.getStringExtra("server").orEmpty())?:run{finish();return}
         val profile=intent.getStringExtra("profile")?.takeIf{it.matches(Regex("[0-9a-f]{64}"))}?:run{finish();return}

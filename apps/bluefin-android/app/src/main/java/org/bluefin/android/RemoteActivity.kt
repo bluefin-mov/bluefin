@@ -64,6 +64,7 @@ class RemoteActivity : ComponentActivity() {
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        BrowserDisplayRefresh(this).attach()
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         onBackPressedDispatcher.addCallback(this) {
             if (showingGatewayForm) menu(returningFromGateway = true) else leave()
