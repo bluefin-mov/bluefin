@@ -591,7 +591,7 @@ try {
       // Release a stopped finger on both legs. The rail samples wall time
       // and carries velocity for up to 65 ms. With back-to-back CDP calls
       // two equal drags can otherwise have different flick distances.
-      if (!hold) {
+      if (!hold && !cancel) {
         await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
         await page.waitForTimeout(100)
       }

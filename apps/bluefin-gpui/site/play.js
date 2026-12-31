@@ -512,6 +512,11 @@ function finish(message) {
 
 function controls(kind) {
   mode = kind
+  // Old guests stay on fixed-length frames. A legacy host sees a no-op.
+  if (kind === 2 && module.keypadTimingVersion?.() === 1) {
+    pending.push([4, 0, 0])
+    module.wakeGameGuest()
+  }
   keys.replaceChildren()
   $('main').classList.add('play')
   canvas.hidden = kind !== 2

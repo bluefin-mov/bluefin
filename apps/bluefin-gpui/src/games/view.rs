@@ -1368,7 +1368,7 @@ impl Bluefin {
                 }
             }
             Play::Lobby => body,
-            Play::Display if g.image.is_none() => body,
+            Play::Display if inviting || g.image.is_none() => body,
             Play::Display if phone => {
                 let size = (inner_width - 36.).min((height - 172.) * 2.).max(160.);
                 body.child(
@@ -1514,7 +1514,10 @@ impl Bluefin {
                     .text_center(),
             );
             if let Some(qr) = &room.qr {
-                let size = if matches!(play, Play::Lobby | Play::Receive | Play::Nes(_)) {
+                let size = if matches!(
+                    play,
+                    Play::Lobby | Play::Receive | Play::Nes(_) | Play::Display
+                ) {
                     // These rooms hide the game until all requested ports are present.
                     let reserve = if side { 170. } else { 264. };
                     let available = (height - reserve).max(224.).min(width - 46.).min(if tv {
@@ -1532,7 +1535,12 @@ impl Bluefin {
                     .child(img(qr.clone()).flex_none().size(px(size)))
                     .child(text("Scan to join  ·  Keep this private", 14., WHITE))
             }
-            if side && matches!(play, Play::Lobby | Play::Receive | Play::Nes(_)) {
+            if side
+                && matches!(
+                    play,
+                    Play::Lobby | Play::Receive | Play::Nes(_) | Play::Display
+                )
+            {
                 stage = stage.max_w(px(width - 38.));
                 invite = invite.flex_none();
             }

@@ -1,4 +1,4 @@
-// Opt-in two-browser test. Read a real rendered QR in memory and send only
+// Opt-in multi-browser test. Read a real rendered QR in memory and send only
 // ephemeral game traffic through Connect. Never record a trace or invitation.
 import {createRequire} from 'node:module'
 import {readFileSync, existsSync} from 'node:fs'
@@ -42,7 +42,7 @@ async function screen() {
   return page
 }
 async function scan(page) {
-  for (let n = 0; n < 12; n++) {
+  for (let n = 0; n < 22; n++) {
     await page.waitForTimeout(1500)
     const {data, width, height} = PNG.sync.read(await page.screenshot())
     const gray = Uint8ClampedArray.from({length:width * height}, (_, i) => data[4 * i + 1])
@@ -54,6 +54,60 @@ async function scan(page) {
     return link
   }
   throw Error()
+}
+// The game starts on the execution phone. A waiting instruction keeps
+// its output blank until a second guest presses a key. The changed pixel
+// must cross the worker-to-display and display-to-keypad links.
+async function separateKeypad(host) {
+  const key = async k => {
+    await host.keyboard.press(k)
+    await host.waitForTimeout(400)
+  }
+  step = 'select a phone as worker'
+  for (let i = 0; i < 4; i++) await key('ArrowRight')
+  for (let i = 0; i < 7; i++) await key('ArrowDown')
+  await key('Enter')
+  await host.waitForFunction(() => window.bluefinPlayingGame === true)
+  step = 'scan worker invitation'
+  const first = await scan(host)
+  const worker = await screen()
+  await worker.goto(first)
+  await worker.tap('#join')
+  step = 'worker admission'
+  await worker.locator('#choose').waitFor()
+  await worker.setInputFiles('input', {
+    name:'fixture.ch8', mimeType:'application/octet-stream',
+    buffer:Buffer.from([0xf0, 0x0a, 0xf0, 0x29, 0xd1, 0x25, 0x12, 0x06]),
+  })
+  await worker.getByRole('button', {name:'3', exact:true}).waitFor()
+  await host.waitForTimeout(2700)
+  step = 'invite a separate controller'
+  await host.bringToFront()
+  if (process.env.BLUEFIN_TEST_WIDE_DISPLAY === '1') {
+    await host.setViewportSize({width:1280, height:800})
+  }
+  await host.waitForTimeout(1600)
+  if (!(await worker.locator('#status').textContent()).startsWith('Paused')) await key('Escape')
+  await host.waitForTimeout(830)
+  await key('ArrowDown')
+  await key('Enter')
+  const second = await scan(host)
+  if (second === first) throw Error()
+  const controller = await screen()
+  await controller.goto(second)
+  await controller.tap('#join')
+  step = 'keypad admission'
+  await controller.getByRole('heading', {name:'Remote keypad'}).waitFor()
+  const firstPixel = () => document.querySelector('canvas').getContext('2d').getImageData(0,0,1,1).data[1]
+  if (await controller.evaluate(firstPixel) !== 17) throw Error()
+  step = 'pixel round trip'
+  await controller.getByRole('button', {name:'3', exact:true}).tap()
+  await controller.waitForFunction(() =>
+    document.querySelector('canvas').getContext('2d').getImageData(0,0,1,1).data[1] === 252)
+  await controller.tap('#leave')
+  await worker.tap('#leave')
+  if (errors) throw Error()
+  console.log('Execution, display and keypad in three profiles passed at pixel ratio', scale)
 }
 try {
   const host = await screen()
@@ -71,30 +125,34 @@ try {
   }
   await host.locator('body > canvas').first().waitFor({state:'visible'})
   await host.waitForTimeout(1250)
-  step = 'open phone picker'
-  for (let i = 0; i < 6; i++) {
-    await host.keyboard.press('ArrowRight')
-    await host.waitForTimeout(180)
+  if (process.argv[4] === '--keypad') {
+    await separateKeypad(host)
+  } else {
+    step = 'open phone picker'
+    for (let i = 0; i < 6; i++) {
+      await host.keyboard.press('ArrowRight')
+      await host.waitForTimeout(180)
+    }
+    await host.waitForTimeout(900)
+    await host.touchscreen.tap(229, 206)
+    await host.waitForFunction(() => window.bluefinPlayingGame === true)
+    step = 'scan staged invitation'
+    const link = await scan(host)
+    const guest = await screen()
+    step = 'join'
+    await guest.goto(link)
+    await guest.tap('#join')
+    if (await guest.evaluate(() => location.hash)) throw Error()
+    step = 'select game'
+    await guest.getByRole('button', {name:/Signal Lane/}).tap()
+    step = 'play'
+    await guest.getByRole('heading', {name:'Player 1 controller'}).waitFor()
+    await guest.tap('[data-pad="16"]')
+    await guest.waitForTimeout(600)
+    await guest.tap('#leave')
+    if (errors) throw Error()
+    console.log('Passed game selection, controller and leave in separate browser profiles at pixel ratio', scale)
   }
-  await host.waitForTimeout(900)
-  await host.touchscreen.tap(229, 206)
-  await host.waitForFunction(() => window.bluefinPlayingGame === true)
-  step = 'scan staged invitation'
-  const link = await scan(host)
-  const guest = await screen()
-  step = 'join'
-  await guest.goto(link)
-  await guest.tap('#join')
-  if (await guest.evaluate(() => location.hash)) throw Error()
-  step = 'select game'
-  await guest.getByRole('button', {name:/Signal Lane/}).tap()
-  step = 'play'
-  await guest.getByRole('heading', {name:'Player 1 controller'}).waitFor()
-  await guest.tap('[data-pad="16"]')
-  await guest.waitForTimeout(600)
-  await guest.tap('#leave')
-  if (errors) throw Error()
-  console.log('Passed game selection, controller and leave in separate browser profiles at pixel ratio', scale)
 } catch {
   console.error('Live session stopped during', step)
   process.exitCode = 1
