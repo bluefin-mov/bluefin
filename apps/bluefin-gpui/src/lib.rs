@@ -3310,11 +3310,15 @@ impl Bluefin {
         // the hero, shortcuts and any messages. A data or viewport change
         // invalidates the measurement before the placeholder can be used.
         let skipped_header = viewport
-            .filter(|_| self.home_root() && !self.television && !cfg!(target_os = "tvos"))
+            .filter(|_| {
+                (self.home_root() || (self.all_titles && !self.searching))
+                    && !self.television
+                    && !cfg!(target_os = "tvos")
+            })
             .and_then(|page| {
                 self.scroll
                     .bounds_for_item(0)
-                    .filter(|bounds| page.outside_home(*bounds, false))
+                    .filter(|bounds| page.outside_content(*bounds, false))
             });
         if let Some(bounds) = skipped_header {
             header = div().flex_none().h(bounds.size.height);
@@ -3479,16 +3483,20 @@ impl Bluefin {
                 && self.shuffle.focus.is_none()
                 && !self.podcasts.controls_focused()
                 && self.finder.cursor.is_none();
+            let measured = self.rails.measured_title(index);
+            // A known height and width let flex layout skip intrinsic probes
+            // through the wrapped captions on every ancestor's sizing pass.
             let mut block = div()
                 .id(("block", index))
                 .flex()
                 .flex_col()
                 .flex_none()
-                .gap_2();
-            if (self.shelf == Shelf::Home || self.shelf == Shelf::Search)
+                .gap_2()
+                .when_some(measured, |d, b| d.w(b.size.width).h(b.size.height).min_h_0());
+            let heading = (self.shelf == Shelf::Home || self.shelf == Shelf::Search)
                 && self.sort == Sort::Featured
-                && (index == 0 || section(filtered[index - 1]) != section(item))
-            {
+                && (index == 0 || section(filtered[index - 1]) != section(item));
+            if heading {
                 block = block.child(
                     div()
                         .pt_3()
@@ -3497,9 +3505,36 @@ impl Bluefin {
                         .child(section(item)),
                 );
             }
-            let tile = surface::Target::from(item);
-            let action_tile = tile.clone();
-            let mut row = div()
+            let label = if item.source == requests::SOURCE
+                || item.source == public_search::apple::BOOKS
+            {
+                "Details"
+            } else if matches!(cinema::primary(item), Action::Play | Action::Read)
+                && material::progress(item).is_some()
+            {
+                "Resume"
+            } else if item.action == Action::Open {
+                "Open"
+            } else {
+                cinema::primary(item).label()
+            };
+            // Keep the full artwork lookahead, including the public preview
+            // sentinel. Remotes can focus neighboring controls offscreen.
+            let artwork_only = !heading
+                && !selected
+                && !self.television
+                && !cfg!(target_os = "tvos")
+                && viewport.zip(measured).is_some_and(|(page, bounds)| {
+                    page.outside_content(bounds, false)
+                });
+            // Only attach a measurement listener in the visible window, never
+            // to the full list during the first layout.
+            let (row, parts) = if measured.is_some() && !artwork_only {
+                self.rails.title_row(index, label)
+            } else {
+                (div(), None)
+            };
+            let mut row = row
                 .id(("title", index))
                 .cursor_pointer()
                 .flex()
@@ -3507,25 +3542,15 @@ impl Bluefin {
                 .gap_3()
                 .rounded(px(23.))
                 .p_3()
+                .when_some(measured.filter(|_| !heading), |d, b| {
+                    d.w(b.size.width).h(b.size.height).flex_none()
+                })
                 .bg(wash)
                 .when(selected, |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)))
                 .when(!selected, |d| d.hover(|d| d.bg(rgba((ink << 8) | 28))));
             let episode = item.shelf == Shelf::Podcasts
                 && item.parent.is_some()
                 && item.action == Action::Play;
-            // The show already has its artwork above the list. Reserve a single
-            // fixed Play target, then wrap to the remaining measured width.
-            let row_title = if episode {
-                cinema::synopsis_copy(
-                    &item.title,
-                    (stage.width - 24. - 12. - 60.).max(32.),
-                    16.,
-                    2,
-                    cx,
-                )
-            } else {
-                item.title.clone()
-            };
             if episode {
                 row = row.min_h(px(92.));
             } else if let Some(art) = self.artwork(item) {
@@ -3567,6 +3592,25 @@ impl Bluefin {
                         ),
                 );
             }
+            if artwork_only {
+                list = list.child(block.child(row));
+                continue;
+            }
+            // The show already has its artwork above the list. Reserve a single
+            // fixed Play target, then wrap to the remaining measured width.
+            let row_title = if episode {
+                cinema::synopsis_copy(
+                    &item.title,
+                    (stage.width - 24. - 12. - 60.).max(32.),
+                    16.,
+                    2,
+                    cx,
+                )
+            } else {
+                item.title.clone()
+            };
+            let tile = surface::Target::from(item);
+            let action_tile = tile.clone();
             row = row
                 .child(
                     div()
@@ -3575,6 +3619,9 @@ impl Bluefin {
                         .flex_1()
                         .min_w_0()
                         .gap_1()
+                        .when_some(parts, |d, p| {
+                            d.w(p.caption.width).h(p.caption.height).flex_none()
+                        })
                         .child(
                             div()
                                 .line_clamp(2)
@@ -3602,47 +3649,30 @@ impl Bluefin {
                         ),
                 )
                 .child(
-                    self.button(
-                        "activate",
-                        if item.source == requests::SOURCE
-                            || item.source == public_search::apple::BOOKS
-                        {
-                            "Details"
-                        } else {
-                            if matches!(cinema::primary(item), Action::Play | Action::Read)
-                                && material::progress(item).is_some()
-                            {
-                                "Resume"
-                            } else if item.action == Action::Open {
-                                "Open"
+                    self.button("activate", label, ink)
+                        .px_3()
+                        .when_some(parts, |d, p| d.w(p.action.width).h(p.action.height))
+                        .when(episode, |d| {
+                            d.w(px(if material::progress(item).is_some() {
+                                88.
                             } else {
-                                cinema::primary(item).label()
-                            }
-                        },
-                        ink,
-                    )
-                    .px_3()
-                    .when(episode, |d| {
-                        d.w(px(if material::progress(item).is_some() {
-                            88.
-                        } else {
-                            60.
-                        }))
-                        .rounded_full()
-                        .bg(rgb(if selected { NAVY } else { material::LILAC }))
-                        .text_color(rgb(if selected {
-                            material::PAPER
-                        } else {
-                            NAVY
-                        }))
-                    })
-                    .flex_none()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.selected = index;
-                        this.select_target(&action_tile, false, cx);
-                        this.changed(cx);
-                    })),
+                                60.
+                            }))
+                            .rounded_full()
+                            .bg(rgb(if selected { NAVY } else { material::LILAC }))
+                            .text_color(rgb(if selected {
+                                material::PAPER
+                            } else {
+                                NAVY
+                            }))
+                        })
+                        .flex_none()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.selected = index;
+                            this.select_target(&action_tile, false, cx);
+                            this.changed(cx);
+                        })),
                 )
                 .on_click(cx.listener(move |this, _, w, cx| {
                     w.focus(&this.focus, cx);
@@ -4249,6 +4279,7 @@ impl Bluefin {
             self.sports_page(size.width.into(), scroll_insets, ink, cx)
                 .into_any_element()
         } else {
+            self.rails.display_metrics(w);
             self.library(
                 stage,
                 compact,

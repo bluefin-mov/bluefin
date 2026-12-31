@@ -883,6 +883,162 @@ fn virtual_titles_preserve_wrapping_sections_artwork_and_first_tap() {
 }
 
 #[test]
+fn large_title_lists_measure_only_visible_blocks_and_refine_wrapped_rows() {
+    let mut p = library_phone(1000, true);
+    p.window
+        .update(&mut p.app, |ui, _, cx| {
+            ui.library.rows[800].title =
+                "A long title that needs another line of text in the phone layout".into();
+            ui.library.rows[800].subtitle = "A subtitle that takes two lines as well".into();
+            ui.library.rows[801].subtitle.clear();
+            ui.changed(cx);
+        })
+        .unwrap();
+    p.draw();
+    let scroll = p.read(|ui| ui.scroll.clone());
+    assert!(scroll.children_count() < 40);
+    p.draw();
+    let initial = p.read(|ui| ui.rails.title_bounds(&scroll, 800).unwrap());
+    assert!(p.read(|ui| ui.rails.measured_title(800).is_none()));
+    scroll.set_offset(point(px(0.), px(330.) - initial.center().y));
+    p.draw();
+    p.draw();
+    let row = p.read(|ui| ui.rails.measured_title(800).unwrap());
+    let next = p.read(|ui| ui.rails.measured_title(801).unwrap());
+    assert!(row.size.height > next.size.height);
+    assert!(row.bottom() < next.top());
+    assert!((0..scroll.children_count()).any(|i| scroll.bounds_for_item(i) == Some(row)));
+    let height = scroll.max_offset();
+    scroll.set_offset(point(px(0.), -height.y));
+    p.draw();
+    p.draw();
+    let last = p.read(|ui| ui.rails.measured_title(999).unwrap());
+    assert!((0..scroll.children_count()).any(|i| scroll.bounds_for_item(i) == Some(last)));
+    assert!(last.top() + scroll.offset().y <= scroll.bounds().bottom());
+    assert!(scroll.children_count() < 40);
+    assert!(p.read(|ui| ui.rails.reveal_title(&scroll, 800)));
+    p.draw();
+    assert!((0..scroll.children_count()).any(|i| scroll.bounds_for_item(i) == Some(row)));
+}
+
+#[test]
+fn scrolling_titles_keep_the_measured_text_and_cancelled_tap_target() {
+    let mut p = library_phone(80, true);
+    p.window
+        .update(&mut p.app, |ui, _, cx| {
+            cx.set_reduce_motion(true);
+            ui.preferences.glass = true;
+            ui.in_menu = false;
+            ui.selected = 38;
+            ui.library.rows[38].title =
+                "Over the mountains and across the valley to the sea and back again".into();
+            ui.library.rows[38].subtitle =
+                "An extended description with enough words to wrap in portrait".into();
+            ui.changed(cx);
+        })
+        .unwrap();
+    p.draw();
+    let scroll = p.read(|ui| ui.scroll.clone());
+    let row = p.read(|ui| ui.rails.title_bounds(&scroll, 38).unwrap());
+    let extent = scroll.max_offset();
+    let lines = |p: &mut Phone| {
+        p.app
+            .update_window(p.window.into(), |_, w, _| {
+                w.painted_text()
+                    .into_iter()
+                    .filter(|line| {
+                        let y = line.bounds.center().y - scroll.offset().y;
+                        y >= row.top() && y <= row.bottom()
+                    })
+                    .map(|line| (line.text, line.x, line.baseline, line.bounds, line.mask))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+    };
+    scroll.set_offset(point(px(0.), px(370.) - row.center().y));
+    p.draw();
+    let first = lines(&mut p);
+    assert!(first.len() >= 5, "both captions should wrap: {first:?}");
+    assert!(first.iter().any(|line| &*line.0 == "Play"));
+    p.draw();
+    assert_eq!(lines(&mut p), first);
+    let offset = scroll.offset();
+    scroll.set_offset(offset - point(px(0.), px(29.)));
+    p.draw();
+    let moved = lines(&mut p);
+    assert_eq!(first.len(), moved.len());
+    for (before, after) in first.iter().zip(&moved) {
+        assert_eq!(before.0, after.0);
+        assert_eq!(before.1, after.1);
+        assert_eq!(before.3.top() - px(29.), after.3.top());
+    }
+    // Force a full layout at the same offset. Compare glyph positions,
+    // wrapping and clipping with the preceding scroll frame.
+    p.window
+        .update(&mut p.app, |ui, _, cx| ui.changed(cx))
+        .unwrap();
+    p.draw();
+    assert_eq!(lines(&mut p), moved);
+    assert_eq!(scroll.max_offset(), extent);
+    p.draw();
+    p.input(TouchPhase::Started, 106., 341.);
+    p.input(TouchPhase::Cancelled, 106., 341.);
+    assert!(p.read(|ui| ui.detail.is_none() && ui.player.is_none()));
+    p.tap(106., 341.);
+    assert!(p.read(|ui| ui.detail.as_ref().is_some_and(|t| t.id == "sample-38")));
+}
+
+#[test]
+fn an_artwork_neighbor_becomes_a_live_action_on_the_first_scroll_frame() {
+    let mut p = library_phone(60, true);
+    p.window
+        .update(&mut p.app, |ui, _, cx| {
+            ui.library.rows[30].action = Action::Browse;
+            ui.changed(cx);
+        })
+        .unwrap();
+    p.draw();
+    let scroll = p.read(|ui| ui.scroll.clone());
+    let row = p.read(|ui| ui.rails.title_bounds(&scroll, 30).unwrap());
+    // Selecting a window from the unclamped offset would leave the first
+    // part of this viewport blank until a second draw.
+    scroll.set_offset(point(px(0.), -scroll.max_offset().y - px(1200.)));
+    p.draw();
+    assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+    assert!(
+        p.app
+            .update_window(p.window.into(), |_, w, _| {
+                w.painted_text()
+                    .iter()
+                    .any(|line| line.text.ends_with("59"))
+            })
+            .unwrap()
+    );
+    scroll.set_offset(point(
+        px(0.),
+        scroll.bounds().bottom() + px(90.) - row.top(),
+    ));
+    p.draw();
+    assert!((0..scroll.children_count()).any(|i| scroll.bounds_for_item(i) == Some(row)));
+    scroll.set_offset(point(px(0.), px(440.) - row.center().y));
+    p.draw();
+    let button = p
+        .app
+        .update_window(p.window.into(), |_, w, _| {
+            w.painted_text()
+                .into_iter()
+                .find(|line| &*line.text == "Browse")
+                .expect("the new row should have a visible action")
+                .bounds
+                .center()
+        })
+        .unwrap();
+    p.tap(button.x.into(), button.y.into());
+    assert!(p.read(|ui| ui.parent.as_ref().is_some_and(|t| t.id == "sample-30")));
+    assert!(p.read(|ui| ui.detail.is_none()));
+}
+
+#[test]
 fn title_keys_reveal_the_logical_selection_after_a_touch_jump() {
     let mut p = library_phone(160, true);
     p.window
@@ -989,6 +1145,59 @@ fn measure_large_library_scroll() {
         samples.sort_unstable();
         println!("200 titles, cover arrival, {label}, median {} us", (samples[4] + samples[5]) / 2);
     }
+    drop(p);
+    measure_incremental_cover_scroll();
+}
+
+// Measure the UI work from delivery of a decoded thumbnail through painting
+// a scrolling list. Keep cold layout separate and report the entire tail.
+// This headless test cannot measure a physical display or network fetch.
+fn measure_incremental_cover_scroll() {
+    use std::time::Instant;
+    let setup = Instant::now();
+    let mut p = library_phone(10_000, true);
+    p.window
+        .update(&mut p.app, |ui, _, cx| {
+            for (index, row) in ui.library.rows.iter_mut().enumerate() {
+                row.id = uuid::Uuid::from_u128(index as u128 + 1).to_string();
+            }
+            ui.changed(cx);
+        })
+        .unwrap();
+    p.draw();
+    let cold_us = setup.elapsed().as_micros();
+    p.draw();
+    let scroll = p.read(|r| r.scroll.clone());
+    let extent = scroll.max_offset();
+    assert!(extent.y > px(100_000.));
+    let mut samples = Vec::with_capacity(64);
+    for frame in 0..64 {
+        let index = 2 + frame % 3;
+        let id = uuid::Uuid::from_u128(index as u128 + 1);
+        let y = (16 - (frame as i32 % 32 - 16).abs()) as f32 * 8.;
+        let start = Instant::now();
+        p.window
+            .update(&mut p.app, |ui, _, cx| {
+                ui.scroll.set_offset(point(px(0.), px(-y)));
+                instance::Library::deliver_test_cover(ui, id, cx);
+                cx.notify();
+            })
+            .unwrap();
+        p.draw();
+        samples.push(start.elapsed().as_micros());
+        assert_eq!(scroll.offset().y, px(-y));
+        assert_eq!(scroll.max_offset(), extent);
+        assert!(scroll.children_count() < 24);
+        assert!(p.read(|ui| ui.library.image(&ui.library.rows[index]).is_some()));
+    }
+    samples.sort_unstable();
+    println!(
+        "10000 titles, incremental cover scroll, fixture_to_first_draw_us={cold_us} frames={} median_us={} p95_us={} max_us={}",
+        samples.len(),
+        (samples[31] + samples[32]) / 2,
+        samples[60],
+        samples[63],
+    );
 }
 
 #[test]

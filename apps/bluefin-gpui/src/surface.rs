@@ -1,6 +1,6 @@
 //! Scrolling and interaction state owned by a single browse page.
 use crate::{Bluefin, Tile, decode};
-use gpui::{Bounds, Context, Pixels, ScrollHandle, Styled, div, px};
+use gpui::{Bounds, Context, Pixels, ScrollHandle, Size, Styled, div, px};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -19,10 +19,89 @@ pub(super) struct Rail {
 pub(super) struct Rails {
     handles: RefCell<HashMap<String, Rail>>,
     measured: Cell<Option<(f32, f32, Pixels)>>,
+    display: Cell<Option<(f32, Pixels)>>,
     pub home_sections: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     titles: RefCell<Vec<Bounds<Pixels>>>,
     title_count: Cell<usize>,
+    pending: RefCell<PendingTitles>,
+    title_parts: Rc<RefCell<HashMap<usize, TitleParts>>>,
 }
+
+// Keep only geometry. Artwork, text, selection and listeners belong to the
+// current frame, including when a cover arrives during a gesture.
+#[derive(Clone, Copy)]
+pub(super) struct TitleParts {
+    pub caption: Size<Pixels>,
+    pub action: Size<Pixels>,
+    label: &'static str,
+}
+
+// A large collection starts with a viewport-sized sample. Estimated bounds
+// are used for navigation and spacers only. Never constrain a caption until
+// its own block (including any heading) has actually been laid out.
+#[derive(Default)]
+struct PendingTitles {
+    rendered: Range<usize>,
+    exact: Vec<bool>,
+}
+
+impl PendingTitles {
+    fn begin(&mut self, page: &ScrollHandle, count: usize, height: f32) -> RowWindow {
+        // A refresh can occur deep in the list. Include both sides of the
+        // current offset, and leave room for the header and short rows.
+        let pitch = 96.;
+        let screen = (height / 48.).ceil() as usize + 6;
+        let center = ((-f32::from(page.offset().y) / pitch) as usize).min(count);
+        self.rendered = center.saturating_sub(screen)..count.min(center + screen);
+        self.exact = vec![false; count];
+        let space = |n| (n > 0).then(|| vertical_space(n, pitch - GAP));
+        RowWindow {
+            range: self.rendered.clone(),
+            before: space(self.rendered.start),
+            after: space(count - self.rendered.end),
+        }
+    }
+
+    fn measure(&mut self, page: &ScrollHandle, rows: &mut Vec<Bounds<Pixels>>) -> Option<()> {
+        let range = self.rendered.clone();
+        let first = 1 + usize::from(range.start != 0);
+        if rows.is_empty() {
+            let sample = page.bounds_for_item(first)?;
+            let mut typical = page.bounds_for_item(first + 1)?;
+            let gap = typical.top() - sample.bottom();
+            // When a collection changes under a deep scroll, preserve the
+            // provisional leading spacer instead of moving the visible item.
+            if range.start != 0 {
+                typical.size.height = px(96.) - gap;
+            }
+            let pitch = typical.size.height + gap;
+            let start = sample.top() - pitch * range.start as f32;
+            rows.extend((0..self.exact.len()).map(|i| {
+                typical.origin.y = start + pitch * i as f32;
+                typical
+            }));
+        }
+        // Only touch a hidden suffix when newly measured heights differ.
+        // The visible children already include each preceding height delta.
+        let mut delta = px(0.);
+        for (slot, index) in range.clone().enumerate() {
+            if self.exact[index] && delta == px(0.) {
+                continue;
+            }
+            let actual = page.bounds_for_item(first + slot)?;
+            delta = actual.bottom() - rows[index].bottom();
+            rows[index] = actual;
+            self.exact[index] = true;
+        }
+        if delta != px(0.) {
+            for row in &mut rows[range.end..] {
+                row.origin.y += delta;
+            }
+        }
+        Some(())
+    }
+}
+
 impl Rails {
     pub fn clear(&mut self) {
         self.handles.get_mut().clear();
@@ -33,12 +112,28 @@ impl Rails {
         self.home_sections.borrow_mut().clear();
         self.titles.borrow_mut().clear();
         self.title_count.set(0);
+        *self.pending.borrow_mut() = PendingTitles::default();
+        self.title_parts.borrow_mut().clear();
+    }
+
+    // A display change can alter pixel snapping without resizing the window.
+    pub fn display_metrics(&self, window: &gpui::Window) {
+        let metrics = (window.scale_factor(), window.rem_size());
+        if self
+            .display
+            .replace(Some(metrics))
+            .is_some_and(|old| old != metrics)
+        {
+            self.invalidate();
+        }
     }
 
     // The first layout measures real rows, including wrapped titles. During
     // scrolling keep their exact extents, but omit expensive offscreen children.
     pub fn viewport(&self, page: &ScrollHandle, width: f32, height: f32) -> Option<Viewport> {
-        let offset = page.offset().y;
+        // set_offset can overshoot either end. Choose the same rows that
+        // GPUI will expose when it clamps the offset during prepaint.
+        let offset = page.offset().y.clamp(-page.max_offset().y, px(0.));
         let (w, h, previous) = self.measured.replace(Some((width, height, offset)))?;
         let bounds = page.bounds();
         if w != width || h != height || bounds.size.height <= px(0.) {
@@ -58,14 +153,66 @@ impl Rails {
         count: usize,
     ) -> RowWindow {
         let mut rows = self.titles.borrow_mut();
-        // A new layout has one direct child per complete block, preceded by
-        // its header. Read that geometry once, before collapsing hidden runs.
-        if self.title_count.replace(count) != count || viewport.is_none() {
+        let mut pending = self.pending.borrow_mut();
+        let reset = self.title_count.replace(count) != count || viewport.is_none();
+        if reset {
             rows.clear();
-        } else if rows.is_empty() {
-            rows.extend((1..=count).filter_map(|i| page.bounds_for_item(i)));
+            self.title_parts.borrow_mut().clear();
+            *pending = PendingTitles::default();
         }
-        RowWindow::new(viewport, &rows, count, px(240.))
+        if count > 256 {
+            if reset || pending.measure(page, &mut rows).is_none() {
+                rows.clear();
+                self.title_parts.borrow_mut().clear();
+                return pending.begin(page, count, self.measured.get().map_or(844., |m| m.1));
+            }
+        } else if !reset && rows.is_empty() {
+            rows.extend((1..=count).filter_map(|i| page.bounds_for_item(i)));
+            if rows.len() != count {
+                rows.clear();
+            }
+        }
+        let window = RowWindow::new(viewport, &rows, count, px(240.));
+        pending.rendered = window.range.clone();
+        self.title_parts
+            .borrow_mut()
+            .retain(|i, _| window.range.contains(i));
+        window
+    }
+
+    // Unlike title_bounds, never fall back to the last frame's children on
+    // a fresh layout. They may be spacers, or belong to a different page.
+    pub fn measured_title(&self, index: usize) -> Option<Bounds<Pixels>> {
+        if self.pending.borrow().exact.get(index) == Some(&false) {
+            return None;
+        }
+        self.titles.borrow().get(index).copied()
+    }
+
+    pub fn title_row(&self, index: usize, label: &'static str) -> (gpui::Div, Option<TitleParts>) {
+        if let Some(parts) = self
+            .title_parts
+            .borrow()
+            .get(&index)
+            .filter(|p| p.label == label)
+        {
+            return (div(), Some(*parts));
+        }
+        let cache = self.title_parts.clone();
+        let row = div().on_children_prepainted(move |children, _, _| {
+            // Podcast episodes omit the artwork at the start of the row.
+            if let [.., caption, action] = children.as_slice() {
+                cache.borrow_mut().insert(
+                    index,
+                    TitleParts {
+                        caption: caption.size,
+                        action: action.size,
+                        label,
+                    },
+                );
+            }
+        });
+        (row, None)
     }
 
     pub fn title_bounds(&self, page: &ScrollHandle, index: usize) -> Option<Bounds<Pixels>> {
@@ -75,7 +222,12 @@ impl Rails {
         let rows = self.titles.borrow();
         if rows.is_empty() {
             // The first keyboard event can precede the first scroll frame.
-            page.bounds_for_item(index + 1)
+            let pending = self.pending.borrow();
+            let range = &pending.rendered;
+            if !range.contains(&index) {
+                return None;
+            }
+            page.bounds_for_item(1 + usize::from(range.start != 0) + index - range.start)
         } else {
             rows.get(index).copied()
         }
@@ -173,10 +325,10 @@ impl Viewport {
         first.min(count)..last.min(count)
     }
 
-    // A measured Home row uses the current scroll offset before layout.
+    // A measured row uses the current scroll offset before layout.
     // Keep a small overlap for art preparation without laying out another
     // screen of fallback jackets, captions and click targets on every pan.
-    pub fn outside_home(&self, bounds: Bounds<Pixels>, rail: bool) -> bool {
+    pub fn outside_content(&self, bounds: Bounds<Pixels>, rail: bool) -> bool {
         self.outside(bounds, rail, px(40.))
     }
 
