@@ -327,9 +327,9 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 /// value, with a warning naming each such setting that changed
 /// ([`Config::for_restart`]). A reload that fails (a `config.toml` that no
 /// longer parses or validates) is logged as an error naming the file, and the
-/// next lifetime runs on the configuration this one ran on: a server with no
-/// supervisor must not stop over an edit. A cold boot still fails fast, in
-/// `main`, before this is called.
+/// next lifetime runs on the configuration this one ran on for an embedded
+/// host. The supervised binary instead returns an error to the lock owner.
+/// A cold boot still fails fast, in `main`, before this is called.
 ///
 /// # Errors
 ///
@@ -341,11 +341,35 @@ pub async fn run_reloading(
     run_lifetimes(config, Some(&mut reload)).await
 }
 
+// Keep the embedded library entry points usable by their existing hosts.
+// The binary installs a requested hosted scope before Tokio.
+fn check_service_writer(config: &Config) -> anyhow::Result<()> {
+    use ferrofin_util::writer_scope;
+    if let Some(root) = writer_scope::root() {
+        writer_scope::verify()?;
+        anyhow::ensure!(config.data_dir == root, "service writer root mismatch");
+        for path in [&config.config_file, &config.config_dir, &config.cache_dir] {
+            writer_scope::check_output(path)?;
+        }
+        writer_scope::check_web_assets(&config.web_dir)?;
+        if let Some(socket) = std::env::var_os("BLUEFIN_LOCAL_CONNECT_SOCKET") {
+            writer_scope::check_output(Path::new(&socket))?;
+        }
+        ferrofin_traits::configuration::writer::startup(&config.config_dir)?;
+        ferrofin_api::karaoke::Service::check_writer()?;
+        // The host has now checked every bootstrap output. SQLite and
+        // inherited helpers need a real scratch directory before first use.
+        std::fs::create_dir_all(root.join("cache/temp"))?;
+    }
+    Ok(())
+}
+
 /// The restart loop behind [`run`] and [`run_reloading`].
 async fn run_lifetimes(
     mut config: Config,
     mut reload: Option<&mut (dyn FnMut() -> anyhow::Result<Config> + Send)>,
 ) -> anyhow::Result<()> {
+    check_service_writer(&config)?;
     // Hold the log-writer guard until after the server drains so the last
     // buffered file-log lines flush rather than being discarded on exit.
     let _log_guard = init_tracing(&config);
@@ -389,9 +413,24 @@ async fn run_lifetimes(
         {
             Ok(true) => {
                 tracing::info!("restart requested — re-creating the host in-process");
-                if let Some(reload) = reload.as_deref_mut() {
-                    // A small file read on the loop's own task, once per restart.
-                    config = next_lifetime_config(&config, reload());
+                let restart = (|| -> anyhow::Result<()> {
+                    ferrofin_util::writer_scope::verify()?;
+                    if let Some(reload) = reload.as_deref_mut() {
+                        // Never hide a failed supervised reload behind the
+                        // previous configuration. Return to the lock owner.
+                        let next = match reload() {
+                            Err(error) if ferrofin_util::writer_scope::root().is_some() => {
+                                return Err(error);
+                            }
+                            result => result,
+                        };
+                        config = next_lifetime_config(&config, next);
+                    }
+                    check_service_writer(&config)
+                })();
+                if let Err(error) = restart {
+                    shutdown_tracing();
+                    return Err(error);
                 }
             }
             Ok(false) => break,
@@ -854,7 +893,8 @@ async fn serve_once(
                     bound.address()?,
                     mesh_config.web_launch_url.as_deref(),
                     mesh_config.native_passkeys.as_ref(),
-                ).await
+                )
+                .await
             };
             let account = match activation {
                 Ok(account) => account,
@@ -993,16 +1033,23 @@ async fn serve_once(
     // Only the authenticated mesh dispatcher receives the resource router
     // in this profile. No HTTP header, token, web app or TV adapter can select it.
     let app = if receiver_only {
-        let owner = wired.state.mesh_accounts().cloned().context("Missing Connect receiver")?;
+        let owner = wired
+            .state
+            .mesh_accounts()
+            .cloned()
+            .context("Missing Connect receiver")?;
         let probes = Router::new()
             .route("/health/live", get(|| async { axum::http::StatusCode::OK }))
-            .route("/health/ready", get(move || async move {
-                if owner.receiver_ready() {
-                    axum::http::StatusCode::OK
-                } else {
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE
-                }
-            }));
+            .route(
+                "/health/ready",
+                get(move || async move {
+                    if owner.receiver_ready() {
+                        axum::http::StatusCode::OK
+                    } else {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }),
+            );
         lifetime_app(probes, &wired.base_url, None)
     } else {
         lifetime_app(router, &wired.base_url, https_redirect(&wired))

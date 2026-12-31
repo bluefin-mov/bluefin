@@ -46,6 +46,9 @@ reqwest = ["dep:reqwest"]
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, default-features = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["std", "fs", "thread"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 

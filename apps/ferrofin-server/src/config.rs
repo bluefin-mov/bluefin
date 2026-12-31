@@ -1012,14 +1012,48 @@ impl Config {
             warnings: std::cell::RefCell::default(),
         };
         let mut load_warnings = Vec::new();
+        let writer = ferrofin_util::writer_scope::root();
+        // The hosted service uses /config as its logical data directory.
+        // Resolve that alias before opening any file, on every generation.
+        // Only application state is rebased, never media or other inputs.
+        let state_path = |path: PathBuf| {
+            if let Some(root) = writer
+                && !path.starts_with(root)
+                && let Ok(relative) = path.strip_prefix("/config")
+            {
+                return if relative.as_os_str().is_empty() {
+                    root.to_owned()
+                } else {
+                    root.join(relative)
+                };
+            }
+            path
+        };
         let chosen_data_dir = cli
             .data_dir
-            .or_else(|| env.var("FERROFIN_DATA_DIR").map(PathBuf::from));
-        let named_file = cli.config_file.or_else(|| {
-            env.var("FERROFIN_CONFIG_FILE")
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-        });
+            .or_else(|| env.var("FERROFIN_DATA_DIR").map(PathBuf::from))
+            .map(state_path)
+            .or_else(|| writer.map(Path::to_path_buf));
+        let named_file = cli
+            .config_file
+            .or_else(|| {
+                env.var("FERROFIN_CONFIG_FILE")
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            })
+            .map(state_path);
+
+        // Check the bootstrap filename before the first read. The settings
+        // editor also loads staged TOML next to the file it will replace.
+        if let Some(root) = writer {
+            anyhow::ensure!(
+                chosen_data_dir.as_deref() == Some(root),
+                "data directory conflicts with writer root"
+            );
+            if let Some(path) = &named_file {
+                ferrofin_util::writer_scope::check_output(path)?;
+            }
+        }
 
         // data_dir: CLI > env > file > $XDG_DATA_HOME/ferrofin > /var/lib/ferrofin,
         // where the file may set it only when `--config`/`FERROFIN_CONFIG_FILE`
@@ -1027,6 +1061,10 @@ impl Config {
         let (data_dir, config_file, file, config_file_found) = if let Some(config_file) = named_file
         {
             let (file, found, unknown) = load_file_config(&config_file)?;
+            anyhow::ensure!(
+                writer.is_none() || found,
+                "named settings file missing from service writer"
+            );
             load_warnings.extend(unknown);
             let data_dir = chosen_data_dir
                 .or_else(|| file.data_dir.clone())
@@ -1037,7 +1075,12 @@ impl Config {
             let config_file = data_dir.join(CONFIG_FILE_NAME);
             let (file, found, unknown) = load_file_config(&config_file)?;
             load_warnings.extend(unknown);
-            if let Some(ignored) = file.data_dir.as_ref().filter(|dir| **dir != data_dir) {
+            if let Some(ignored) = file
+                .data_dir
+                .clone()
+                .map(state_path)
+                .filter(|dir| *dir != data_dir)
+            {
                 load_warnings.push(format!(
                     "data_dir `{}` in config.toml is ignored: a config.toml found in the data \
                      directory cannot move it; set --data-dir or FERROFIN_DATA_DIR, or name \
@@ -1048,23 +1091,42 @@ impl Config {
             (data_dir, config_file, file, found)
         };
 
+        if let Some(root) = writer {
+            anyhow::ensure!(
+                file.data_dir
+                    .clone()
+                    .map(state_path)
+                    .as_deref()
+                    .is_none_or(|path| path == root),
+                "config.toml conflicts with writer root"
+            );
+        }
+
         let config_dir = env
             .var("FERROFIN_CONFIG_DIR")
             .map(PathBuf::from)
             .or(file.config_dir)
+            .map(state_path)
             .unwrap_or_else(|| data_dir.join("config"));
 
         let cache_dir = env
             .var("FERROFIN_CACHE_DIR")
             .map(PathBuf::from)
             .or(file.cache_dir)
+            .map(state_path)
             .unwrap_or_else(|| data_dir.join("cache"));
 
         let web_dir = env
             .var("FERROFIN_WEB_DIR")
             .map(PathBuf::from)
             .or(file.web_dir)
+            .map(state_path)
             .unwrap_or_else(|| data_dir.join("web"));
+
+        for path in [&config_dir, &cache_dir] {
+            ferrofin_util::writer_scope::check_output(path)?;
+        }
+        ferrofin_util::writer_scope::check_web_assets(&web_dir)?;
 
         // `Path.GetFullPath` in `StartupHelpers.CreateApplicationPaths`: a
         // relative directory is resolved against the working directory once,

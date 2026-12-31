@@ -32,9 +32,20 @@ use clap::Parser as _;
 
 use ferrofin_server::config::{Cli, Command, Config};
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    // A hosted selection is all-or-nothing. Install before Tokio workers so
+    // the kernel write boundary is inherited by every server task and helper.
+    if ferrofin_util::writer_scope::requested() {
+        ferrofin_util::writer_scope::install()?;
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
     let config = Config::load(cli.clone())?;
     if let Some(Command::ExportJellyfin(args)) = &cli.command {
         return ferrofin_server::export_cmd::run(&config, args).await;

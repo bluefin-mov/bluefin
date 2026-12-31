@@ -410,6 +410,8 @@ impl FerrofinServerConfigurationManager {
             }
         }
 
+        ferrofin_traits::configuration::writer::system(&configuration)
+            .map_err(|_| ServiceError::invalid_input("invalid service output directory"))?;
         initialize_cache_path(&paths, configuration.cache_path.as_deref())?;
         initialize_transcode_path(&paths, &encoding_file).await?;
 
@@ -471,6 +473,8 @@ impl FerrofinServerConfigurationManager {
         let json = serde_json::to_string_pretty(&options).map_err(|error| {
             ServiceError::backend(format!("serialize encoding configuration: {error}"))
         })?;
+        ferrofin_traits::configuration::writer::named("encoding", json.as_bytes())
+            .map_err(|_| ServiceError::invalid_input("invalid service transcode directory"))?;
         let file = self.encoding_file.clone();
         let committed: Arc<str> = json.clone().into();
         tokio::task::spawn_blocking(move || {
@@ -531,6 +535,8 @@ impl FerrofinServerConfigurationManager {
         save: tokio::sync::OwnedMutexGuard<()>,
         mut configuration: ServerConfiguration,
     ) -> Result<(), ServiceError> {
+        ferrofin_traits::configuration::writer::system(&configuration)
+            .map_err(|_| ServiceError::invalid_input("invalid service output directory"))?;
         if self.ports_changed.load(std::sync::atomic::Ordering::SeqCst) {
             configuration.is_port_authorized = false;
         }
@@ -1028,6 +1034,14 @@ async fn initialize_transcode_path(
             EncodingOptions::default()
         }
     };
+    if let Some(path) = encoding
+        .transcoding_temp_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+    {
+        ferrofin_util::writer_scope::check_output(std::path::Path::new(path))
+            .map_err(|_| ServiceError::invalid_input("invalid service transcode directory"))?;
+    }
     paths.set_transcode_path(encoding.transcoding_temp_path.as_deref());
     paths.prepare_transcode_path()?;
     Ok(())
