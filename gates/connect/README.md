@@ -116,8 +116,12 @@ Run the wall-clock test separately on the same clean source revision.
 Use the Linux producer commands above with `gates/connect/latency.json`,
 a unique ID and `latency.prov`. Retain failed attempts too. Verify the
 digest from `ci check` independently. The release gate reads the signed
-stdout and requires the exact ignored test to run once with all 64 samples
-under each of the four schedules. Source CI alone cannot satisfy this check.
+stdout and requires the exact ignored test to run once with 64 acknowledged inputs in each of
+five schedules. The fifth schedule sends pairs at the same 17 ms base interval
+as the single-input test. Each schedule must report round trip, wake,
+outbound, reply and return times once, with ordered percentiles and maximum.
+The five measurements describe the same inputs, for 320 acknowledgements
+in total. Source CI alone cannot satisfy this check.
 
 Run `python3 -I -B gates/connect/release.py "$COMMIT"` from the clean
 Bluefin checkout. Configure GitHub's protected `bluefin-release` environment

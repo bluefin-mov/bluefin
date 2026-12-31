@@ -89,22 +89,32 @@ def inventory(receipt, digest):
 ROOM = "native::rooms::tests::game_room_loopback_latency"
 
 
+# Keep the reviewed workload independent of the benchmark's implementation.
+# Each schedule acknowledges 64 distinct inputs, reported at five stages.
+SCHEDULES = {(50, 137, 1), (25, 137, 1), (0, 137, 1), (0, 17, 1), (0, 17, 2)}
+STAGES = {"round_trip", "wake", "outbound", "reply", "return"}
+
+
 def check_latency(logs):
-    # Cargo exits successfully for an empty filter. Require all four distinct
-    # schedules, the original test and a single successful execution.
     import math
     log = logs.get("room", "")
-    require(log.count(f"test {ROOM} ... ") == 1 and
-            len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", log, re.M)) == 1,
+    require(log.count(f"test {ROOM} ... ") == 1 and log.count("test result:") == 1
+            and re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", log, re.M),
             "Missing exact gaming benchmark")
-    samples = re.findall(
+    rows = re.findall(
         r"game loopback cadence=(\d+)ms \(0=event-driven\) arrival_base=(\d+)ms "
-        r"samples=64 p50=(\d+\.\d{3})ms p95=(\d+\.\d{3})ms$", log, re.M)
-    require(log.count("game loopback cadence=") == len(samples) == 4
-            and sorted((int(c), int(a)) for c, a, _, _ in samples)
-            == [(0, 17), (0, 137), (25, 137), (50, 137)]
-            and all(0 <= float(m) <= float(p) and math.isfinite(float(p))
-                    for _, _, m, p in samples), "Incomplete gaming benchmark evidence")
+        r"batch=(\d+) samples=64 stage=(\w+) p50=(\d+\.\d{3})ms p95=(\d+\.\d{3})ms "
+        r"p99=(\d+\.\d{3})ms max=(\d+\.\d{3})ms$", log, re.M)
+    expected = {(*schedule, stage) for schedule in SCHEDULES for stage in STAGES}
+    require(log.count("game loopback cadence=") == len(rows) == len(expected),
+            "Incomplete gaming benchmark evidence")
+    for cadence, arrival, batch, stage, *values in rows:
+        key = int(cadence), int(arrival), int(batch), stage
+        require(key in expected, "Unexpected or duplicate gaming measurement")
+        expected.remove(key)
+        median, p95, p99, peak = map(float, values)
+        require(0 <= median <= p95 <= p99 <= peak and math.isfinite(peak),
+                "Invalid gaming latency distribution")
 
 
 def summarize(logs):
@@ -155,10 +165,22 @@ def require_qualification(checklist, blockers):
             "Connect qualification remains open")
 
 
+def require_release_environment():
+    required = (
+        "BLUEFIN_FORGE_CHECKOUT", "BLUEFIN_FORGE_RECEIPTS",
+        "BLUEFIN_FORGE_PUBLIC_KEY", "BLUEFIN_APPLE_FORGE_PUBLIC_KEY",
+        "BLUEFIN_FORGE_WORKFLOW_SHA256", "BLUEFIN_APPLE_FORGE_WORKFLOW_SHA256",
+        "BLUEFIN_LATENCY_FORGE_WORKFLOW_SHA256",
+    )
+    missing = [name for name in required if not os.environ.get(name, "").strip()]
+    require(not missing, "Missing protected release settings: " + ", ".join(missing))
+
+
 def check(commit):
     require(re.fullmatch("[0-9a-f]{40}", commit) and command("git", "rev-parse", "HEAD") == commit,
             "Release checkout does not match the requested commit")
     require(not command("git", "status", "--porcelain", "--untracked-files=normal"), "Dirty release checkout")
+    require_release_environment()
     forge = trusted_forge()
     folder = Path(os.environ["BLUEFIN_FORGE_RECEIPTS"]).resolve(strict=True)
     github = Path(os.environ.get("BLUEFIN_GITHUB_CHECKOUT", ROOT))
@@ -181,7 +203,7 @@ def check(commit):
         digests.append(verify(forge, receipt, commit, key, workflow, github, name))
         if name == "bluefin-game-latency":
             check_latency(signed_logs(receipt, digests[-1]))
-            print("Verified all 256 game loopback acknowledgements", file=sys.stderr)
+            print("Verified all 320 game loopback acknowledgements", file=sys.stderr)
         if name == "bluefin-connect":
             counts, ignored, blockers = inventory(receipt, digests[-1])
             require(counts == dict(connect=39, remote=19, screen=52), "Proof mutation totals changed")

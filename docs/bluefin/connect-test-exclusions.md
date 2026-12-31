@@ -24,8 +24,9 @@ whether an excluded case passed.
 - **Measure** requires separate signed evidence for the exact commit from
   [the dedicated Forge workflow](../../gates/connect/latency.json). Missing,
   failed, incomplete or wrong-revision measurements block qualification.
-  All four game cases passed
-  an earlier run. Two heavily loaded replays missed acknowledgements with
+  The current five schedules require 320 acknowledgements, including
+  the paired input schedule. The earlier four-schedule runs below describe
+  historical results only. Two heavily loaded replays missed acknowledgements with
   17 ms input spacing. The test still requires all 64 acknowledgements.
   `room-replay-30c` passed all schedules with affinity to three shared CPUs.
   The 17 ms case measured p50 3.864 ms and p95 12.476 ms for acknowledgement

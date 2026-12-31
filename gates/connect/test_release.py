@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import release
 
@@ -31,6 +32,41 @@ class MutationEvidence(unittest.TestCase):
         ]:
             with self.assertRaisesRegex(ValueError, "Proof mutation inventory"):
                 release.mutation_counts(changed)
+
+
+class ReleaseRequirements(unittest.TestCase):
+    def test_missing_settings_are_reported_together_without_values(self):
+        with patch.dict(release.os.environ, {"BLUEFIN_FORGE_CHECKOUT": "/private/checkout",
+                                             "BLUEFIN_FORGE_RECEIPTS": " "}, clear=True):
+            with self.assertRaises(ValueError) as caught:
+                release.require_release_environment()
+        reason = str(caught.exception)
+        self.assertIn("BLUEFIN_FORGE_RECEIPTS", reason)
+        self.assertIn("BLUEFIN_APPLE_FORGE_PUBLIC_KEY", reason)
+        self.assertIn("BLUEFIN_LATENCY_FORGE_WORKFLOW_SHA256", reason)
+        self.assertNotIn("BLUEFIN_FORGE_CHECKOUT", reason)
+        self.assertNotIn("/private/checkout", reason)
+
+    def test_exact_measurement_is_required(self):
+        text = "test " + release.ROOM + " ... "
+        for cadence, arrival, batch in [(50, 137, 1), (25, 137, 1), (0, 137, 1), (0, 17, 1), (0, 17, 2)]:
+            for stage in ("round_trip", "wake", "outbound", "reply", "return"):
+                text += (f"game loopback cadence={cadence}ms (0=event-driven) arrival_base={arrival}ms "
+                         f"batch={batch} samples=64 stage={stage} "
+                         "p50=1.000ms p95=2.000ms p99=3.000ms max=4.000ms\n")
+        text += "ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 241 filtered out;\n"
+        release.check_latency({"room":text})
+        for invalid in ["", text + text, text.replace("64", "63", 1), text.replace("17ms", "137ms"),
+                        text.replace("1 passed", "0 passed"), text.replace(release.ROOM, "different"),
+                        text.replace("2.000ms", "0.999ms"), text.replace("3.000ms", "1.999ms"),
+                        text.replace("4.000ms", "2.999ms"), text.replace("batch=2", "batch=1"),
+                        text.replace("stage=reply", "stage=wake", 1), text.replace("stage=wake", "stage=other"),
+                        text.replace("batch=2", "batch=3"), text.replace("batch=1 ", ""),
+                        text.replace("max=4.000", "max=inf"), text.replace("p99=3.000ms ", ""),
+                        text + "game loopback cadence=bad", text + "test result: FAILED",
+                        "".join(line for line in text.splitlines(True) if "batch=2" not in line)]:
+            with self.assertRaises(ValueError):
+                release.check_latency({"room":invalid})
 
 
 class ReleaseEvidence(unittest.TestCase):
@@ -97,19 +133,6 @@ class ReleaseEvidence(unittest.TestCase):
         ]:
             with self.subTest(document=document, blockers=blockers), self.assertRaises(ValueError):
                 release.require_qualification(document, blockers)
-
-    def test_exact_measurement_is_required(self):
-        text = "test " + release.ROOM + " ... "
-        for cadence, arrival in [(0, 17), (0, 137), (25, 137), (50, 137)]:
-            text += (f"game loopback cadence={cadence}ms (0=event-driven) arrival_base={arrival}ms "
-                     "samples=64 p50=1.000ms p95=2.000ms\n")
-        text += "ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 1 filtered out;\n"
-        release.check_latency({"room":text})
-        for invalid in ["", text + text, text.replace("64", "63"), text.replace("17ms", "137ms"),
-                        text.replace("1 passed", "0 passed"), text.replace(release.ROOM, "different"),
-                        text.replace("2.000ms", "0.999ms")]:
-            with self.assertRaises(ValueError):
-                release.check_latency({"room":invalid})
 
     def test_qualification_cannot_relabel_sensitive_or_mixed_changes(self):
         import qualify

@@ -95,7 +95,7 @@ checklist below remains open wherever the evidence is narrower.
   and the proof suites against signed step logs. Seventeen cases passed
   separate runs and 23 have documented exclusions. The gaming benchmark
   requires a third signed statement for each candidate. Check the test
-  name, one completion and all 256 acknowledgements over four schedules.
+  name, one completion and all 320 acknowledgements over five schedules.
 - [x] Test the packaged Chromium and WebKit clients against a native ledger.
   Require independent browser stores, key continuity after locking,
   unrelated installation denial, replay refusal, revocation and no external
