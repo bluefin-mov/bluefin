@@ -154,6 +154,18 @@ impl Fixture {
                                     if connection.send_response_part(true, None).await.is_err() { break; }
                                     continue;
                                 }
+                                if path == "/Videos/index/stream.mp4" {
+                                    let size = profile_bytes().len();
+                                    let headers = json!([["content-type","video/mp4"], ["content-length",size.to_string()],
+                                        ["content-range",format!("bytes 0-{}/{}",size-1,size+1)],
+                                        [crate::protocol::FRAME_HEADER,"binary-v1"]]);
+                                    connection.send(&json!({"version":1,"body":{"type":"response_head","status":206,"headers":headers}})).await.unwrap();
+                                    for chunk in profile_bytes().chunks(crate::protocol::RESPONSE_CHUNK_BYTES) {
+                                        connection.send_response_part(true,Some(chunk)).await.unwrap();
+                                    }
+                                    connection.send_response_part(true,None).await.unwrap();
+                                    continue;
+                                }
                                 let image=path.contains("/Images/");
                                 if path.starts_with("/Bluefin/TV/v1/media/") && ["/1", "/2", "/3"].iter().any(|suffix| path.ends_with(suffix)) {
                                     // /1 lies about length, /2 omits it, /3 is exactly one bounded chunk.
@@ -1377,4 +1389,51 @@ fn compact_mesh_catalog_and_artwork_negotiate_with_legacy_fallback_and_fail_clos
         pool::close_all().await.unwrap();
         fixture.stop().await;
     });
+}
+
+// Exercise the actual encrypted channel and loopback adapter independently
+// of server disk and SQL time. The normal test still spans multiple records.
+fn profile_bytes() -> &'static [u8] {
+    static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BYTES.get_or_init(|| {
+        let size = if std::env::var_os("BLUEFIN_PROFILE_RECORDS").is_some() {
+            5_218_347
+        } else {
+            16_395
+        };
+        (0..size).map(|i| (i % 251) as u8).collect()
+    })
+}
+
+#[test]
+fn decoder_ranges_preserve_record_order_and_reuse_the_authenticated_channel() {
+    let _owner = TEST_OWNER.lock().unwrap();
+    let runtime = runtime().unwrap();
+    runtime.block_on(pool::close_all()).unwrap();
+    let mut fixture = runtime.block_on(Fixture::new());
+    let session = crate::account::SessionConnection::captured(fixture.config.clone());
+    let target = Url::parse("https://accounts.example/Videos/index/stream.mp4").unwrap();
+    let proxy = session.media_proxy().unwrap();
+    let local = proxy.url(&target).unwrap();
+    // Construct the fixture before either timed request.
+    let expected = profile_bytes();
+    for _ in 0..2 {
+        let result = runtime.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let port = local.port().unwrap();
+            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let req = format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nRange: bytes=0-{}\r\n\r\n", local.path(), expected.len()-1);
+            socket.write_all(req.as_bytes()).await.unwrap();
+            let mut bytes = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), socket.read_to_end(&mut bytes)).await.unwrap().unwrap();
+            bytes
+        });
+        assert!(result.starts_with(b"HTTP/1.1 206"));
+        let body = result.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert!(&result[body..] == expected);
+    }
+    assert_eq!(fixture.count("/Videos/index/stream.mp4"), 2);
+    assert_eq!(fixture.evidence.accepted.load(Ordering::SeqCst), 1);
+    drop(proxy);
+    runtime.block_on(fixture.stop());
 }

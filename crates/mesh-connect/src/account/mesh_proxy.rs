@@ -229,16 +229,27 @@ async fn serve(
     }
     // Negotiate compact frames inside the authenticated peer connection.
     // Keep specific content negotiation (e.g. image types) intact.
+    let mut sample =
+        if path.starts_with("/Videos/") && std::env::var_os("BLUEFIN_PROFILE_RECORDS").is_some() {
+            Some(TransferSample::new(
+                headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("range")),
+            ))
+        } else {
+            None
+        };
     offer_binary(&mut headers);
     let mut lease = super::mesh_connection::channel(config, true)
         .await
         .map_err(|problem| problem.message())?;
+    if let Some(t) = &mut sample {
+        t.channel = Some(t.start.elapsed());
+    }
     let connection = lease.channel();
     let result=async{
         connection.send(&json!({"version":1,"body":{"type":"media","session_id":config.session_id,
             "binding":connection.binding(),"request":{"method":method,"path":path,"headers":headers,"body":[]}}}))
             .await.map_err(|_|failure())?;
-        stream_response(connection,local,&method,response_limit,path.starts_with("/Videos/")).await
+        stream_response(connection,local,&method,response_limit,path.starts_with("/Videos/"), &mut sample).await
     }.await;
     // Only a fully consumed response is safe to reuse. Cancellation or an
     // incomplete local write drops the lease and closes that framed channel.
@@ -368,12 +379,64 @@ fn allows_playback_buffer(headers: &[(String, String)]) -> bool {
         })
 }
 
+// Explicit local diagnostics only. No device identifiers, request text,
+// resource IDs or content. A cancelled range is still a useful sample.
+struct TransferSample {
+    start: std::time::Instant,
+    range: bool,
+    channel: Option<Duration>,
+    head: Option<Duration>,
+    first: Option<Duration>,
+    write: Duration,
+    records: usize,
+    delivered: usize,
+    complete: bool,
+    binary: bool,
+}
+impl TransferSample {
+    fn new(range: bool) -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            range,
+            channel: None,
+            head: None,
+            first: None,
+            write: Duration::ZERO,
+            records: 0,
+            delivered: 0,
+            complete: false,
+            binary: false,
+        }
+    }
+}
+impl Drop for TransferSample {
+    fn drop(&mut self) {
+        let micros = |d: Option<Duration>| d.map_or(-1, |v| v.as_micros() as i128);
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "bluefin-media range={} binary={} channel_us={} head_us={} first_us={} delivered={} records={} write_us={} elapsed_us={} complete={}\n",
+                self.range,
+                self.binary,
+                micros(self.channel),
+                micros(self.head),
+                micros(self.first),
+                self.delivered,
+                self.records,
+                self.write.as_micros(),
+                self.start.elapsed().as_micros(),
+                self.complete,
+            ),
+        );
+    }
+}
 async fn stream_response(
     connection: &mut PqcConnection,
     local: &mut TcpStream,
     method: &str,
     response_limit: Option<usize>,
     video: bool,
+    sample: &mut Option<TransferSample>,
 ) -> Result<()> {
     let head: Value = connection.receive().await.map_err(|_| failure())?;
     if head["version"] != 1 || head["body"]["type"] != "response_head" {
@@ -389,6 +452,10 @@ async fn stream_response(
         return Err(failure());
     }
     let binary = binary_response(&headers)?;
+    if let Some(t) = sample.as_mut() {
+        t.head = Some(t.start.elapsed());
+        t.binary = binary;
+    }
     let mut output =
         format!("HTTP/1.1 {status} Response\r\nConnection: close\r\nCache-Control: no-store\r\n");
     if video && method == "GET" && matches!(status, 200 | 206) && allows_playback_buffer(&headers) {
@@ -437,9 +504,10 @@ async fn stream_response(
         .write_all(output.as_bytes())
         .await
         .map_err(|_| failure())?;
+    let mut scratch = Vec::new();
     loop {
         let Some(bytes) = connection
-            .receive_response_part(binary)
+            .receive_response_part_into(binary, &mut scratch)
             .await
             .map_err(|_| failure())?
         else {
@@ -461,10 +529,17 @@ async fn stream_response(
                 .await
                 .map_err(|_| failure())?;
         }
-        tokio::time::timeout(Duration::from_secs(20), local.write_all(&bytes))
+        let writing = sample.as_ref().map(|_| std::time::Instant::now());
+        tokio::time::timeout(Duration::from_secs(20), local.write_all(bytes))
             .await
             .map_err(|_| failure())?
             .map_err(|_| failure())?;
+        if let (Some(t), Some(start)) = (sample.as_mut(), writing) {
+            t.first.get_or_insert_with(|| t.start.elapsed());
+            t.write += start.elapsed();
+            t.records += 1;
+            t.delivered = total;
+        }
         if chunked {
             local.write_all(b"\r\n").await.map_err(|_| failure())?;
         }
@@ -472,7 +547,11 @@ async fn stream_response(
     if chunked {
         local.write_all(b"0\r\n\r\n").await.map_err(|_| failure())?;
     }
-    local.shutdown().await.map_err(|_| failure())
+    local.shutdown().await.map_err(|_| failure())?;
+    if let Some(t) = sample.as_mut() {
+        t.complete = true;
+    }
+    Ok(())
 }
 /// Stop and join the owned local decoder adapter.
 pub fn stop(id: u64) -> Result<()> {

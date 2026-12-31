@@ -3,6 +3,8 @@
 // are always supplied and are never rebuilt by this helper.
 #[path = "LegalResources.rs"]
 mod legal_resources;
+#[path = "PasskeyConfiguration.rs"]
+mod passkey_configuration;
 use std::{env, error::Error, fs, path::PathBuf, process::Command};
 fn main() -> Result<(), Box<dyn Error>> {
     let app = env::current_dir()?.canonicalize()?;
@@ -10,14 +12,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("Run from apps/bluefin-apple".into());
     }
     let repo = app.ancestors().nth(2).ok_or("Missing repository")?;
-    let selection = env::args()
-        .nth(1)
-        .ok_or("Select mac-arm64, mac-intel26, vision, vision-sim, watch or watch-sim")?;
+    let selection = env::args().nth(1).ok_or(
+        "Select remote-mac-arm64, mac-arm64, mac-intel26, vision, vision-sim, watch or watch-sim",
+    )?;
     if env::args().len() != 2 {
         return Err("Supply exactly one destination".into());
     }
+    let signed_remote = selection == "remote-mac-arm64";
     let (scheme, sdk, platform, arch, triple, products) = match selection.as_str() {
-        "mac-arm64" => (
+        "mac-arm64" | "remote-mac-arm64" => (
             "BluefinMac",
             "macosx",
             "macOS,variant=Mac Catalyst",
@@ -101,7 +104,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     .arg(format!("generic/platform={platform}"))
     .args(["-jobs", "1", "-derivedDataPath"])
     .arg(&paths[0])
-    .arg("CODE_SIGNING_ALLOWED=NO")
     .arg(if selection == "watch" {
         "ONLY_ACTIVE_ARCH=NO"
     } else {
@@ -116,6 +118,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         "BLUEFIN_LEGAL_FILELIST_DIR={}",
         legal_tool.lists.display()
     ));
+    if scheme == "BluefinMac" && env::var("BLUEFIN_NATIVE_REMOTE").as_deref() == Ok("1") {
+        if passkey_configuration::from_env(true)?.as_deref() != Some("bluefin.mov") {
+            return Err("Native Remote requires the matching bluefin.mov passkey identity".into());
+        }
+        c.args([
+            "BLUEFIN_REMOTE_DOMAIN=bluefin.mov",
+            "BLUEFIN_MAC_ENTITLEMENTS=Mac/BluefinRemote.entitlements",
+            "OTHER_SWIFT_FLAGS=$(inherited) -DBLUEFIN_NATIVE_REMOTE -Xcc -DBLUEFIN_NATIVE_REMOTE=1",
+        ]);
+    }
     if let Some(triple) = triple {
         let core = PathBuf::from(env::var_os("BLUEFIN_CORE_OUT").ok_or("Set BLUEFIN_CORE_OUT")?)
             .canonicalize()?
@@ -131,6 +143,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             "SWIFT_OBJC_BRIDGING_HEADER=",
         ]);
     }
+    if signed_remote {
+        passkey_configuration::configure_remote_signing(&mut c)?;
+    } else {
+        c.arg("CODE_SIGNING_ALLOWED=NO");
+    }
     if !c.arg("build").status()?.success() {
         return Err("Platform build failed; retain first failure".into());
     }
@@ -140,6 +157,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("Expected bundle missing".into());
     }
     fs::create_dir(&paths[1])?;
+    if signed_remote {
+        return passkey_configuration::retain_signed(&source, &paths[1].join(bundle));
+    }
     if !Command::new("ditto")
         .arg(source)
         .arg(paths[1].join(bundle))

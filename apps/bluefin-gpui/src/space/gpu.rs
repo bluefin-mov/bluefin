@@ -19,11 +19,15 @@ pub struct Pass {
     surface: Option<g::Surface<'static>>,
     config: g::SurfaceConfiguration,
     pipeline: g::RenderPipeline,
+    #[cfg(target_family = "wasm")]
+    materials: BrowserMaterials,
     raster: native_raster::Raster,
     #[cfg(not(target_family = "wasm"))]
     room_extent: Option<[u32; 2]>,
     #[cfg(target_family = "wasm")]
     optics: lens::Optics,
+    #[cfg(target_family = "wasm")]
+    pub(super) browser_picture: bool,
     uniform: g::Buffer,
     sampler: g::Sampler,
     maps: Vec<g::TextureView>,
@@ -84,6 +88,64 @@ const UNIFORM_BYTES: usize = (BASE_WORDS
     + geometry::fixtures::PROFILES
     + 4 * (geometry::fixtures::PROFILES + 4 + 2 * geometry::fixtures::GLOSS_LIGHTS))
     * 4;
+
+// Compile only the opening room during setup. Keep the shared layout and
+// module so switching rooms needs at most one more pipeline per renderer.
+#[cfg(target_family = "wasm")]
+struct BrowserMaterials {
+    shader: g::ShaderModule,
+    layout: g::PipelineLayout,
+    penthouse: bool,
+    alternate: Option<g::RenderPipeline>,
+}
+
+fn room_pipeline(
+    d: &g::Device,
+    shader: &g::ShaderModule,
+    layout: &g::PipelineLayout,
+    format: g::TextureFormat,
+    penthouse: bool,
+) -> g::RenderPipeline {
+    d.create_render_pipeline(&g::RenderPipelineDescriptor {
+        label: Some("Listening room"),
+        layout: Some(layout),
+        vertex: g::VertexState {
+            module: shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[g::VertexBufferLayout {
+                array_stride: geometry::STRIDE as u64,
+                step_mode: g::VertexStepMode::Vertex,
+                attributes: &g::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32,4=>Float32x3,5=>Unorm8x4,6=>Unorm8x4,7=>Unorm8x4,8=>Unorm8x4],
+            }],
+        },
+        fragment: Some(g::FragmentState {
+            module: shader,
+            entry_point: Some("fs"),
+            compilation_options: g::PipelineCompilationOptions {
+                constants: if penthouse { &[("PENTHOUSE", 1.)] } else { &[] },
+                ..Default::default()
+            },
+            targets: &[Some(g::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: g::ColorWrites::ALL,
+            })],
+        }),
+        primitive: Default::default(),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+        depth_stencil: Some(g::DepthStencilState {
+            format: g::TextureFormat::Depth24Plus,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(g::CompareFunction::LessEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+    })
+}
+
 impl Pass {
     #[cfg(target_family = "wasm")]
     pub async fn new(
@@ -91,6 +153,7 @@ impl Pass {
         source: &[u8],
         tv: &[u8],
         album: Option<&RenderImage>,
+        first: usize,
     ) -> Option<Self> {
         let ctx = overlay::shared()?;
         let kit = geometry::Kit::read(source)?;
@@ -106,7 +169,7 @@ impl Pass {
             .instance
             .create_surface(g::SurfaceTarget::Canvas(probe))
             .ok()?;
-        Self::build(ctx, test, &kit, tv, canvas, album).await
+        Self::build(ctx, test, &kit, tv, canvas, album, first == 5).await
     }
 
     pub(super) async fn build(
@@ -117,6 +180,7 @@ impl Pass {
         #[cfg(not(target_family = "wasm"))] extended: bool,
         #[cfg(target_family = "wasm")] canvas: &HtmlCanvasElement,
         #[cfg(target_family = "wasm")] album: Option<&RenderImage>,
+        #[cfg(target_family = "wasm")] penthouse: bool,
     ) -> Option<Self> {
         let d = &ctx.device;
         let cap = test.get_capabilities(&ctx.adapter);
@@ -149,18 +213,9 @@ impl Pass {
             source: g::ShaderSource::Wgsl(include_str!("interior.wgsl").into()),
         });
         let native_layout = native_raster::layout(d);
-        let material_layout = Some(&native_layout);
-        let pipeline=d.create_render_pipeline(&g::RenderPipelineDescriptor{
-            label:Some("Listening room"),layout:material_layout,
-            vertex:g::VertexState{module:&shader,entry_point:Some("vs"),compilation_options:Default::default(),
-            buffers:&[g::VertexBufferLayout{array_stride:geometry::STRIDE as u64,step_mode:g::VertexStepMode::Vertex,
-                attributes:&g::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32,4=>Float32x3,5=>Unorm8x4,6=>Unorm8x4,7=>Unorm8x4,8=>Unorm8x4]}]},
-            fragment:Some(g::FragmentState{module:&shader,entry_point:Some("fs"),compilation_options:Default::default(),
-                targets:&[Some(g::ColorTargetState{format,blend:None,write_mask:g::ColorWrites::ALL})]}),
-            primitive:Default::default(),multisample:Default::default(),multiview_mask:None,cache:None,
-            depth_stencil:Some(g::DepthStencilState{format:g::TextureFormat::Depth24Plus,depth_write_enabled:Some(true),
-                depth_compare:Some(g::CompareFunction::LessEqual),stencil:Default::default(),bias:Default::default()}),
-        });
+        #[cfg(not(target_family = "wasm"))]
+        let penthouse = false;
+        let pipeline = room_pipeline(d, &shader, &native_layout, format, penthouse);
         let raster = native_raster::Raster::new(d, &ctx.queue, &shader, &native_layout, format, config.format);
         let integrator = d.create_shader_module(g::ShaderModuleDescriptor {
             label: Some("Video light sources"),
@@ -271,11 +326,20 @@ impl Pass {
             surface: Some(surface),
             config,
             pipeline,
+            #[cfg(target_family = "wasm")]
+            materials: BrowserMaterials {
+                shader,
+                layout: native_layout,
+                penthouse,
+                alternate: None,
+            },
             raster,
             #[cfg(not(target_family = "wasm"))]
             room_extent: None,
             #[cfg(target_family = "wasm")]
             optics,
+            #[cfg(target_family = "wasm")]
+            browser_picture: false,
             uniform,
             sampler,
             maps,
@@ -301,6 +365,28 @@ impl Pass {
             phosphor: [[0.; 4]; 12],
         })
     }
+
+    // Switch with the installed assets, never in the camera or video loop.
+    // Both pipelines have the same explicit material bind group layout.
+    #[cfg(target_family = "wasm")]
+    pub(super) fn select_room(&mut self, id: usize) {
+        let materials = &mut self.materials;
+        let penthouse = id == 5;
+        if penthouse != materials.penthouse {
+            let alternate = materials.alternate.get_or_insert_with(|| {
+                room_pipeline(
+                    &self.ctx.device,
+                    &materials.shader,
+                    &materials.layout,
+                    self.config.format,
+                    penthouse,
+                )
+            });
+            std::mem::swap(&mut self.pipeline, alternate);
+            materials.penthouse = penthouse;
+        }
+    }
+
     pub fn geometry(&mut self, m: &geometry::Mesh) {
         self.raster.view = None;
         self.bank = m.bank.clone();
@@ -479,7 +565,14 @@ impl Pass {
     }
 
     pub fn busy(&self) -> bool {
-        self.submitted.load(std::sync::atomic::Ordering::Relaxed) >= 2
+        let pending = self.submitted.load(std::sync::atomic::Ordering::Relaxed);
+        // Give the browser compositor a turn between lighting updates. When
+        // the room itself draws the movie, keep both frame slots available.
+        #[cfg(target_family = "wasm")]
+        if self.browser_picture {
+            return pending != 0;
+        }
+        pending >= 2
     }
     pub fn draw(
         &mut self,
@@ -647,7 +740,7 @@ impl Pass {
         #[cfg(not(target_family = "wasm"))]
         let composite = false;
         #[cfg(target_family = "wasm")]
-        let composite = s.root.has_attribute("data-composite");
+        let composite = self.browser_picture || s.root.has_attribute("data-composite");
         values[44..48].copy_from_slice(&[
             5. + s.room_id() as f32,
             f32::from(picture && s.shutdown() < 1.),

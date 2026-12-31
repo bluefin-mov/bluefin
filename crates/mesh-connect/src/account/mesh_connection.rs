@@ -1054,14 +1054,12 @@ async fn fetch_attempt_with_reuse(
         return Err(MeshError::InvalidMessage.into());
     }
     let mut bytes = Vec::new();
-    loop {
-        let Some(chunk) = connection.receive_response_part(encoding.is_binary()).await? else {
-            break;
-        };
+    let mut scratch = Vec::new();
+    while let Some(chunk) = connection.receive_response_part_into(encoding.is_binary(), &mut scratch).await? {
         if bytes.len().saturating_add(chunk.len()) > response_limit {
             return Err(MeshError::TooLarge.into());
         }
-        bytes.extend(chunk);
+        bytes.extend_from_slice(chunk);
     }
     let bytes = encoding.decode_body(bytes, response_limit)?;
     lease.release();

@@ -1642,6 +1642,13 @@ pub async fn request(
     }
     let response: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid peer response.")?;
     #[cfg(all(feature = "bundled-connect-policy", not(feature = "tv-web-host")))]
+    if method == "GET" && path == "Users/Me" && response["BluefinViewerCheck"] == 1 {
+        library_links::viewer_scope(
+            &session.descriptor.id,
+            response["BluefinFriendAccess"] == true,
+        );
+    }
+    #[cfg(all(feature = "bundled-connect-policy", not(feature = "tv-web-host")))]
     if method == "GET" && path == "Users/Me" && response["BluefinViewerCheck"] == 1
         && library_return::confirm_viewer(handle).await? {
         // The same passkey may have an established viewer on another link.
@@ -1968,8 +1975,9 @@ async fn fetch_once(
     let result = n0_future::time::timeout(Duration::from_secs(45), async {
         let mode = wire_mode(&mut headers).map_err(Transport)?;
         let mut bytes = Vec::new();
+        let mut scratch = Vec::new();
         loop {
-            let frame = connection.receive_response_part(mode.is_binary()).await.map_err(Transport)?;
+            let frame = connection.receive_response_part_into(mode.is_binary(), &mut scratch).await.map_err(Transport)?;
             ensure_transport(session)?;
             let Some(chunk) = frame else {
                 break;
@@ -1980,7 +1988,7 @@ async fn fetch_once(
             session
                 .received
                 .set(session.received.get().saturating_add(chunk.len() as u64));
-            bytes.extend_from_slice(&chunk);
+            bytes.extend_from_slice(chunk);
         }
         Ok((status, headers, bytes, mode))
     })
@@ -2264,6 +2272,7 @@ struct MediaStream {
     cancel: RefCell<Option<mesh_connect::browser::CancelHandle>>,
     head: String,
     binary: bool,
+    scratch: RefCell<Vec<u8>>,
     started: Option<u64>,
     bytes: Cell<u64>,
     rate: crate::transfer_rate::RouteRate,
@@ -2295,11 +2304,12 @@ impl MeshMediaStream {
             .borrow_mut()
             .take()
             .ok_or_else(|| JsValue::from_str("A media read is already active"))?;
+        let mut scratch = stream.scratch.take();
         let result = connection
-            .receive_response_part(stream.binary)
+            .receive_response_part_into(stream.binary, &mut scratch)
             .await
             .and_then(|chunk| {
-                if chunk.as_ref().is_some_and(Vec::is_empty) {
+                if chunk.is_some_and(<[u8]>::is_empty) {
                     Err(mesh_connect::Error::TooLarge)
                 } else {
                     Ok(chunk)
@@ -2321,8 +2331,10 @@ impl MeshMediaStream {
                 if bytes / 65536 != prior / 65536 && stream.started.is_some() {
                     stream.rate.measure(stream.started, now_ms().ok(), bytes);
                 }
+                let result = js_sys::Uint8Array::from(chunk);
+                *stream.scratch.borrow_mut() = scratch;
                 *stream.connection.borrow_mut() = Some(connection);
-                Ok(js_sys::Uint8Array::from(chunk.as_slice()).into())
+                Ok(result.into())
             }
             Ok(None) => {
                 stream.closed.set(true);
@@ -2502,6 +2514,7 @@ pub(crate) async fn open_media(
             cancel: RefCell::new(Some(cancel)),
             head,
             binary,
+            scratch: RefCell::default(),
             rate,
             started: if method == "GET" && matches!(status, 200 | 206)
                 && (path.starts_with("/videos/") || path.starts_with("/audio/"))

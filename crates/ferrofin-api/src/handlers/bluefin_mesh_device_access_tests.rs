@@ -1445,7 +1445,7 @@ async fn provision_shared_viewer(
         .unwrap()
         .unwrap();
     assert_ne!(viewer.user, owner);
-    assert!(!viewer.requests && !viewer.storage);
+    assert!(!viewer.requests && !viewer.storage && !viewer.friend_access);
     assert_eq!(
         f.service
             .session_viewer(&f.state, session, owner)
@@ -1640,6 +1640,20 @@ async fn mesh_device_access_exact_collection_survives_restart_and_cannot_expand(
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(preview["libraries"].as_array().unwrap().len(), 2);
+    let choices = app
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/Bluefin/Accounts/Mesh/DeviceAccess/Libraries")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(choices.status(), StatusCode::OK);
+    let choices: Value =
+        serde_json::from_slice(&to_bytes(choices.into_body(), 8192).await.unwrap()).unwrap();
+    assert_eq!(choices["libraries"], preview["libraries"]);
     assert!(!preview.to_string().contains("photos"));
     let mut body = approval_input(&registration, &device, 173);
     for invalid in [None, Some(photos), Some(Uuid::new_v4()), Some(Uuid::nil())] {
@@ -1652,9 +1666,29 @@ async fn mesh_device_access_exact_collection_survives_restart_and_cannot_expand(
         );
     }
     body["folderId"] = json!(music);
+    body["friendAccess"] = json!(true);
+    let (_, frozen) = f
+        .service
+        .review_folder(owner, &serde_json::to_vec(&body).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&frozen).unwrap()["friendAccess"],
+        true
+    );
     let granted = post_json(app.clone(), APPROVE, body.clone()).await;
     assert_eq!(granted.0, StatusCode::OK, "{}", granted.1);
     assert_eq!(granted.1["folderId"], guid_to_db(music));
+    assert_eq!(granted.1["friendAccess"], true);
+    assert_eq!(post_json(app.clone(), APPROVE, body.clone()).await, granted);
+    body["friendAccess"] = json!(false);
+    assert!(
+        !post_json(app.clone(), APPROVE, body.clone())
+            .await
+            .0
+            .is_success()
+    );
+    body["friendAccess"] = json!(true);
     body["folderId"] = json!(MOVIES);
     assert!(!post_json(app.clone(), APPROVE, body).await.0.is_success());
     drop(app);
@@ -1698,6 +1732,23 @@ async fn mesh_device_access_exact_collection_survives_restart_and_cannot_expand(
         .policy
         .unwrap();
     assert_eq!(policy.enabled_folders, vec![music]);
+    assert!(viewer.requests && viewer.friend_access && viewer.storage);
+    assert!(f.service.library_read_only(session).await.unwrap());
+    assert!(
+        !policy.is_administrator
+            && !policy.enable_remote_control_of_other_users
+            && !policy.enable_shared_device_control
+            && !policy.enable_content_downloading
+            && !policy.enable_media_conversion
+            && !policy.enable_public_sharing
+    );
+    let reload = f
+        .service
+        .session_viewer(&f.state, session, owner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reload.requests && reload.friend_access && reload.storage);
     assert!(
         !policy.enable_all_folders && !policy.enable_all_channels && !policy.enable_live_tv_access
     );
@@ -1904,4 +1955,123 @@ async fn mesh_signed_browser_reopens_only_its_approved_viewer() {
     client.close().await;
     stop.send(true).unwrap();
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn mesh_device_access_friend_can_only_introduce_one_read_only_level() {
+    let f = Fixture::new().await;
+    let user = media_account(&f, "library_owner").await;
+    let music = Uuid::new_v4();
+    seed_collection(&f.db, music, "music").await;
+    let b = DeviceIdentity::generate().unwrap();
+    let c = DeviceIdentity::generate().unwrap();
+    let request = registered(&f, &b, 11).await;
+    let mut input = approval_input(&request, &b, 12);
+    input["folderId"] = json!(MOVIES);
+    input["friendAccess"] = json!(true);
+    let a = router(&f, Some(auth(&f, user, false).await));
+    assert_eq!(
+        post_json(a.clone(), APPROVE, input.clone()).await.0,
+        StatusCode::OK
+    );
+    let session = f
+        .service
+        .handle(&f.state, &b.public_key(), resolve_request(&request, 13))
+        .await
+        .unwrap();
+    let bid = session["body"]["session"]["id"].as_str().unwrap();
+    let friend = f
+        .service
+        .session_viewer(&f.state, bid, user)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(friend.requests && friend.storage && friend.friend_access);
+    let app = router(&f, Some(auth(&f, friend.user, false).await)).layer(axum::Extension(
+        crate::mesh_transport::GrantParent(bid.into()),
+    ));
+    let choices = app
+        .clone()
+        .oneshot(
+            HttpRequest::builder()
+                .uri("/Bluefin/Accounts/Mesh/DeviceAccess/Libraries")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(choices.status(), StatusCode::OK);
+    let choices: Value =
+        serde_json::from_slice(&to_bytes(choices.into_body(), 8192).await.unwrap()).unwrap();
+    assert_eq!(choices["allowFriendAccess"], false);
+    assert_eq!(choices["libraries"].as_array().unwrap().len(), 1);
+    assert_eq!(choices["libraries"][0]["folderId"], json!(MOVIES));
+    let registration = registered(&f, &c, 14).await;
+    let mut onward = approval_input(&registration, &c, 15);
+    onward["folderId"] = json!(music);
+    assert!(
+        !post_json(app.clone(), APPROVE, onward.clone())
+            .await
+            .0
+            .is_success()
+    );
+    onward["folderId"] = json!(MOVIES);
+    onward["friendAccess"] = json!(true);
+    assert!(
+        !post_json(app.clone(), APPROVE, onward.clone())
+            .await
+            .0
+            .is_success()
+    );
+    onward["friendAccess"] = json!(false);
+    assert_eq!(post_json(app, APPROVE, onward).await.0, StatusCode::OK);
+    let resolve = resolve_request(&registration, 16);
+    let result = f
+        .service
+        .handle(&f.state, &c.public_key(), resolve.clone())
+        .await
+        .unwrap();
+    let cid = result["body"]["session"]["id"].as_str().unwrap();
+    let guest = f
+        .service
+        .session_viewer(&f.state, cid, user)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(guest.user != user && guest.user != friend.user);
+    assert_eq!(guest.folder, MOVIES);
+    assert!(!guest.requests && !guest.storage && !guest.friend_access);
+    assert!(f.service.library_read_only(cid).await.unwrap());
+    let d = DeviceIdentity::generate().unwrap();
+    let attempt = registered(&f, &d, 17).await;
+    let child = router(&f, Some(auth(&f, guest.user, false).await)).layer(axum::Extension(
+        crate::mesh_transport::GrantParent(cid.into()),
+    ));
+    let mut extra = approval_input(&attempt, &d, 18);
+    extra["folderId"] = json!(MOVIES);
+    assert!(!post_json(child, APPROVE, extra).await.0.is_success());
+    mesh_test_bearer(&f, cid).await;
+    let admitted = f
+        .service
+        .authorization(&f.state, &c.public_key(), cid, "test")
+        .await
+        .unwrap();
+    f.service
+        .authorize_stream_part(&c.public_key(), cid, &admitted)
+        .await
+        .unwrap();
+    let withdraw = "/Bluefin/Accounts/Mesh/DeviceAccess/Withdraw";
+    assert_eq!(post_json(a, withdraw, input).await.0, StatusCode::OK);
+    assert!(
+        f.service
+            .authorize_stream_part(&c.public_key(), cid, &admitted)
+            .await
+            .is_err()
+    );
+    let closed = f
+        .service
+        .handle(&f.state, &c.public_key(), resolve)
+        .await
+        .unwrap();
+    assert_eq!(closed["body"]["state"], "denied");
 }

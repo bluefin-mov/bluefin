@@ -162,8 +162,17 @@ impl Viewer {
             return Err(denied());
         }
         body["BluefinViewerCheck"] = json!(1);
+        body["BluefinFriendAccess"] = json!(self.friend_access);
         body["Id"] = json!(self.library.simple().to_string());
         serde_json::to_vec(&body).map_err(|_| malformed())
+    }
+
+    // A friend can play an eligible item in a browser that needs HLS.
+    // This does not enable storage, general conversion, tuner or device APIs.
+    pub(super) fn transcode(self, method: &Method, uri: &Uri) -> bool {
+        self.friend_access
+            && *method != Method::DELETE
+            && playback_operation(method, uri)
     }
 
     pub(super) fn personal(self, method: &Method, uri: &Uri) -> bool {
@@ -186,6 +195,10 @@ impl Viewer {
             (&Method::POST, ["users", id, "configuration"]) => self.resolve(id).is_ok(),
             (&Method::PUT, ["sports", "api", "v1", "preferences"]) => true,
             (&Method::GET, ["sports", "api", "v1", "preferences"]) => true,
+            (&Method::GET, ["bluefin", "accounts", "mesh", "deviceaccess", "libraries"])
+            | (&Method::POST, ["bluefin", "accounts", "mesh", "deviceaccess", "approve" | "withdraw"]) => {
+                self.friend_access && uri.query().is_none()
+            }
             _ => self.discovery(method, uri),
         }
     }
@@ -248,6 +261,7 @@ mod tests {
             folder: Uuid::new_v4(),
             user: Uuid::new_v4(),
             requests: false,
+            friend_access: false,
             storage: false,
         };
         let mut input = HttpRequest {
@@ -272,7 +286,25 @@ mod tests {
         }
         let request = "/Bluefin/Discovery/Requests".parse().unwrap();
         assert!(!v.personal(&Method::POST, &request));
+        let info = format!("/Items/{item}/PlaybackInfo").parse().unwrap();
+        assert!(!v.transcode(&Method::POST, &info));
         v.requests = true;
+        assert!(!v.transcode(&Method::POST, &info));
+        v.friend_access = true;
+        assert!(v.transcode(&Method::POST, &info));
+        for suffix in ["master.m3u8", "main.m3u8", "hls1/main/1.ts"] {
+            let path = format!("/Videos/{item}/{suffix}").parse().unwrap();
+            assert!(v.transcode(&Method::GET, &path));
+        }
+        for path in [
+            "/Bluefin/Connect/Devices",
+            "/Bluefin/Connect/Storage", "/LiveTv/Timers", "/System/Shutdown", "/Videos/ActiveEncodings",
+        ] {
+            for verb in [Method::GET, Method::POST, Method::DELETE] {
+                let uri = path.parse().unwrap();
+                assert!(!v.transcode(&verb, &uri) && !v.personal(&verb, &uri));
+            }
+        }
         assert!(v.personal(&Method::POST, &request));
         assert!(v.personal(
             &Method::POST,

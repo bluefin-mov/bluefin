@@ -106,6 +106,75 @@ try {
   await page.waitForTimeout(60)
   // Reconnect clears the previous host's paused state.
   assert.equal((await page.evaluate(()=>window.packet())).length,257)
+  const begin=async(name,data,prior=false)=>{
+    await start()
+    await page.evaluate(()=>window.peer([9,0]))
+    await page.locator('#keys input[type=file]').setInputFiles({name,mimeType:'application/octet-stream',buffer:data})
+    if(name.endsWith('.gb')){
+      await page.getByText('Keep saves on this phone',{exact:false}).click()
+      if(prior)await page.getByText('Start from previous revision').click()
+    }
+    await page.getByRole('button',{name:'Send to screen'}).click()
+    await page.waitForFunction(()=>{const b=window.packet();if(b[0]===0)return false;window.first=b;return true})
+    return page.evaluate(()=>window.first)
+  }
+  const sample=Buffer.from([0x60,3,0xf0,0x29,0xd1,0x25,0x12,0x06])
+  for(const worker of [2,3]){
+    assert.deepEqual(await begin('user.ch8',sample),[11])
+    await page.evaluate(()=>window.peer([11]))
+    assert.deepEqual(await page.evaluate(()=>window.packet()),[11])
+    assert.deepEqual((await page.evaluate(()=>window.packet())).slice(0,6),[9,6,0,0,0,8])
+    assert.deepEqual(await page.evaluate(()=>window.packet()),[10,...sample])
+    await page.evaluate(worker=>{window.peer([9,1]);window.peer(worker===2?[2,...Array(256).fill(3)]:[3,0,0,0])},worker)
+    await page.waitForSelector('#keys button')
+    if(worker===3)await page.waitForFunction(()=>window.packet().length===257)
+    else assert.equal(await page.locator('canvas').isVisible(),true)
+    await page.tap('#leave')
+  }
+  const rom=Buffer.alloc(32768)
+  async function enter(previous,expected){
+    const header=await begin('test.gb',rom,previous)
+    assert.deepEqual(header,[9,1,0,0,128,0,0,0,0,expected.length])
+    const tail=await page.evaluate(()=>{
+      const bytes=[]
+      for(let i=0;i<20;i++){const b=window.packet();if(b[0]!==10)break;bytes.push(...b.slice(1))}
+      window.peer([9,1]);window.peer([7,0,0,0])
+      return bytes.slice(32768)
+    })
+    assert.deepEqual(tail,expected)
+  }
+  async function checkpoint(n,rev,bytes){
+    await page.evaluate(([n,bytes])=>{
+      window.peer([12,0,0,0,n,0,bytes[0]])
+      window.peer([12,0,0,0,n,1,...bytes.slice(1)])
+    },[n,bytes])
+    await page.getByText('Saved to this phone · revision '+rev).waitFor()
+    assert.deepEqual(await page.evaluate(()=>window.packet()),[13,0,0,0,n,1])
+  }
+  await enter(false,[])
+  await checkpoint(1,1,[1,2,3])
+  await checkpoint(2,2,[4,5,6])
+  await page.tap('#leave')
+  await enter(false,[4,5,6])
+  await page.tap('#leave')
+  await enter(true,[1,2,3])
+  // Another tab moved the head. Updating this stale revision must fail.
+  await page.evaluate(()=>new Promise((resolve,reject)=>{
+    const request=indexedDB.open('bluefin-pocket-saves')
+    request.onsuccess=()=>{
+      const db=request.result,tx=db.transaction('revisions','readwrite')
+      const c=tx.objectStore('revisions').openCursor()
+      c.onsuccess=()=>c.result.update({...c.result.value,revision:3})
+      tx.oncomplete=()=>{db.close();resolve()};tx.onabort=reject
+    }
+  }))
+  await page.evaluate(()=>window.peer([12,0,0,0,1,1,99]))
+  await page.getByText('Could not save.',{exact:false}).waitFor()
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[13,0,0,0,1,0])
+  await page.tap('#leave')
+  await enter(false,[4,5,6])
+  assert.deepEqual(errors,[])
+  console.log('Adaptive CHIP-8 routing, phone save, recovery and stale-writer rejection passed.')
   assert.deepEqual(outside,[])
   assert.deepEqual(errors,[])
   console.log('Guest admission, answers, keypad, remote VM frames, pause and teardown passed.')

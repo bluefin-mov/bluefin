@@ -550,13 +550,38 @@ impl DiscoveryService {
         audience: Audience,
         input: SubmitAction,
     ) -> Result<ActionReceipt> {
+        self.submit_with_notice(viewer, audience, input, |_| async {})
+            .await
+    }
+
+    /// Notify the hosting library once per successful upstream submission.
+    /// Replayed receipts, searches and another server's private library never
+    /// produce a notice. Keep the notification in the admitted task even if
+    /// the requesting device disconnects before it receives its receipt.
+    pub async fn submit_with_notice<F, Fut>(
+        self: &Arc<Self>,
+        viewer: Viewer,
+        audience: Audience,
+        input: SubmitAction,
+        notify: F,
+    ) -> Result<ActionReceipt>
+    where
+        F: FnOnce(String) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
         if !input.authorized_use_confirmed || input.selections.len() > 256 {
             return Err(Error::Invalid);
         }
         let service = Arc::clone(self);
         // Once admitted, disconnecting HTTP cannot leave a second submission
         // racing an unknown first result. Never automatically retry POST.
-        tokio::spawn(async move { service.submit_owned(viewer, audience, input).await })
+        tokio::spawn(async move {
+            let (receipt, title) = service.submit_owned(viewer, audience, input).await?;
+            if let Some(title) = title {
+                notify(title).await;
+            }
+            Ok(receipt)
+        })
             .await
             .map_err(|_| Error::Uncertain)?
     }
@@ -566,12 +591,12 @@ impl DiscoveryService {
         viewer: Viewer,
         audience: Audience,
         input: SubmitAction,
-    ) -> Result<ActionReceipt> {
+    ) -> Result<(ActionReceipt, Option<String>)> {
         let _submission = self.submissions.try_lock().map_err(|_| Error::Busy)?;
         let _network = self.network.try_acquire().map_err(|_| Error::Busy)?;
         let ticket = self.ticket(input.action_id, &viewer, audience).await?;
         match ticket.state {
-            TicketState::Completed(receipt) => return Ok(receipt),
+            TicketState::Completed(receipt) => return Ok((receipt, None)),
             TicketState::InFlight => return Err(Error::Busy),
             TicketState::Uncertain => return Err(Error::Uncertain),
             TicketState::Ready => {}
@@ -620,6 +645,7 @@ impl DiscoveryService {
                 seasons,
             )
             .await;
+        let title = result.is_ok().then_some(ticket.title);
         let (state, receipt) = match result {
             Ok(_) => {
                 let receipt = ActionReceipt { status: "submitted".into(), message: "Request submitted. The connected service determines approval and availability.".into() };
@@ -638,7 +664,7 @@ impl DiscoveryService {
         if let Some(ticket) = self.tickets.lock().await.get_mut(&input.action_id) {
             ticket.state = state;
         }
-        receipt
+        receipt.map(|receipt| (receipt, title))
     }
 }
 

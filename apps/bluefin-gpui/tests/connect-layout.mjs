@@ -36,8 +36,10 @@ try {
   await page.evaluate(async () => {
     window.ui = await import('/connect.js')
     window.claims = []
+    window.actions = []
     window.sample = 'https://bluefin.mov/#bluefin-connect=MC1-TEST'
     ui.installConnect((action, value) => {
+      actions.push([action,value])
       if (action === 'close') ui.closeConnect()
       if (action === 'claim') claims.push(value)
       if (action === 'clear') window.cleared = (window.cleared || 0) + 1
@@ -85,6 +87,45 @@ try {
   assert(await page.locator('#connect-dialog').isHidden())
   await page.evaluate(() => update({}))
   console.log('A waiting request can be cancelled during Check. Closing preserves a confirmation.')
+  await page.setViewportSize({width:360,height:640})
+  await page.evaluate(() => {
+    const peer = (label,key) => ({label,outgoing:[],incoming:[],access:[{key,label:'Original library',grant:true}]})
+    window.existing = {peers:1,devices:[peer('First','one')],libraries:['Original library']}
+    update(existing)
+  })
+  const devices = page.locator('#pair-devices')
+  await devices.getByRole('button',{name:'Share Original library'}).tap()
+  assert.deepEqual(await page.evaluate(()=>actions.at(-1)),['choose','one'])
+  await page.evaluate(() => {
+    window.choices = {key:'one',folders:['Cinema','Albums'],allowFriend:true}
+    update({...existing,share:{key:'one',loading:true}})
+    update({...existing,share:choices})
+  })
+  const confirm = devices.getByRole('button',{name:'Confirm sharing'})
+  assert(await confirm.isDisabled())
+  await devices.getByLabel('Library',{exact:true}).selectOption({label:'Albums'})
+  assert(await confirm.isEnabled())
+  assert((await devices.innerText()).includes('owner can see requests'))
+  await confirm.tap()
+  assert.deepEqual(await page.evaluate(()=>actions.at(-1)),['grant','["one",1,true]'])
+  await page.evaluate(()=>update({...existing,share:{...choices,allowFriend:false,folders:['Albums']}}))
+  assert.equal(await devices.getByLabel('Access',{exact:true}).locator('option').count(),1)
+  assert.equal(await devices.getByLabel('Access',{exact:true}).inputValue(),'read')
+  await confirm.tap()
+  assert.deepEqual(await page.evaluate(()=>actions.at(-1)),['grant','["one",0,false]'])
+  await page.evaluate(()=>update({...existing,message:'Confirm request on the trusted host'}))
+  assert.match(await page.locator('#pair-message').innerText(),/Confirm request/)
+  await page.evaluate(()=>{
+    update({...existing,issuing:true})
+    update({...existing,peers:2,devices:[...existing.devices,{label:'Second',outgoing:[],incoming:[],access:[]}]})
+  })
+  assert.match(await devices.locator('strong').first().innerText(),/Second · Just linked/)
+  await page.evaluate(()=>update({...existing,peers:2,devices:[...existing.devices,
+    {label:'Second',outgoing:['Library (Friend · approved)'],incoming:[],access:[]}]}))
+  assert.match(await page.locator('#pair-linked-info').innerText(),/Library access approved/)
+  await page.tap('#pair-close')
+  await page.evaluate(()=>update({}))
+  console.log('Existing links, folder selection, friend and read-only roles, and new recipient order passed.')
   for (const colorScheme of ['light','dark']) {
     await page.emulateMedia({colorScheme})
     for (const opaque of [true,false]) {

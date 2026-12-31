@@ -153,6 +153,9 @@ struct BluefinStorageBackup: Codable, Sendable {
             if profile == nil, let value = try readProfile() { publish(value) }
             resumeSavedConnections()
         } catch {
+            #if BLUEFIN_NATIVE_REMOTE && os(iOS)
+            retireRemote()
+            #endif
             protectedProfileUnavailable = true
             problem = error.localizedDescription
             BluefinConnectBackground.schedule()
@@ -230,6 +233,58 @@ struct BluefinStorageBackup: Codable, Sendable {
             return (saved?.issueRequestId != nil && saved?.receiptsOnly != true) || saved?.pendingClaim.map { $0.expired != true } == true
         } catch { return true }
     }
+
+    #if BLUEFIN_NATIVE_REMOTE && os(iOS)
+    private var remote: (peer: BluefinDevicePeer, video: NativeRemoteVideo?, stop: @MainActor () -> Void)?
+
+    // No provisional peers, locator claims, library invitations or device-code credentials.
+    func remoteLink(for peer: BluefinDevicePeer) -> NativeRemoteLink? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let profile, !protectedProfileUnavailable, profile.meshPaused != true,
+              profile.issueRequestId == nil || profile.issueRequestId == restoredIssuerRequest,
+              profile.peers.contains(peer), !retiringPeers.contains(peer.id),
+              let routes = profile.meshRoutes?.filter({ $0.peer == peer }), routes.count == 1,
+              let route = routes.first, !route.relay_urls.isEmpty || !route.direct_addresses.isEmpty,
+              route.relay_urls.allSatisfy({ BluefinMeshRoute.approvedRelays.contains($0) }),
+              let hints = try? encoder.encode(route),
+              let approved = try? JSONEncoder().encode(BluefinMeshRoute.approvedRelays) else { return nil }
+        return NativeRemoteLink(seed: profile.seed, route: hints, relays: approved)
+    }
+
+    func bindRemote(_ peer: BluefinDevicePeer, video: NativeRemoteVideo,
+                    surfaceStop: @escaping @MainActor () -> Void) {
+        retireRemote()
+        remote = (peer, video, surfaceStop)
+    }
+
+    #if targetEnvironment(macCatalyst)
+    func bindShare(_ peer: BluefinDevicePeer, host: NativeRemoteShare) {
+        retireRemote()
+        remote = (peer, nil, { [weak host] in host?.stop() })
+        activeHost = host
+    }
+
+    private weak var activeHost: NativeRemoteShare?
+    func releaseShare(_ host: NativeRemoteShare) {
+        if activeHost === host { retireRemote() }
+    }
+    #endif
+
+    func releaseRemote(_ video: NativeRemoteVideo) {
+        if remote?.video === video { retireRemote() }
+    }
+
+    private func retireRemote() {
+        let old = remote
+        remote = nil
+        #if targetEnvironment(macCatalyst)
+        activeHost = nil
+        #endif
+        old?.video?.stop()
+        old?.stop()
+    }
+    #endif
 
     func libraryLinkSnapshot() -> BluefinLibraryPairingSnapshot? {
         guard let profile, profile.meshPaused != true,
@@ -676,6 +731,9 @@ struct BluefinStorageBackup: Codable, Sendable {
         }
         try BluefinLibraryLinks.shared.removePeer(peer)
         busy = true
+        #if BLUEFIN_NATIVE_REMOTE && os(iOS)
+        if remote?.peer == peer { retireRemote() }
+        #endif
         retiringPeers.insert(peer.id)
         defer { busy = false; retiringPeers.remove(peer.id) }
         try await waitForIssuer()
@@ -1233,6 +1291,11 @@ struct BluefinStorageBackup: Codable, Sendable {
     }
 
     private func publish(_ current: Profile) {
+        #if BLUEFIN_NATIVE_REMOTE && os(iOS)
+        if let remote, current.meshPaused == true || profile?.seed != current.seed || !current.peers.contains(remote.peer) {
+            retireRemote()
+        }
+        #endif
         profileRevision = UUID()
         profile = current
         protectedProfileUnavailable = false

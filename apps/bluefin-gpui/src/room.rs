@@ -230,6 +230,8 @@ impl VideoLeds {
     }
 }
 
+mod gaming;
+
 pub(super) struct Room {
     #[cfg(target_family = "wasm")]
     seat: seat::Seat,

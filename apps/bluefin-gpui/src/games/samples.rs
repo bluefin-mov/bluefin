@@ -18,6 +18,16 @@ pub(super) enum System {
 }
 
 impl System {
+    // Stable wire IDs. Never use shelf indices, titles or imported paths as launch commands.
+    pub(super) const PHONE: [Self; 7] = [
+        Self::Nes,
+        Self::GameBoy,
+        Self::Color,
+        Self::Cart(Kind::MasterSystem),
+        Self::Cart(Kind::GameGear),
+        Self::Cart(Kind::Sg1000),
+        Self::Cart(Kind::PcEngine),
+    ];
     const ALL: [Self; 9] = [
         Self::Nes,
         Self::GameBoy,
@@ -52,7 +62,7 @@ impl System {
     pub fn input(self, tv: bool, touch: bool) -> &'static str {
         match self {
             Self::Chip | Self::SuperChip if tv => "Remote or controller",
-            _ if tv => "Controller required",
+            _ if tv => "Phone or controller",
             _ if touch => "Touch or controller",
             _ => "Keyboard or controller",
         }
@@ -117,6 +127,8 @@ impl Games {
     pub(super) fn system_rows(&self, rows: &mut Vec<Row>) {
         let Some(system) = self.system else {
             rows.extend(System::ALL.map(Row::Choose));
+            rows.push(Row::PhonePlay);
+            rows.push(Row::Receive);
             return;
         };
         if system.example().is_some() {
@@ -154,11 +166,6 @@ impl Games {
         let Some((name, tip)) = system.example() else {
             return;
         };
-        #[cfg(target_os = "tvos")]
-        if system != System::SuperChip && self.pad.read() & 128 == 0 {
-            self.notice="Connect a controller in Apple TV Settings, or choose CHIP-8 or Super-CHIP to play with the remote.".into();
-            return;
-        }
         let id = format!("game-example-{system:?}");
         if let Some(index) = self.rows.iter().position(|r| r.id == id) {
             self.start(index, false);
@@ -217,7 +224,7 @@ mod tests {
         for system in System::ALL {
             let label = match system {
                 System::Chip | System::SuperChip => "Remote or controller",
-                _ => "Controller required",
+                _ => "Phone or controller",
             };
             assert_eq!(system.input(true, true), label);
             assert_eq!(system.input(true, false), label);
@@ -230,7 +237,8 @@ mod tests {
     fn every_system_has_a_playable_first_row_and_no_store_handoff() {
         let mut g = Games::default();
         g.group = Group::Emulators;
-        assert_eq!(g.shelf(), System::ALL.map(Row::Choose));
+        assert_eq!(g.shelf()[..9], System::ALL.map(Row::Choose));
+        assert_eq!(g.shelf()[9], Row::PhonePlay);
         for system in System::ALL {
             g.system = Some(system);
             let rows = g.shelf();

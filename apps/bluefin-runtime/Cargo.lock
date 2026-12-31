@@ -2266,6 +2266,7 @@ dependencies = [
  "getrandom 0.3.4",
  "httpdate",
  "libc",
+ "memchr",
  "mesh-connect",
  "opentelemetry",
  "percent-encoding",

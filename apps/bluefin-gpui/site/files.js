@@ -309,6 +309,10 @@ async function automaticDestination(primary, bytes) {
     const view = await result
     if (!currentHost(host) || view?.writable !== true ||
         !Number.isSafeInteger(view.available) || view.available < need) continue
+    // Sponsored storage is a fallback. Prefer the viewer's own browser
+    // or writable library when it has room for this encrypted copy.
+    const personal = view.personal === true
+    if (personal && localFree !== null && localFree >= need) continue
     const free = view.available
     const populated = view.populated === true
     // Prefer a real media library over comparable empty storage. Avoid using
@@ -316,7 +320,9 @@ async function automaticDestination(primary, bytes) {
     if (localFree === null ? free < GiB :
         free <= localFree && (!populated || free < GiB)) continue
     const score = free * (populated ? 2 : 1)
-    if (!best || score > best.score) best = {host, free, score}
+    if (!best || (best.personal && !personal) || (personal === best.personal && score > best.score)) {
+      best = {host, free, score, personal}
+    }
   }
   return best
 }

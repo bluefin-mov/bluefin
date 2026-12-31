@@ -1,41 +1,42 @@
 # Bluefin Remote macOS H.264 encoder
 
-Experimental hardware path for generated frames. The default build exports no
-encoder or executable. The Rust encoder is compiled only for tests or
-the opt-in synthetic benchmark. The raw pixel-buffer method is private
-even with that feature enabled. This crate is outside the shipping client and
-host dependency graphs. A hardware test covers generated frames only. Production use still requires
-permission handling, codec negotiation and end-to-end validation.
+The native Remote feature consumes this encoder on macOS and Mac Catalyst.
+The standalone benchmark still uses generated images exclusively. A passing
+benchmark covers encoding only. See the [native integration and qualification
+notes](../../native-remote/README.md) for the separate Connect and display path.
 
 This crate has no screen discovery, permission requests, desktop input,
 socket or authentication path. Its benchmark accepts only generated images.
 
-## Interface for future host integration
+## Host interface
 
 1. The host must authenticate the selected peer, obtain the user's explicit
    system selection and honor screen recording permission. Keep keyboard and
    mouse authorization separate. Use a ScreenCaptureKit stream for the
    selected content with video-range NV12 (`420v`) and even pixel dimensions.
 2. On a serial encoding worker create
-   `Encoder::new(width, height, fps, bitrate_bps)?` with four `u32` values.
+   `Encoder::interactive(width, height, fps, bitrate_bps)?` with four `u32` values.
    VideoToolbox must supply a hardware H.264 encoder. The library checks
    the active encoder ID against the system's hardware encoder list and
    enables real-time operation with frame reordering disabled.
-3. Use only complete samples. Retain the latest pending sample while the
-   worker is busy, releasing any superseded sample. For each processed
-   sample call `unsafe { encoder.encode(pixel_buffer, pts_us, force_keyframe) }?`
-   with the borrowed `CVPixelBufferRef` as `*mut std::ffi::c_void`, an increasing
-   `i64` microsecond timestamp and a `bool`. The call waits for the compressed
-   sample. Keep the buffer alive through the call and never write to an
-   in-use surface. The encoder does not map the input on the CPU.
-4. Negotiate H.264 Annex B with the viewer. Send each `AccessUnit` as one
-   video frame with its `pts_us`, `keyframe` and `annex_b` bytes. A keyframe
-   contains SPS, PPS and IDR. Request one after a decoder reset, peer change
-   or dropped encoded frame. An existing VP8 stream requires its own codec
-   negotiation. Avoid a growing transmit queue.
-5. Stop delivery and discard queued frames when consent, selection or peer
-   authorization changes. Tear down the session on errors and recreate it
-   for a new size or format. Fail closed on incompatible frames.
+3. Attach an ordered output handler with `encoder.with_delivery(handler)?`.
+   The handler may run inline or on a VideoToolbox thread. It must return
+   promptly, avoid reentry and return false on failure. Only submit complete
+   samples with `unsafe { encoder.try_submit(pixel_buffer, pts_us, force_keyframe) }?`.
+   Pass a borrowed `CVPixelBufferRef`, an increasing microsecond timestamp
+   and a keyframe request. VideoToolbox retains the immutable surface as needed.
+   The encoder does not map its planes on the CPU. The blocking `encode` API
+   remains available on encoders without a handler.
+4. Count `pending()?` against viewer credits before submitting. The encoder
+   admits at most two pictures, including any waiting for an earlier callback.
+   A false submission result skips only a raw sample. Native peers negotiate
+   AVC separately. Convert each complete access unit with `into_native_packet()`
+   for the length-prefixed wire format. A keyframe contains SPS, PPS and IDR.
+   Terminate on an unusable reference or rejected packet.
+5. Call `drain()?` when input goes idle or a measured sequence ends. On
+   withdrawal of consent, selection or peer authorization, revoke delivery
+   immediately before tearing down the encoder. Recreate it for a new size
+   or format. Fail closed on incompatible frames.
 
 ## Reproduce with synthetic images
 
@@ -46,6 +47,20 @@ this directory. There are no third-party Rust dependencies.
 cargo test --locked --offline
 cargo run --locked --offline --release --features bench --bin mac-encode-bench -- 1920 1080 60 12000000 360
 cargo run --locked --offline --release --features bench --bin mac-encode-bench -- 3840 2160 60 32000000 360
+```
+
+Compare the same interactive encoder settings with one blocking frame
+(`--interactive`) and a two-frame window (`--async`). Prefix either mode
+with `--paced` to schedule the measured frames at the given rate. The
+paced benchmark uses an active wait on one CPU thread to avoid macOS timer
+coalescing. It keeps every input and counts submissions that start at least
+one frame interval late in `late_inputs`. The application uses no busy wait.
+Without a mode flag it retains the original blocking hardware configuration.
+
+```sh
+for mode in --interactive --async; do
+    cargo run --locked --offline --release --features bench --bin mac-encode-bench -- --paced "$mode" 1920 1080 120 12000000 1200
+done
 ```
 
 The arguments are pixel width, height, expected frame rate, target bits per
@@ -61,9 +76,11 @@ ffmpeg -v error -xerror -i synthetic.h264 -f null -
 
 The benchmark replays 16 immutable IOSurfaces with generated scrolling marks
 and a moving block. It warms up for 32 frames, then drives the encoder
-without pacing, requesting an IDR every two seconds of video time. Latency
+without pacing by default, requesting an IDR every two seconds of video time. Latency
 runs from submission through hardware completion and Annex B conversion.
-The first-frame time excludes session creation. Throughput covers the
+The separate `submit_p95_ms` measures time on the submitting thread.
+Faster submission can coexist with longer completion times when the
+hardware window is full. The first-frame time excludes session creation. Throughput covers the
 measured loop, including any optional file writes. These numbers exclude
 capture, transport, decoding and presentation. A synthetic loop cannot
 establish end-to-end Remote latency or compare quality across codecs.

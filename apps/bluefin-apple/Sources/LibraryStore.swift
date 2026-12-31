@@ -59,6 +59,21 @@ struct PublicPlaybackProgress {
         didSet { if oldValue !== playback { roomMinimized = false } }
     }
     @Published var startingPlayback = false
+    // Record boundaries in the operation itself. A periodic UI sample can be
+    // late when presentation or another task occupies the main actor.
+    enum StartupStage: String {
+        case entered, audioReleased, capabilities, requesting, planned, remux, probe
+        case fallback, replanned, admitted, constructing, constructed, published
+    }
+    #if DEBUG && os(tvOS)
+    var startupObservation: ((StartupStage) -> Void)?
+    #endif
+    private func observeStartup(_ stage: StartupStage) {
+        #if DEBUG && os(tvOS)
+        startupObservation?(stage)
+        #endif
+    }
+
     enum StartFailure: String { case network, source, busy }
     private(set) var startFailure: StartFailure?
     @Published var musicExpanded = false
@@ -826,6 +841,7 @@ struct PublicPlaybackProgress {
               freeLibrary: FreeLibraryItem? = nil, freeAudioQueue: [FreeLibraryItem]? = nil,
               freeAudioBook: FreeLibraryItem? = nil, fromGPUI: Bool = false, recovering: Bool = false, recoveryBitrate: Int? = nil) async {
         guard !startingPlayback, !signingOut else { return }
+        observeStartup(.entered)
         startFailure = nil
         playbackNotice = nil
         let freeLibrary = freeLibrary ?? freeAudioItems[item.Id]
@@ -881,6 +897,7 @@ struct PublicPlaybackProgress {
             NotificationCenter.default.post(name: Notification.Name("bluefin.externalPlaybackWillStart"), object: nil, userInfo: ["provider": "bluefin"])
             await appleMusic.stopPlayback()?.value
             try await deviceMusic.stopPlayback()?.value
+            observeStartup(.audioReleased)
             try Task.checkCancellation()
             guard accountGeneration == generation, playbackRevision == revision, !signingOut else { throw CancellationError() }
             if let playback, playback.item.Type == "Audio" {
@@ -981,6 +998,7 @@ struct PublicPlaybackProgress {
                         fields["networkClass"] = path
                     }
                     fields.merge((videoOptions ?? .init()).plannerFields) { _, new in new }
+                    observeStartup(.capabilities)
                     var capabilities = try VideoDeviceCapabilities.current().jsonDictionary()
                     if !recovering && item.Type != "TvChannel" { capabilities["localMatroska"] = LocalVideoSession.available }
                     fields["videoCapabilities"] = capabilities
@@ -990,10 +1008,27 @@ struct PublicPlaybackProgress {
                         try await RustBridge.call("playback", session: session, fields: snapshot)
                     }, cleanup: { try await RustBridge.cleanupPlaybackPlan($0, session: session) })
                 }
+                observeStartup(.requesting)
                 var pending = prepare(fields)
                 preparation = pending
                 pendingPreparation = pending
                 var plan = try await pending.resolve()
+                observeStartup(.planned)
+                // Older servers ignore "subtitles off" until an edition is named.
+                // Resolve that one contradiction before opening the burn-in playlist.
+                // A current server honors Off on the first request.
+                if !recovering, item.Type != "Audio", item.Type != "TvChannel",
+                   (videoOptions ?? .init()).needsSubtitleOffCorrection(plan) {
+                    try await pending.dispose()
+                    try Task.checkCancellation()
+                    guard accountGeneration == generation, playbackRevision == revision, !signingOut else {
+                        throw CancellationError()
+                    }
+                    fields["mediaSourceId"] = plan.mediaSourceId
+                    pending = prepare(fields); preparation = pending; pendingPreparation = pending
+                    plan = try await pending.resolve()
+                    observeStartup(.replanned)
+                }
                 var admittedAsset: AVURLAsset?
                 var remux: LocalVideoSession?
                 defer { remux?.stop() }
@@ -1004,17 +1039,20 @@ struct PublicPlaybackProgress {
                             guard plan.source?.MediaStreams?.contains(where: { $0.Type == "Audio" }) == true else {
                                 throw BluefinError.message("Use compatibility playback for silent video.")
                             }
+                            observeStartup(.remux)
                             let local = try await LocalVideoSession.open(candidate, start: ticks,
                                 audioIndex: plan.audioStreamIndex.flatMap { $0 >= 0 ? $0 : nil } ?? plan.source?.DefaultAudioStreamIndex)
                             remux = local
                             admittedAsset = AVURLAsset(url: local.url)
                         } else {
+                            observeStartup(.probe)
                             admittedAsset = try await NativeAssetAdmission.validate(candidate)
                         }
                     } catch is CancellationError { throw CancellationError() }
                     catch {
                         // Drain this exact candidate before one conservative retry.
                         // Keep the existing player, account, source, tracks and timeline.
+                        observeStartup(.fallback)
                         try await pending.dispose()
                         try Task.checkCancellation()
                         guard accountGeneration == generation, playbackRevision == revision else { throw CancellationError() }
@@ -1023,23 +1061,28 @@ struct PublicPlaybackProgress {
                         fields["mediaSourceId"] = plan.mediaSourceId
                         pending = prepare(fields); preparation = pending; pendingPreparation = pending
                         plan = try await pending.resolve()
+                        observeStartup(.replanned)
                         guard plan.nativeProbeRequired != true else { throw BluefinError.message("The server did not provide a supported fallback.") }
                     }
                 }
                 guard accountGeneration == generation, playbackRevision == revision else { throw CancellationError() }
                 guard let url = URL(string: plan.url) else { throw BluefinError.message("The server did not provide a playable stream.") }
+                observeStartup(.admitted)
                 if let playback { try await playback.stop().value }
                 try Task.checkCancellation()
                 guard accountGeneration == generation, playbackRevision == revision else { throw CancellationError() }
+                observeStartup(.constructing)
                 let controller = try PlaybackController(item: item, url: url, plan: plan, session: session,
                                                         nativeAsset: admittedAsset,
                                                         limitedNetwork: (fields["networkClass"] as? String == "constrained" ||
                                                             (item.Type == "TvChannel" && fields["networkClass"] != nil))
                                                             && (videoOptions?.quality ?? .automatic) == .automatic)
+                observeStartup(.constructed)
                 try pending.transfer()
                 controller.remux = remux
                 remux = nil
                 publish(controller)
+                observeStartup(.published)
                 controller.loadSkipSegments(for: session)
                 controller.videoSelection = videoOptions ?? .init(mediaSourceID: plan.mediaSourceId, audioStreamIndex: plan.audioStreamIndex, subtitleStreamIndex: (plan.subtitleStreamIndex ?? -1) < 0 ? nil : plan.subtitleStreamIndex)
                 controller.onSeekOutsideWindow = { [weak self, weak controller] position in Task { await self?.play(item, startAtTicks: position, videoOptions: controller?.videoSelection) } }

@@ -22,6 +22,8 @@ pub mod device_link;
 pub mod device_link_journal;
 pub mod discovery;
 mod error;
+#[cfg(any(all(feature = "native", not(target_arch = "wasm32")), all(feature = "browser", target_arch = "wasm32")))]
+mod framing;
 pub mod launch;
 #[cfg(any(feature = "native", feature = "browser"))]
 pub mod library_link;

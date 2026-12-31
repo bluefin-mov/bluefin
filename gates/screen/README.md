@@ -123,3 +123,30 @@ grant has to clear picture readiness before input can be accepted. The gate
 also checks the source integration of journal retirement, monitor selection,
 ownership and both deadlines. These source checks do not model JavaScript
 timers, OS permission dialogs, keyboard focus or device behavior.
+
+## Native AVC
+
+The native harness imports the actual transition code and maximum outstanding
+count from the native AVC module. From every valid combination of approval,
+picture timestamp and outstanding count it checks the accepted direction,
+first keyframe, strictly increasing subsequent timestamps, four-frame maximum,
+earned receipts and exact state after acceptance or rejection. The three
+negative checks remove the display prerequisite, weaken picture sequencing
+and accept a receipt in either direction. Raw packet parsing, transport,
+asynchronous scheduling, system authorization and rendering need separate
+tests. This harness does not establish operating system behavior.
+
+The capture credit harness imports the production admission function. For
+every pair of hardware and transport counts, including oversized counters,
+it checks that admitting one more picture fits both the adaptive window
+and the wire limit. Negative checks remove hardware accounting and permit
+one extra picture. The harness checks the admission calculation. Separate
+tests cover the serial producer, callback ordering and teardown.
+
+The native permission harness checks that the two offers intersect exactly.
+A viewer can send input only after approval and a picture receipt. Only an
+approved host with the sound grant may send audio, and its timestamps must
+be nonnegative and strictly increasing. Rejection preserves the last timestamp.
+The three additional negative checks broaden the grant, remove the picture
+receipt requirement and drop the sound permission check. Delivery of real
+input and audio through operating system APIs requires separate testing.

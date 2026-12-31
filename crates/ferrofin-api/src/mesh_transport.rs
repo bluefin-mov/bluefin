@@ -642,7 +642,7 @@ async fn sanitized_response_body(
     } else if manifest {
         sanitize_manifest(&bytes, secret)?
     } else {
-        if contains(&bytes, secret.as_bytes()) {
+        if memchr::memmem::find(&bytes, secret.as_bytes()).is_some() {
             return Err(denied());
         }
         bytes.to_vec()
@@ -769,6 +769,67 @@ fn compact_catalog(bytes: Vec<u8>) -> (Vec<u8>, &'static str) {
     (bytes, "binary-v1")
 }
 
+// Opt-in, numeric timings only. Drop also covers cancelled decoder requests.
+// The measured policy interval includes the network gate and durable SQL.
+#[derive(Default)]
+struct MediaTiming {
+    records: usize,
+    bytes: usize,
+    borrowed: usize,
+    policy: Duration,
+    send: Duration,
+    complete: bool,
+}
+
+impl Drop for MediaTiming {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(),
+            "bluefin-media-server records={} delivered={} borrowed={} policy_us={} send_us={} complete={}",
+            self.records, self.bytes, self.borrowed, self.policy.as_micros(),
+            self.send.as_micros(), self.complete);
+    }
+}
+
+// Check every byte and every possible cross-body match before sending.
+// Retain the final needle.len()-1 bytes. Only the first record needs to
+// join the preceding overlap. The rest borrows the original HTTP body.
+#[derive(Default)]
+struct MediaWindow {
+    pending: Vec<u8>,
+    joined: Vec<u8>,
+}
+
+impl MediaWindow {
+    fn records<'a>(
+        &'a mut self,
+        guard: &memchr::memmem::Finder<'_>,
+        data: &'a [u8],
+    ) -> Option<[&'a [u8]; 2]> {
+        let overlap = guard.needle().len().checked_sub(1)?;
+        let previous = self.pending.len();
+        let send = previous.checked_add(data.len())?.saturating_sub(overlap);
+        self.joined.clear();
+        if previous > 0 {
+            self.joined.extend_from_slice(&self.pending);
+            self.joined.extend_from_slice(&data[..data.len().min(overlap)]);
+            if guard.find(&self.joined).is_some() { return None; }
+        }
+        if guard.find(data).is_some() { return None; }
+
+        let head = if previous == 0 { 0 } else { send.min(CHUNK.max(previous)) };
+        if head > self.joined.len() {
+            self.joined.extend_from_slice(&data[self.joined.len() - previous..head - previous]);
+        }
+        let consumed = send.saturating_sub(previous);
+        let direct = &data[head.saturating_sub(previous)..consumed];
+        self.pending.drain(..send.min(previous));
+        self.pending.extend_from_slice(&data[consumed..]);
+        debug_assert!(self.pending.len() <= overlap);
+        Some([&self.joined[..head], direct])
+    }
+}
+
 async fn forward(
     connection: &mut PqcConnection,
     state: &AppState,
@@ -800,6 +861,9 @@ async fn forward(
         service.playback_pin(&control.session_id).await
     } else { None };
     if read_only {
+        let friend_playback = authorization
+            .viewer
+            .is_some_and(|v| v.transcode(&method, &uri));
         let signed = if let Some(proof) = &control.playback {
             if !playback_operation(&method, &uri) || !proof.verifies(
                 pin.as_deref().ok_or_else(denied)?,
@@ -808,7 +872,7 @@ async fn forward(
             ) { return Err(denied()); }
             true
         } else { false };
-        if !signed {
+        if !signed && !friend_playback {
             read_only_request(&mut control.request, &method, &uri)?;
         } else if uri.path().to_ascii_lowercase().ends_with("/playbackinfo") {
             let mut body: Value = serde_json::from_slice(&control.request.body).map_err(|_| malformed())?;
@@ -906,43 +970,49 @@ async fn forward(
         if binary { headers.push((FRAME_HEADER.into(), "binary-v1".into())); }
         connection.send(&json!({"version":1,"body":{"type":"response_head","status":status,"headers":headers}})).await.map_err(transport)?;
         let secret = authorization.token.expose().as_bytes();
-        let mut pending = Vec::with_capacity(CHUNK + secret.len());
+        // Precompute the byte search once per response. Keep the overlap
+        // until the following chunk rules out a match crossing a boundary.
+        let guard = memchr::memmem::Finder::new(secret);
+        let mut window = MediaWindow::default();
         let mut stream = response.into_body().into_data_stream();
+        let mut timing = (binary && uri.path().starts_with("/Videos/")
+            && std::env::var_os("BLUEFIN_PROFILE_RECORDS").is_some())
+            .then(MediaTiming::default);
         loop {
             let next = tokio::time::timeout(Duration::from_secs(30), stream.next())
                 .await
                 .map_err(|_| unavailable())?;
-            let Some(data) = next else { break };
-            let data = data.map_err(|_| unavailable())?;
-            for piece in data.chunks(CHUNK) {
-                pending.extend_from_slice(piece);
-                if contains(&pending, secret) {
-                    return Err(denied());
-                }
-                let send_len = pending.len().saturating_sub(secret.len().saturating_sub(1));
-                if send_len > 0 {
-                    require_network(state)?;
-                    service
-                        .authorize_stream_part(peer, &control.session_id, &authorization)
-                        .await?;
-                    connection
-                        .send_response_part(binary, Some(&pending[..send_len]))
-                        .await
-                        .map_err(transport)?;
-                    pending.drain(..send_len);
+            let data = next.transpose().map_err(|_| unavailable())?;
+            // EOF releases only the already checked overlap. Both paths run
+            // the same current authorization and write for each 8 KiB.
+            let records = match &data {
+                Some(body) => window.records(&guard, body).ok_or_else(denied)?,
+                None => [window.pending.as_slice(), &[]],
+            };
+            for record in records.into_iter().flat_map(|slice| slice.chunks(CHUNK)) {
+                let before = timing.as_ref().map(|_| std::time::Instant::now());
+                require_network(state)?;
+                service
+                    .authorize_stream_part(peer, &control.session_id, &authorization)
+                    .await?;
+                let authorized = before.map(|_| std::time::Instant::now());
+                connection
+                    .send_response_part(binary, Some(record))
+                    .await
+                    .map_err(transport)?;
+                if let (Some(stats), Some(start), Some(ready)) = (&mut timing, before, authorized) {
+                    stats.policy += ready.duration_since(start);
+                    stats.send += ready.elapsed();
+                    stats.records += 1;
+                    stats.bytes += record.len();
+                    if data.as_ref().is_some_and(|body| body.as_ptr_range().contains(&record.as_ptr())) {
+                        stats.borrowed += record.len();
+                    }
                 }
             }
+            if data.is_none() { break; }
         }
-        if !pending.is_empty() {
-            require_network(state)?;
-            service
-                .authorize_stream_part(peer, &control.session_id, &authorization)
-                .await?;
-            connection
-                .send_response_part(binary, Some(&pending))
-                .await
-                .map_err(transport)?;
-        }
+        if let Some(stats) = &mut timing { stats.complete = true; }
     }
     connection
         .send_response_part(binary, None)
@@ -975,9 +1045,6 @@ fn public_headers(input: &axum::http::HeaderMap) -> Vec<(String, String)> {
         })
         .take(32)
         .collect()
-}
-fn contains(bytes: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && bytes.windows(needle.len()).any(|w| w == needle)
 }
 fn sanitize_json(value: &mut Value, secret: &str) -> Result<(), ApiError> {
     match value {
@@ -1267,6 +1334,47 @@ mod tests {
                 json_body: None,
             };
             assert!(validate_request(&request, false).is_err(), "{path}");
+        }
+    }
+    #[test]
+    fn mesh_media_window_preserves_all_bytes_and_withholds_matches_across_records() {
+        let token = b"fixture-boundary";
+        let guard = memchr::memmem::Finder::new(token);
+        let mut window = MediaWindow::default();
+        assert!(window.records(&memchr::memmem::Finder::new(b""), b"anything").is_none());
+        let data = vec![0xfe; 8 * CHUNK];
+        let [first, rest] = window.records(&guard, &data).unwrap();
+        assert!(first.is_empty());
+        assert_eq!(rest.as_ptr(), data.as_ptr());
+        let [first, rest] = window.records(&guard, &data).unwrap();
+        assert_eq!(first.len(), CHUNK);
+        assert_eq!(rest.len(), 7 * CHUNK);
+        assert!(data.as_ptr_range().contains(&rest.as_ptr()));
+        for split in 0..=token.len() {
+            let mut window = MediaWindow::default();
+            let mut first = vec![0xff; CHUNK - split];
+            first.extend_from_slice(&token[..split]);
+            let result = window.records(&guard, &first);
+            if split == token.len() {
+                assert!(result.is_none());
+                continue;
+            }
+            assert!(result.unwrap().into_iter().flatten().all(|&b| b == 0xff));
+            assert!(window.records(&guard, &token[split..]).is_none());
+        }
+        let clean = [b"fixture-boundar".repeat(1200), vec![0, 0xff]].concat();
+        for step in [1, 7, CHUNK - 1, CHUNK, CHUNK + 1, 8 * CHUNK] {
+            let mut window = MediaWindow::default();
+            let mut output = Vec::new();
+            for piece in clean.chunks(step) {
+                for record in window.records(&guard, piece).unwrap().into_iter().flat_map(|s| s.chunks(CHUNK)) {
+                    assert!(record.len() <= CHUNK);
+                    output.extend_from_slice(record);
+                }
+                assert!(window.pending.len() < token.len());
+            }
+            output.extend(window.pending);
+            assert_eq!(output, clean);
         }
     }
     #[test]

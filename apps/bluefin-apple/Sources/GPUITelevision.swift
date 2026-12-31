@@ -831,7 +831,7 @@ private struct ShelfDetail: View {
                 guard self.clock === link, let store = self.store, store.signedIn,
                       self.remote.isUserInteractionEnabled else { log("no library"); return }
                 try? await Task.sleep(nanoseconds: 700_000_000)
-                log("initial " + focus())
+                log("initial feature=\(focus().contains("feature-start"))")
                 if ProcessInfo.processInfo.arguments.contains("--bluefin-dvr-check") {
                     do {
                         _ = try await self.library?.respond(Data(#"{"op":"recordings"}"#.utf8))
@@ -839,40 +839,169 @@ private struct ShelfDetail: View {
                     } catch { log("DVR unavailable") }
                     return
                 }
-                guard let expected = store.home.resume.first, expected.resumeTicks > 0,
-                      store.playback == nil else { log("nothing to resume"); return }
+                guard store.playback == nil, let library = self.library, library.current else {
+                    log("unavailable"); return
+                }
                 if focus().contains("menu-") {
                     self.receive(.right)
                     try? await Task.sleep(nanoseconds: 350_000_000)
                 }
-                log("target " + focus())
-                guard focus().contains("feature-start") else { return }
+                log("target feature=\(focus().contains("feature-start"))")
+                guard focus().contains("feature-start") else { log("no feature"); return }
+                // A featured recommendation can be unplayed. In row mode use
+                // the real Play key on the first focused Home card. Shelf order
+                // is customizable, so still validate the resulting handle below.
+                let row = ProcessInfo.processInfo.arguments.contains("--bluefin-resume-row")
+                if row {
+                    for _ in 0..<80 where store.loading || store.home.resume.isEmpty {
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                    }
+                    guard self.clock === link, library.current, store.playback == nil,
+                          focus().contains("Home page feature-start") else { log("unavailable"); return }
+                    for _ in 0..<3 {
+                        guard self.receive(.down) else { break }
+                        try? await Task.sleep(nanoseconds: 450_000_000)
+                        if focus().contains("Home page card-") { break }
+                    }
+                    guard focus().contains("Home page card-") else { log("no card"); return }
+                    log("row focused")
+                }
+                // The displayed feature can rotate or remain selected across a home
+                // refresh. Its Play button need not point at resume.first.
+                let candidates = store.home.resume
+                var selection: MediaItem?
+                var declined = false
                 let start = CACurrentMediaTime()
-                self.receive(.select)
+                library.resumeCheck = { item in
+                    guard selection == nil, !declined, item.playsVideoOnSelection,
+                          item.Type != "TvChannel", item.resumeTicks > 0,
+                          let saved = candidates.first(where: { MediaItem.matchesID(item.Id, $0.Id) }),
+                          saved.resumeTicks == item.resumeTicks else {
+                        declined = true
+                        log(item.resumeTicks == 0 ? "skipped unplayed selection" : "skipped inconsistent selection")
+                        return false
+                    }
+                    selection = item
+                    log("selected ms=\(Int((CACurrentMediaTime() - start) * 1000))")
+                    return true
+                }
+                store.startupObservation = { stage in
+                    log("stage=\(stage.rawValue) ms=\(Int((CACurrentMediaTime() - start) * 1000))")
+                }
+                defer {
+                    library.resumeCheck = nil
+                    store.startupObservation = nil
+                }
+                guard self.receive(row ? .playPause : .select) else { log("select rejected"); return }
+                var initialPosition: Double?, motion: Double?
                 var previousState = "", played: Double?
+                var lastSample = 0.0, maxSampleGap = 0.0, lastBytes: Int64 = 0
+                var lastRequests = 0, lastTransfer = 0.0
+                var firstData = false, firstBuffer = false
+                // Clock movement, readiness of an attached layer and a new room
+                // picture are different observations. None measures display scanout.
+                func outputStage(_ view: UIView, _ player: AVPlayer) -> String? {
+                    guard !view.isHidden, view.alpha > 0.01, view.window != nil,
+                          !view.bounds.isEmpty else { return nil }
+                    if let screen = view as? RoomSurface.Screen, screen.owner.player === player,
+                       screen.hasPresentedFrame, screen.submittedNewPicture { return "roomPictureSubmitted" }
+                    func ready(_ layer: CALayer) -> Bool {
+                        guard let video = layer as? AVPlayerLayer else { return false }
+                        return video.player === player && !video.isHidden && video.opacity > 0
+                            && !video.bounds.isEmpty && video.isReadyForDisplay
+                    }
+                    if ready(view.layer) || view.layer.sublayers?.contains(where: ready) == true {
+                        return "layerReady"
+                    }
+                    for child in view.subviews {
+                        if let stage = outputStage(child, player) { return stage }
+                    }
+                    return nil
+                }
+                weak var observedItem: AVPlayerItem?
+                var output: String?
                 for _ in 0..<460 {
                     try? await Task.sleep(nanoseconds: 50_000_000)
                     let elapsed = CACurrentMediaTime() - start
-                    guard let playback = store.playback else {
-                        if elapsed > 10 { log("no player"); return }
+                    maxSampleGap = max(maxSampleGap, elapsed - lastSample)
+                    lastSample = elapsed
+                    guard library.current, self.library === library, !declined else { return }
+                    guard let expected = selection, let playback = store.playback else {
+                        if elapsed > 10 { log(selection == nil ? "no selection" : "no player"); return }
                         continue
                     }
                     let player = playback.player
                     let native = player.currentItem
                     let state = "match=\(MediaItem.matchesID(playback.item.Id, expected.Id)) status=\(native?.status.rawValue ?? -1) rateState=\(player.timeControlStatus.rawValue) started=\(playback.started) recovery=\(playback.recoveringVideo) failure=\(playback.failure != nil) ranges=\(native?.loadedTimeRanges.count ?? 0)"
-                    let position = player.currentTime().seconds
+                    guard MediaItem.matchesID(playback.item.Id, expected.Id) else {
+                        log("wrong item"); return
+                    }
+                    if observedItem !== native {
+                        observedItem = native
+                        output = nil
+                    }
+                    if output == nil, native?.status == .readyToPlay {
+                        for surface in window.windowScene?.windows ?? [window] {
+                            if let stage = outputStage(surface, player) {
+                                output = stage
+                                log("output=\(stage) ms=\(Int((CACurrentMediaTime() - start) * 1000))")
+                                break
+                            }
+                        }
+                    }
+                    // A remuxed or windowed stream may start at media time zero.
+                    let position = playback.lyricPositionSeconds
+                    // Record only numeric milestones and aggregate transport costs.
+                    // A stalled main actor must be visible in the timing evidence.
+                    let access = native?.accessLog()?.events.last
+                    let requests = access?.numberOfMediaRequests ?? 0
+                    let received = access?.numberOfBytesTransferred ?? 0
+                    let transfer = access?.transferDuration ?? 0
+                    let hasBuffer = native?.loadedTimeRanges.contains { $0.timeRangeValue.duration.seconds > 0 } ?? false
+                    let grew = !firstBuffer && hasBuffer
+                    let arrived = !firstData && received > 0
+                    if grew || arrived || requests != lastRequests || received < lastBytes || transfer < lastTransfer {
+                        log("transfer ms=\(Int(elapsed * 1000)) requests=\(requests) bytes=\(received) activeSeconds=\(transfer) firstBytes=\(arrived) firstBuffer=\(grew)")
+                    }
+                    firstData = firstData || arrived
+                    firstBuffer = firstBuffer || grew
+                    lastBytes = received
+                    lastRequests = requests
+                    lastTransfer = transfer
                     if state != previousState || Int(elapsed * 20) % 40 == 0 {
                         let errors = native?.errorLog()?.events.suffix(2).map { $0.errorStatusCode } ?? []
                         let span = native?.loadedTimeRanges.first?.timeRangeValue
-                        let access = native?.accessLog()?.events.last
+                        let method = ["DirectPlay", "DirectStream", "Transcode"].contains(playback.playMethod) ? playback.playMethod : "other"
+                        log("path=\(method) dropped=\(access?.numberOfDroppedVideoFrames ?? -1) stalls=\(access?.numberOfStalls ?? -1)")
                         log("buffer=\(span?.start.seconds ?? -1) duration=\(span?.duration.seconds ?? -1) bytes=\(access?.numberOfBytesTransferred ?? 0) requests=\(access?.numberOfMediaRequests ?? 0) errors=\(errors)")
                         log("\(Int(1000 * elapsed))ms " + state + " position=\(position) target=\(Double(expected.resumeTicks) / 10_000_000)")
                         previousState = state
                     }
-                    if playback.started && played == nil { played = elapsed }
-                    if let played, elapsed - played > 8 { log("advanced to \(position)"); break }
+                    if playback.started, played == nil, player.currentTime().seconds.isFinite {
+                        played = elapsed
+                        initialPosition = position
+                    }
+                    if let initialPosition, motion == nil, position > initialPosition + 0.001 {
+                        motion = elapsed
+                        log("motionMs=\(Int(elapsed * 1000))")
+                        log("motion sampleGapMaxMs=\(Int(maxSampleGap * 1000)) bytes=\(received) requests=\(requests) transferSeconds=\(transfer)")
+                    }
+                    if let played, let initialPosition, elapsed - played > 8 {
+                        let delta = initialPosition - Double(expected.resumeTicks) / 10_000_000
+                        let progress = position - initialPosition
+                        log("startMs=\(Int(played * 1000)) offsetError=\(delta) advanced=\(progress)")
+                        if output == nil { log("missing video output evidence") }
+                        log(output != nil && played <= 10 && motion != nil && abs(delta) <= 1 && progress > 6 && playback.failure == nil
+                            ? "resume verified" : "resume mismatch or stall")
+                        store.dismissPlayback()
+                        return
+                    }
                 }
-                store.dismissPlayback()
+                log("resume timeout")
+                if let selection, let playback = store.playback,
+                   MediaItem.matchesID(playback.item.Id, selection.Id) {
+                    store.dismissPlayback()
+                }
             }
         } else if ProcessInfo.processInfo.arguments.contains("--gpui-poster-check") {
             Task { @MainActor in

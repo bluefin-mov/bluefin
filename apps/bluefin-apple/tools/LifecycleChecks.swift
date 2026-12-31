@@ -34,6 +34,24 @@ actor PlanGate {
     @MainActor static func main() async throws {
         let session = AccountSession(server: "https://example.com", token: "fixture", userId: "u", username: "Fixture", deviceId: "d", allowHttp: false)
         let plan = PlaybackPlan(url: "http://127.0.0.1:1234/cap", playSessionId: "p", mediaSourceId: "m", playMethod: "Transcode", source: .init(LiveStreamId: "live"), proxyId: "cap")
+        // Only a subtitle-only conversion while Off is explicitly requested
+        // can retry against the exact edition chosen by an older server.
+        var legacy = PlaybackPlan(url: "http://127.0.0.1:1234/test", playSessionId: "prepared",
+            mediaSourceId: "edition", playMethod: "Transcode", source: .init(Id: "edition"),
+            subtitleStreamIndex: -1, conversionReasons: "SubtitleCodecNotSupported")
+        let automatic = VideoOptionSelection()
+        precondition(automatic.needsSubtitleOffCorrection(legacy))
+        precondition(!VideoOptionSelection(mediaSourceID: "edition").needsSubtitleOffCorrection(legacy))
+        precondition(!VideoOptionSelection(subtitleStreamIndex: 3).needsSubtitleOffCorrection(legacy))
+        precondition(!VideoOptionSelection(audioStreamIndex: 2).needsSubtitleOffCorrection(legacy))
+        legacy.source?.LiveStreamId = "live"
+        precondition(!automatic.needsSubtitleOffCorrection(legacy))
+        legacy.source?.LiveStreamId = nil
+        legacy.conversionReasons = "SubtitleCodecNotSupported,VideoCodecNotSupported"
+        precondition(!automatic.needsSubtitleOffCorrection(legacy))
+        legacy.conversionReasons = "SubtitleCodecNotSupported"
+        legacy.source?.Id = "other"
+        precondition(!automatic.needsSubtitleOffCorrection(legacy))
         let events = Events()
         let reporter = PlaybackReporter(session: session, itemId: "item", plan: plan) { operation, _, _ in try await events.record(operation) }
         try await reporter.report("started", ticks: 0, paused: false)

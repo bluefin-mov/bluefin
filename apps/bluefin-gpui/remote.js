@@ -748,6 +748,14 @@ export function openRemote(start, hosted, review, mode, key) {
     const period = Math.max(1000 / captureHz, interval)
     return Math.min(8, Math.max(2, Math.ceil(minReceipt / period) + 1))
   }
+  // A single capture is active at a time. Wait with the track processor's
+  // one-frame buffer so a static desktop's final change survives congestion.
+  /** @type {(() => void) | undefined} */
+  let resumeVideo
+  function videoReady() {
+    resumeVideo?.()
+    resumeVideo = undefined
+  }
   let pendingWrites = 0
   let controlOffered = false
   let audioOffered = false
@@ -951,18 +959,34 @@ export function openRemote(start, hosted, review, mode, key) {
   /** @param {MediaStreamTrack} screen @param {HTMLCanvasElement} [surface] */
   async function encodeVideo(screen, surface) {
     const input = new processors.MediaStreamTrackProcessor({track:screen, maxBufferSize:1}).readable.getReader()
-    let live = true
+    let live = true, encoding = 0
     const fail = surface ? stopPreview : unavailable
-    const encoder = new VideoEncoder({
-      output: chunk => {
-        if (!live || done) return
-        if (surface && (!surface.isConnected || !canApplyRemoteCommand())) return stopPreview()
-        packet(chunk, 0, !!surface)
-      },
-      error:fail,
-    })
+    let width = 0, height = 0, refresh = 0
+    let hardware = false, fallback = false
+    function createEncoder() {
+      return new VideoEncoder({
+        output: chunk => {
+          if (!live || done) return
+          encoding--
+          if (surface && (!surface.isConnected || !canApplyRemoteCommand())) return stopPreview()
+          packet(chunk, 0, !!surface)
+        },
+        error: () => {
+          if (!live || done) return
+          // An advertised hardware encoder may be busy or disappear. Start
+          // the browser's default implementation with a fresh key frame.
+          if (!hardware) return fail()
+          fallback = true
+          hardware = false
+          encoding = width = 0
+          encoder = createEncoder()
+        },
+      })
+    }
+    let encoder = createEncoder()
     const release = () => {
       live = false
+      videoReady()
       void input.cancel().catch(() => {})
       if (encoder.state !== 'closed') encoder.close()
     }
@@ -973,25 +997,52 @@ export function openRemote(start, hosted, review, mode, key) {
     const hz = screen.getSettings().frameRate
     const framerate = hz && Number.isFinite(hz) && hz > 0 ? hz : 60
     if (!surface) captureHz = framerate
-    let width = 0, height = 0, refresh = 0
     while (live && !done) {
+      // encodeQueueSize excludes frames already accepted by the native
+      // codec. Bound those too. A realtime encoder may silently skip a
+      // frame, so drain at the limit instead of waiting for a missing output.
+      const full = surface ? flightPreview + encoding >= 3 : sent.length + encoding >= windowSize()
+      if (encoding >= 2 || full || backlog > 131072 || queue.length > 3) {
+        if (encoding) {
+          const draining = encoder
+          try { await draining.flush() } catch (error) {
+            if (!live || done) return
+            if (draining !== encoder) continue
+            throw error
+          }
+          encoding = 0
+        } else {
+          await new Promise(resolve => { resumeVideo = () => resolve(undefined) })
+        }
+        continue
+      }
       const {value:frame} = await input.read()
       if (!frame) return live ? fail() : undefined
       try {
         if (!live || done) return
         if (!personalRemoteAvailable() || !(frame instanceof VideoFrame)) return fail()
         if (surface && (!surface.isConnected || !canApplyRemoteCommand())) return stopPreview()
-        // Drop unencoded frames, never deltas on which a decoder may depend.
-        const full = surface ? flightPreview + encoder.encodeQueueSize >= 3 : sent.length + encoder.encodeQueueSize >= windowSize()
-        if (full || encoder.encodeQueueSize >= 2 || backlog > 131072 || queue.length > 3) continue
-        if (width !== frame.displayWidth || height !== frame.displayHeight) {
-          width = frame.displayWidth
-          height = frame.displayHeight
-          if (width > 4096 || height > 4096 || width * height > 4096 * 2304) return fail()
-          encoder.configure({codec:'vp8', width, height, latencyMode:'realtime',
-            framerate, bitrate:Math.min(12000000, Math.max(250000, width * height * 4))})
+        const nextWidth = frame.displayWidth, nextHeight = frame.displayHeight
+        if (nextWidth > 4096 || nextHeight > 4096 || nextWidth * nextHeight > 4096 * 2304) return fail()
+        if (width !== nextWidth || height !== nextHeight) {
+          /** @type {VideoEncoderConfig} */
+          const config = {codec:'vp8', width:nextWidth, height:nextHeight, latencyMode:'realtime',
+            framerate, bitrate:Math.min(12000000, Math.max(250000, nextWidth * nextHeight * 4))}
+          if (!surface && !fallback) {
+            try {
+              const result = await VideoEncoder.isConfigSupported({...config, hardwareAcceleration:'prefer-hardware'})
+              hardware = !fallback && !!result.supported
+            } catch { hardware = false }
+            if (!live || done) return
+            if (!personalRemoteAvailable() || (loan && !loan.valid())) return fail()
+            if (hardware) config.hardwareAcceleration = 'prefer-hardware'
+          }
+          encoder.configure(config)
+          width = nextWidth
+          height = nextHeight
           refresh = 0
         }
+        encoding++
         encoder.encode(frame, {keyFrame:refresh++ % 120 === 0})
       } finally { frame.close() }
     }
@@ -1197,10 +1248,11 @@ export function openRemote(start, hosted, review, mode, key) {
             interval = interval ? (interval * 7 + gap) / 8 : gap
           }
           lastReceipt = now
+          videoReady()
         }
         return true
       }
-      if (frame[1] === 9 && flightPreview > 0) { flightPreview--; return true }
+      if (frame[1] === 9 && flightPreview > 0) { flightPreview--; videoReady(); return true }
       if (frame[1] === 3 && flightAudio > 0) { flightAudio--; return true }
       return false
     }
@@ -1291,6 +1343,7 @@ export function openRemote(start, hosted, review, mode, key) {
       const message = queue.shift()
       if (!message) return new Uint8Array(0)
       backlog -= message.byteLength
+      videoReady()
       return message
     }
     if ((type === 'applied' || type === 'declined') && sending && linked && canApplyRemoteCommand()) {

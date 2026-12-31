@@ -81,9 +81,32 @@ characteristic read, then performs a real short-code connection.
 node tests/standalone-connect.mjs /tmp/bluefin-static --photo
 node tests/standalone-connect.mjs /tmp/bluefin-static --image --screenshot
 node tests/standalone-connect.mjs /tmp/bluefin-static --image --resume
+node tests/standalone-connect.mjs /tmp/bluefin-static --image --restart-recipient --continuous --duration
 node tests/standalone-connect.mjs /tmp/bluefin-static --short --decline
 node tests/standalone-connect.mjs /tmp/bluefin-static --nearby
 ```
+
+The restart check closes the issuer before the recipient accepts a first
+24-hour invitation. The recipient must reach Home on reload and keep the
+pending link while the issuer is away. To exercise an upgrade, pass the
+older build as the site argument and set `BLUEFIN_UPGRADE_SITE` to the new
+build. Both browsers reopen with the updated files and their original vaults.
+
+For the three-browser check, configure the disposable server binary, its
+checksum, media tools and test relay as described in the header of
+`tests/static-mesh-handoff.mjs`. Run the following with a local static build.
+
+```sh
+BLUEFIN_TEST_FRIENDS=1 BLUEFIN_TEST_SHORT_WEB=1 node tests/static-mesh-handoff.mjs /tmp/bluefin-static
+```
+
+The test compares the browser review with the disposable host’s pending
+request before approval. It checks the account, selected movie, requested byte
+range and permissions across reloads. It uses a different passkey for each
+browser and exercises direct playback after both issuers close. It also
+changes the browser’s reported free space and checks the server’s encrypted
+files. Only a friend whose device reports insufficient space should write a
+copy to the server in automatic mode. A guest must leave that copy unchanged.
 
 A QR photo is read locally. The camera action uses the system photo
 picker. The site never opens a camera stream. Browsers with Web Bluetooth
@@ -608,9 +631,13 @@ For Workers Static Assets, deploy `scripts/bluefin-edge/player.mjs` as the
 entry module with `site/availability.mjs` and `site/apple-music-token.mjs` under
 their respective filenames. Keep the existing `SCORES` binding and bind assets as
 `ASSETS`. Set `run_worker_first` to
-`["/assets/<build-id>/bluefin.wasm.br.bin", "/remote.html", "/catalog/apple-music/token"]` using the current build ID.
+`["/assets/<build-id>/bluefin.wasm.br.bin", "/remote.html", "/catalog/apple-music/token", "/.well-known/apple-app-site-association"]` using the current build ID.
 The second route serves the inert return link for old Remote bookmarks.
 The third serves the MusicKit developer token only for configured origins.
+The fourth requires the verified JSON binding `BLUEFIN_REMOTE_WEB_CREDENTIALS`
+from [the two signed Remote apps](../../bluefin-apple/native-remote/README.md#signed-device-qualification).
+Without it that path returns an uncached 404. Keep the file out of static assets,
+retain the existing HTTPS policy and confirm both the origin and Apple CDN.
 Check that a GET returns 200 without redirecting and run
 `node tests/remote-static.mjs --live --receiver` on the published build.
 Omit the static Content-Encoding rule for that backing object. The worker

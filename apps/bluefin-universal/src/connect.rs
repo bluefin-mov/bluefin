@@ -12,6 +12,18 @@ use zeroize::Zeroizing;
 #[cfg(target_arch = "wasm32")]
 pub use crate::web_device_links::remote::HostWindow;
 #[cfg(target_arch = "wasm32")]
+pub use crate::library_handoff::Collection;
+
+#[cfg(target_arch = "wasm32")]
+pub struct ShareChoices {
+    pub folders: Vec<(Collection, String)>,
+    pub allow_friend: bool,
+}
+#[cfg(target_arch = "wasm32")]
+pub async fn share_choices(route: String) -> Result<ShareChoices> {
+    crate::mesh::library_links::share_choices(&route).await
+}
+#[cfg(target_arch = "wasm32")]
 pub use crate::web_device_links::remote::{IncomingScreen, RemoteTarget, ScreenRoute};
 #[cfg(target_arch = "wasm32")]
 pub use mesh_connect::browser::watch::{AppCommand, ScreenIntent};
@@ -44,7 +56,7 @@ pub enum Action {
     #[cfg(target_arch = "wasm32")]
     StopSharing(String),
     #[cfg(target_arch = "wasm32")]
-    LibraryAccess(String, String, bool),
+    LibraryAccess(String, String, Option<Collection>),
     #[cfg(target_arch = "wasm32")]
     AutomaticSharing(String, bool),
     #[cfg(target_arch = "wasm32")]
@@ -353,8 +365,8 @@ impl Devices {
             Action::AutomaticSharing(route, enabled) => {
                 json!({"operation":"automaticSharing","route":route,"enabled":enabled})
             }
-            Action::LibraryAccess(id, route, grant) => {
-                json!({"operation":"libraryAccess","id":id,"route":route,"grant":grant})
+            Action::LibraryAccess(id, route, collection) => {
+                json!({"operation":"libraryAccess","id":id,"route":route,"grant":collection.is_some(),"collection":collection})
             }
             Action::StopSharing(id) => json!({"operation":"stopSharing","id":id}),
             Action::ShowDeviceOnly(seconds) => {
@@ -517,8 +529,11 @@ pub mod watch {
     }
 }
 
+mod controller;
+
 /// A temporary game invitation grants no library or installation capability.
 pub mod games {
+    pub use super::controller::{Controller, Endpoint, Offer, Placement, Ports, SaveWriter, accepts_chunk};
     #[cfg(target_arch = "wasm32")]
     use mesh_connect::browser::watch as rooms;
     #[cfg(not(target_arch = "wasm32"))]
@@ -527,30 +542,42 @@ pub mod games {
     pub type Meeting = rooms::Meeting<rooms::Game>;
     pub type Channel = rooms::Channel<rooms::Game>;
 
+    // Packaged WebViews use private asset schemes with no policy GET. Only
+    // game rooms use this entry point. No change to linked-device grants.
+    pub async fn embedded_host() -> Result<Meeting, &'static str> {
+        open_on(bundled_relays()?, None).await
+    }
+
+    fn bundled_relays() -> Result<Vec<String>, &'static str> {
+        #[derive(serde::Deserialize)]
+        struct Policy {
+            version: u16,
+            enabled: bool,
+            relays: Vec<String>,
+        }
+        let policy: Policy = serde_json::from_str(include_str!("../mesh-policy.json"))
+            .map_err(|_| "Invalid Connect policy.")?;
+        if policy.version != 1
+            || !policy.enabled
+            || policy.relays.is_empty()
+            || policy.relays.len() > 2
+        {
+            return Err("Game rooms disabled.");
+        }
+        Ok(policy.relays)
+    }
+
     pub async fn open(code: Option<&str>) -> Result<Meeting, &'static str> {
         #[cfg(target_arch = "wasm32")]
         let relays = crate::web_device_links::relays()
             .await
             .map_err(|_| "Connect relays unavailable.")?;
         #[cfg(not(target_arch = "wasm32"))]
-        let relays = {
-            #[derive(serde::Deserialize)]
-            struct Policy {
-                version: u16,
-                enabled: bool,
-                relays: Vec<String>,
-            }
-            let policy: Policy = serde_json::from_str(include_str!("../mesh-policy.json"))
-                .map_err(|_| "Invalid Connect policy.")?;
-            if policy.version != 1
-                || !policy.enabled
-                || policy.relays.is_empty()
-                || policy.relays.len() > 2
-            {
-                return Err("Game rooms disabled.");
-            }
-            policy.relays
-        };
+        let relays = bundled_relays()?;
+        open_on(relays, code).await
+    }
+
+    async fn open_on(relays: Vec<String>, code: Option<&str>) -> Result<Meeting, &'static str> {
         Meeting::game(relays, code)
             .await
             .map_err(|_| "Couldn’t open the game room. Check your network.")

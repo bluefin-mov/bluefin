@@ -9,7 +9,8 @@ python3 -B gates/prove.py --out "$RUN/web" --source-archive "$SITE/assets/$BUILD
 ```
 
 The checkout command verifies playback, music, Remote, screen signaling, games,
-Connect and server transcode decisions. The web command reruns the six client suites
+game controllers, Connect admission and membership, and server transcode
+decisions. The web command reruns the seven client suites
 and matches their covered sources to the given package. No server code is
 expected in that package. A changed source, reused receipt path, missing
 proof, failed counterexample check or mismatched archive stops the run.

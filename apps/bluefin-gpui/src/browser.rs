@@ -1566,3 +1566,16 @@ pub(super) fn game_save() -> Option<serde_json::Value> {
 pub(super) fn save_game(value: serde_json::Value) -> bool {
     remember(PUZZLES, &value.to_string(), "Couldn’t save puzzle.").is_ok()
 }
+
+pub(super) fn game_battery_read(key: &str) -> Option<String> {
+    store().ok()?.get_item(key).ok().flatten()
+}
+pub(super) fn game_battery_write(key: &str, expected: Option<&str>, value: &str) -> bool {
+    let Ok(storage) = store() else { return false };
+    let Ok(current) = storage.get_item(key) else { return false };
+    if current.as_deref() != expected || storage.set_item(key, value).is_err() {
+        return false;
+    }
+    notify_host("bluefin-preferences");
+    true
+}

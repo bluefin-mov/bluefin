@@ -886,10 +886,19 @@ impl Owner {
                     .copied()
                     .ok_or("The linked device was not found.")?;
                 if let Command::LibraryAccess {
-                    ref route, grant, ..
+                    ref route,
+                    grant,
+                    collection,
+                    ..
                 } = command
                 {
-                    crate::mesh::library_links::change_access(&next, peer, route, grant).await?;
+                    if grant != collection.is_some() {
+                        return Err(
+                            "Choose one library and review its access before sharing.".into()
+                        );
+                    }
+                    crate::mesh::library_links::change_access(&next, peer, route, collection)
+                        .await?;
                 } else {
                     crate::mesh::library_links::stop_sharing(peer).await?;
                 }
@@ -947,6 +956,7 @@ enum Command {
         id: String,
         route: String,
         grant: bool,
+        collection: Option<crate::library_handoff::Collection>,
     },
     StopSharing {
         id: String,

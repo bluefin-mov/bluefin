@@ -29,6 +29,18 @@ enum UnifiedSearchScope: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+extension PreloadedSample {
+    func appears(in scope: UnifiedSearchScope) -> Bool {
+        switch scope {
+        case .all: true
+        case .movies: item.Type == "Movie"
+        case .tvShows: item.Type == "Episode"
+        case .music: item.Type == "Audio" || item.Type == "MusicVideo"
+        default: false
+        }
+    }
+}
+
 struct UnifiedSearchFilters: Hashable, Sendable {
     var scope = UnifiedSearchScope.all
     var studioID: String?

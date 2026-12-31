@@ -14,7 +14,7 @@ setup() {
   for gate in verify adoption roundtrip parity bench; do fake_gate "repo/gates/$gate/run.sh"; done
   # Only exercise the runner here. Proof drivers have separate tests and
   # need the actual application sources and a pinned release environment.
-  for proof in playback music remote screen games server-actions; do
+  for proof in playback music remote screen games game-controllers connect server-actions; do
     mkdir -p "repo/gates/$proof"
     cat > "repo/gates/$proof/verify.py" <<'EOS'
 import hashlib, json, os, sys
@@ -30,8 +30,12 @@ def fingerprint(data):
 sources = {"gates/" + name + "/verify.py": digest(Path(__file__).read_bytes())}
 proofs = []
 kinds = {"playback": ["kani", "verus", "tlc"], "music": ["kani", "verus"], "remote": ["kani", "verus"]}
+kinds["connect"] = ["kani", "tlc", "tlc"]
 for kind in kinds.get(name, ["kani"]):
     contract = dict(inputs={"source.sha256": digest(fingerprint(sources).encode())}, obligation={"kind": kind})
+    if name == "connect" and kind == "tlc":
+        model = "Connect" if len(proofs) == 1 else "Membership"
+        contract["inputs"].update({model + ext: "fixture" for ext in (".tla", ".cfg")})
     proofs.append(dict(contract=contract, receipt=dict(contract_sha256=fingerprint(contract))))
 with open(sys.argv[sys.argv.index("--out") + 1], "x") as receipt:
     json.dump(dict(sources=sources, proofs=proofs), receipt)
@@ -217,7 +221,7 @@ session() { # the one session directory made under the root
   s=$(session)
   [ "$(jq -r '.gates | to_entries | map("\(.key)=\(.value.status)/\(.value.exit)") | join(" ")' "$s/session.json")" = \
     "verify=failed/3 bench=passed/0" ]
-  [ "$(jq -r '.gates | keys | join(" ")' "$s/proofs.json")" = "games music playback remote screen server-actions" ]
+  [ "$(jq -r '.gates | keys | join(" ")' "$s/proofs.json")" = "connect game-controllers games music playback remote screen server-actions" ]
   grep -qx "bench-gate ab ferrofin:old ferrofin:test --out $s/bench" "$FAKE_CALLS"
   [ "$(jq -r '.previous.ref' "$s/session.json")" = ferrofin:old ]
 }

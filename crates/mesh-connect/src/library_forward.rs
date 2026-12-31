@@ -71,6 +71,43 @@ impl Wire {
         }
     }
 }
+// Keep the existing binary-v1 wire format. The tag travels in the length
+// prefix write, so an already authorized media slice can go straight to TLS.
+async fn write_binary_part(
+    io: &mut (impl AsyncWrite + Unpin + ?Sized),
+    data: Option<&[u8]>,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut header = [0; 5];
+    let len = 1 + data.map_or(0, <[u8]>::len);
+    header[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    header[4] = u8::from(data.is_some());
+    crate::framing::write_prefixed(io, &header, data.unwrap_or_default())
+        .await
+        .map_err(handshake_error)?;
+    io.flush().await.map_err(handshake_error)
+}
+
+async fn read_binary_part(
+    io: &mut (impl AsyncRead + Unpin + ?Sized),
+    scratch: &mut Vec<u8>,
+) -> Result<bool> {
+    use tokio::io::AsyncReadExt;
+    let length = io.read_u32().await.map_err(handshake_error)? as usize;
+    if !(1..=1 + crate::protocol::RESPONSE_CHUNK_BYTES).contains(&length) {
+        return Err(Error::TooLarge);
+    }
+    match (io.read_u8().await.map_err(handshake_error)?, length - 1) {
+        (0, 0) => Ok(false),
+        (1, size) if size > 0 => {
+            scratch.resize(size, 0);
+            io.read_exact(scratch).await.map_err(handshake_error)?;
+            Ok(true)
+        }
+        _ => Err(Error::InvalidMessage),
+    }
+}
+
 impl PqcConnection {
     /// Each ordinary response chunk keeps its own length, deadline, and
     /// authorization check. A zero tag is an explicit end, never a short read.
@@ -88,27 +125,64 @@ impl PqcConnection {
                 }
             };
         }
-        let mut frame = Vec::with_capacity(1 + data.map_or(0, <[u8]>::len));
-        frame.push(u8::from(data.is_some()));
-        frame.extend_from_slice(data.unwrap_or_default());
-        self.send_frame(&frame).await
+        if self.failed || !self.stream.authorized() {
+            return Err(Error::Closed);
+        }
+        let result = timeout(
+            super::super::FRAME_TIMEOUT,
+            write_binary_part(self.stream.io(), data),
+        )
+        .await
+        .unwrap_or(Err(Error::Timeout));
+        if result.is_err() {
+            self.poison();
+        }
+        result
     }
 
     pub async fn receive_response_part(&mut self, binary: bool) -> Result<Option<Vec<u8>>> {
-        use crate::protocol::{Envelope, RESPONSE_CHUNK_BYTES, ResponsePart};
+        let mut bytes = Vec::new();
+        let has_data = self
+            .receive_response_part_into(binary, &mut bytes)
+            .await?
+            .is_some();
+        Ok(has_data.then_some(bytes))
+    }
+
+    /// One reusable buffer per response. Callers cannot refill it until they
+    /// have finished with the borrowed record. Never pool across accounts.
+    pub async fn receive_response_part_into<'a>(
+        &mut self,
+        binary: bool,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<Option<&'a [u8]>> {
+        use crate::protocol::{Envelope, ResponsePart};
         if !binary {
-            return self.receive::<Envelope<ResponsePart>>().await?.into_chunk();
+            let Some(bytes) = self
+                .receive::<Envelope<ResponsePart>>()
+                .await?
+                .into_chunk()?
+            else {
+                return Ok(None);
+            };
+            *scratch = bytes;
+            return Ok(Some(scratch));
         }
-        let mut frame = self.receive_frame().await?;
-        match frame.as_slice() {
-            [0] => Ok(None),
-            [1, bytes @ ..] if (1..=RESPONSE_CHUNK_BYTES).contains(&bytes.len()) => {
-                frame.remove(0);
-                Ok(Some(frame))
-            }
-            _ => {
+        if self.failed || !self.stream.authorized() {
+            return Err(Error::Closed);
+        }
+        let result = timeout(
+            super::super::FRAME_TIMEOUT,
+            read_binary_part(self.stream.io(), scratch),
+        )
+        .await
+        .unwrap_or(Err(Error::Timeout));
+        match result {
+            Ok(true) => Ok(Some(scratch)),
+            Ok(false) => Ok(None),
+            Err(error) => {
                 self.poison();
-                Err(Error::InvalidMessage)
+                Err(error)
             }
         }
     }
@@ -806,6 +880,50 @@ impl LibraryNetwork {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn binary_records_keep_wire_format_and_reuse_one_response_buffer() {
+        use crate::protocol::RESPONSE_CHUNK_BYTES as MAX;
+        let full = vec![42; MAX];
+        let mut wire = Vec::new();
+        write_binary_part(&mut wire, Some(&full)).await.unwrap();
+        write_binary_part(&mut wire, Some(&[9])).await.unwrap();
+        write_binary_part(&mut wire, None).await.unwrap();
+        assert_eq!(&wire[..4], &((MAX + 1) as u32).to_be_bytes());
+        assert_eq!(wire[4], 1);
+        assert_eq!(&wire[5..5 + MAX], &full);
+        assert_eq!(&wire[5 + MAX..], &[0, 0, 0, 2, 1, 9, 0, 0, 0, 1, 0]);
+        let mut reader = wire.as_slice();
+        let mut buffer = Vec::new();
+        assert!(read_binary_part(&mut reader, &mut buffer).await.unwrap());
+        assert_eq!(buffer, full);
+        let allocation = buffer.as_ptr();
+        assert!(read_binary_part(&mut reader, &mut buffer).await.unwrap());
+        assert_eq!(buffer, [9]);
+        assert_eq!(allocation, buffer.as_ptr());
+        assert!(!read_binary_part(&mut reader, &mut buffer).await.unwrap());
+        assert!(reader.is_empty());
+    }
+
+    #[tokio::test]
+    async fn binary_records_reject_invalid_lengths_tags_and_short_reads() {
+        for record in [
+            &[0, 0, 0, 0][..],
+            &[0, 1, 0, 0],
+            &[0, 0, 0, 1, 1],
+            &[0, 0, 0, 2, 0, 1],
+            &[0, 0, 0, 1, 2],
+            &[0, 0, 0, 2, 1],
+            &[0, 0, 0, 1],
+        ] {
+            let mut reader = record;
+            assert!(
+                read_binary_part(&mut reader, &mut Vec::new())
+                    .await
+                    .is_err()
+            );
+        }
+    }
 
     fn pin(h: &LibraryLinkHost) -> Peer {
         Peer {

@@ -1429,6 +1429,41 @@ async fn track_picks_without_a_media_source_id_apply_to_no_version() {
 }
 
 #[tokio::test]
+async fn subtitles_off_survives_automatic_edition_selection_without_burning_in_a_default() {
+    let item_id = Uuid::from_u128(0xABCD);
+    let mut profile = web_profile();
+    profile["SubtitleProfiles"] = serde_json::json!([]);
+    let with_default = |id: &str| {
+        let mut source = version(id, "aac");
+        source.default_subtitle_stream_index = Some(3);
+        source
+    };
+    for choice in [None, Some(3), Some(-1)] {
+        let mut body = serde_json::json!({"DeviceProfile": profile, "StartTimeTicks": 490_000_000});
+        if let Some(index) = choice {
+            body["SubtitleStreamIndex"] = serde_json::json!(index);
+        }
+        let sources = versioned(vec![
+            with_default("alt"),
+            with_default(&item_id.simple().to_string()),
+        ]);
+        let state = transcoding_state(item_id, sources);
+        let json = post_playback(state, item_id, Some(&body)).await;
+        let sources = json["MediaSources"].as_array().unwrap();
+        assert_eq!(sources.len(), 2);
+        for source in sources {
+            let off = choice == Some(-1);
+            assert_eq!(
+                source["DefaultSubtitleStreamIndex"],
+                if off { -1 } else { 3 }
+            );
+            assert_eq!(source["SupportsDirectPlay"], off);
+            assert_eq!(source["TranscodingUrl"].is_null(), off);
+        }
+    }
+}
+
+#[tokio::test]
 async fn unknown_media_source_id_reports_no_compatible_stream() {
     let item_id = Uuid::from_u128(0xABCD);
     let json = post_versions(
@@ -2110,19 +2145,23 @@ fn url_param<'a>(url: &'a str, name: &str) -> Option<&'a str> {
         .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
 }
 
-/// POSTs `body` to the PlaybackInfo of an item whose one source is `source`,
-/// as a user who may transcode, and returns that source.
-async fn negotiate(source: MediaSourceInfo, body: &serde_json::Value) -> serde_json::Value {
-    let item_id = Uuid::from_u128(0x1019);
-    let state = ok_state_parts(
+fn transcoding_state(item_id: Uuid, sources: Arc<VersionedSources>) -> AppState {
+    ok_state_parts(
         item_id,
-        versioned(vec![source]),
+        sources,
         Arc::new(OkUsers),
         Arc::new(transcoding_auth()),
         Arc::new(transcoding_auth()),
         Arc::new(ferrofin_api::test_support::FakeDevices),
     )
-    .with_encoder_support(Arc::new(ferrofin_api::test_support::CommonEncoders));
+    .with_encoder_support(Arc::new(ferrofin_api::test_support::CommonEncoders))
+}
+
+/// POSTs `body` to the PlaybackInfo of an item whose one source is `source`,
+/// as a user who may transcode, and returns that source.
+async fn negotiate(source: MediaSourceInfo, body: &serde_json::Value) -> serde_json::Value {
+    let item_id = Uuid::from_u128(0x1019);
+    let state = transcoding_state(item_id, versioned(vec![source]));
     let json = post_playback(state, item_id, Some(body)).await;
     json["MediaSources"][0].clone()
 }

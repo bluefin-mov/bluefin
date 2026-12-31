@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
-CLIENTS = ("playback", "music", "remote", "screen", "games", "connect")
+CLIENTS = ("playback", "music", "remote", "screen", "games", "game-controllers", "connect")
 SERVER = ("server-actions",)
 # Require every backend expected for this suite, even if a child returns
 # successfully after writing only the first of its receipts.
@@ -19,7 +19,8 @@ BACKENDS = {
     "screen": ("kani",),
     "games": ("kani",),
     "server-actions": ("kani",),
-    "connect": ("kani", "tlc"),
+    "game-controllers": ("kani",),
+    "connect": ("kani", "tlc", "tlc"),
 }
 
 
@@ -62,6 +63,12 @@ def verify_receipt(name, data, archive_hash):
     obligations = [p['contract']['obligation'] for p in data['proofs']]
     check(tuple(o['kind'] for o in obligations) == BACKENDS[name],
           f'Incomplete or unexpected {name} proof set')
+    if name == 'connect':
+        # Both proofs use TLC. Replaying either one twice must fail.
+        for proof, model in zip(data['proofs'][1:], ('Connect', 'Membership'), strict=True):
+            files = proof['contract']['inputs']
+            check(f'{model}.tla' in files and f'{model}.cfg' in files,
+                  f'Missing {model} model proof')
     return obligations
 
 

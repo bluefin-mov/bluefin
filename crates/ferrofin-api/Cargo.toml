@@ -19,6 +19,7 @@ workspace = true
 test-util = []
 
 [dependencies]
+memchr.workspace = true
 flate2 = { workspace = true, default-features = true }
 bluefin-catalog = { workspace = true, features = ["http"] }
 bluefin-mesh-connect = { workspace = true, default-features = true, features = ["images", "native-account", "mesh-protocols", "lan-discovery", "rtc-server"] }

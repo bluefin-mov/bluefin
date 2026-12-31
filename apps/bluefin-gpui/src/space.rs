@@ -2114,7 +2114,7 @@ impl Gallery {
                 }
                 let s = weak.upgrade().filter(|s| !s.closed.get()).ok_or("closed")?;
                 s.profiles.replace(profiles);
-                render::Renderer::new(&s.canvas, kit, Vec::new(), art.as_deref()).await
+                render::Renderer::new(&s.canvas, kit, Vec::new(), art.as_deref(), first).await
             };
             let (result, assets) =
                 futures_util::future::join(build, Interior::load(first, first == 0)).await;

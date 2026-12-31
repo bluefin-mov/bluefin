@@ -196,16 +196,22 @@ fn main() -> Result<(), Box<dyn Error>> {
             native.retain(|(key, _)| key != kind);
             native.push((kind.into(), value));
         }
-        let status = Command::new("cargo")
-            .args([
-                &toolchain,
-                "build",
-                "--locked",
-                "--release",
-                "--lib",
-                "--target",
-                triple,
-            ])
+        let mut cargo = Command::new("cargo");
+        cargo.args([
+            &toolchain,
+            "build",
+            "--locked",
+            "--release",
+            "--lib",
+            "--target",
+            triple,
+        ]);
+        if matches!(sdk, "iphonesimulator" | "iphoneos" | "macosx")
+            && env::var("BLUEFIN_NATIVE_REMOTE").as_deref() == Ok("1")
+        {
+            cargo.args(["--features", "native-remote"]);
+        }
+        let status = cargo
             .current_dir(app.join("rust"))
             .envs(native)
             .env("CC_SHELL_ESCAPED_FLAGS", "1")

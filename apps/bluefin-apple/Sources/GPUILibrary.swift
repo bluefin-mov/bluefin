@@ -5,6 +5,11 @@ import UIKit
 /// An app presentation, never a session export. Only this object can turn
 /// the short-lived handles sent to the renderer back into native selections.
 @MainActor final class GPUILibrary {
+    #if DEBUG && os(tvOS)
+    // Observe the resolved opaque handle, before any request or progress write.
+    var resumeCheck: ((MediaItem) -> Bool)?
+    #endif
+
     // These are external handoffs only. Match the entire destination so a
     // title search cannot append credentials or a second query parameter.
     private static let sportsDestinations: Set<String> = [
@@ -700,6 +705,9 @@ import UIKit
             guard store.signedIn, !media.isContainer, media.playsVideoOnSelection || media.Type == "Audio",
                   !store.startingPlayback else { throw CancellationError() }
             let queue = try Self.shuffleQueue(input, issued: issued)
+            #if DEBUG && os(tvOS)
+            if let resumeCheck, queue != nil || !resumeCheck(media) { throw CancellationError() }
+            #endif
             let previous = store.playback?.id
             let request = Task { @MainActor in
                 guard current, !Task.isCancelled else { return }

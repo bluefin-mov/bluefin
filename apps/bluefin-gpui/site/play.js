@@ -7,6 +7,403 @@ const canvas = $('canvas'), context = canvas.getContext('2d')
 const pixels = context.createImageData(64, 32)
 let mode = 0, round = 0, closed = false
 let pending = []
+let retries=0, retryTimer, lastHost=0, recovering=false
+const samples=[
+  ['Signal Lane','NES'],['Harbor Catch','Game Boy'],['Harbor Catch Color','Game Boy Color'],
+  ['Star Quay','Master System'],['Star Quay Pocket','Game Gear'],['Star Quay Classic','SG-1000'],
+  ['Signal Gate','PC Engine'],
+]
+function pickGame(paused){
+  if(mode!==0&&mode!==8)throw Error()
+  if(!mode){
+    mode=8
+    $('h1').textContent='Choose a game'
+    keys.className='catalog'
+    for(const [i,[title,system]] of samples.entries()){
+      const b=document.createElement('button'), sub=document.createElement('small')
+      b.type='button'; b.textContent=title; sub.textContent=system; b.append(sub)
+      b.onclick=()=>{
+        pending=[[8,i]]
+        for(const button of keys.children)button.disabled=true
+        status.textContent='Starting '+title+'…'
+        module.wakeGameGuest()
+      }
+      keys.append(b)
+    }
+  }
+  if(paused)pending=[]
+  if(!pending.length){
+    status.textContent=paused?'The screen is paused.':'Play on the screen you scanned. This phone becomes your controller.'
+    for(const b of keys.children)b.disabled=paused
+  }
+}
+// Held snapshots combine independent sources. Releasing one finger never
+// releases another finger or a physical controller holding the same button.
+class ClassicController {
+  constructor(){this.contacts=new Map();this.keyboard=new Set();this.physical=0;this.motion=0;this.sequence=0;this.enabled=true}
+  get value(){if(!this.enabled)return 0;let v=this.physical|this.motion;for(const x of this.contacts.values())v|=x;for(const x of this.keyboard)v|=x;return v & 7199}
+  clear(){this.contacts.clear();this.keyboard.clear();this.physical=0;this.motion=0}
+  packet(){this.sequence=(this.sequence+1)&65535;return new Uint8Array([7,this.sequence>>8,this.sequence&255,this.value>>8,this.value&255])}
+}
+function physicalClassic(pads, selected, deadzone){
+  let value=0
+  for(const p of pads||[]){
+    if(!p||!p.connected||p.mapping!=='standard'||p.index!==selected)continue
+    const down=i=>!!p.buttons?.[i]?.pressed
+    if(down(12)||p.axes?.[1]<-deadzone)value|=1
+    if(down(13)||p.axes?.[1]>deadzone)value|=2
+    if(down(14)||p.axes?.[0]<-deadzone)value|=4
+    if(down(15)||p.axes?.[0]>deadzone)value|=8
+    if(down(0))value|=16
+    if(down(1))value|=4096
+    if(down(8))value|=2048
+    if(down(9))value|=1024
+  }
+  return value
+}
+// The phone sends only a selected, confirmed cartridge to a receive room.
+// Nothing reads the file for a normal controller or game-night invitation.
+let upload, candidate, generation=0
+// Phone-backed saves use a single IndexedDB transaction for compare-and-swap.
+// A browser profile owns these bytes. No cartridge, path or invitation is stored.
+let portable, adaptive, reply, probing, screenFrame
+const word=n=>[n>>>24,(n>>>16)&255,(n>>>8)&255,n&255]
+function withSave(key, update) {
+  return new Promise((resolve,reject)=>{
+    const open=indexedDB.open('bluefin-pocket-saves',1)
+    open.onupgradeneeded=()=>open.result.createObjectStore('revisions')
+    open.onerror=open.onblocked=()=>reject(Error())
+    open.onsuccess=()=>{
+      const db=open.result,tx=db.transaction('revisions',update?'readwrite':'readonly')
+      const store=tx.objectStore('revisions'),get=store.get(key)
+      let value
+      get.onsuccess=()=>{
+        value=get.result??{revision:0}
+        if(update) {
+          if(value.revision!==update.expected||!Number.isSafeInteger(value.revision+1)){tx.abort();return}
+          value={revision:value.revision+1,current:update.data,previous:value.current}
+          store.put(value,key)
+        }
+      }
+      tx.oncomplete=()=>{db.close();resolve(value)}
+      tx.onabort=()=>{db.close();reject(Error())}
+    }
+  })
+}
+async function receiveSave(frame) {
+  const bank=portable
+  if(!bank||bank.busy||mode!==7||frame.length<7||frame.length>2048||frame[5]>1)throw Error()
+  const rev=new DataView(frame.buffer,frame.byteOffset).getUint32(1)
+  if(rev!==bank.sequence+1||bank.used+frame.length-6>262144)throw Error()
+  bank.bytes.set(frame.subarray(6),bank.used)
+  bank.used+=frame.length-6
+  if(!frame[5])return
+  bank.busy=true
+  let ok=false
+  try {
+    const entry=await withSave(bank.key,{expected:bank.revision,data:bank.bytes.slice(0,bank.used)})
+    bank.revision=entry.revision
+    bank.sequence=rev
+    bank.used=0
+    bank.message='Saved to this phone · revision '+entry.revision
+    ok=true
+  } catch {
+    bank.message='Could not save. Check storage or another session. Previous save kept.'
+  }
+  if(bank!==portable||closed)return
+  bank.busy=false
+  $('#save-state').textContent=bank.message
+  reply=new Uint8Array([13,...word(rev),Number(ok)])
+  module.wakeGameGuest()
+}
+function profileChip(data) {
+  const probe=new module.PocketGame(data)
+  const times=[]
+  try {
+    for(let n=0;n<21;n++){
+      const start=performance.now()
+      if(probe.step(16.667,0).length!==257)return 0xffffffff
+      times.push(Math.ceil(1000*(performance.now()-start)))
+    }
+    return times.sort((a,b)=>a-b)[19]
+  } finally {probe.free()}
+}
+const profiles={ch8:[6,3584],nes:[0,2097168],gb:[1,8388608],gbc:[1,8388608],sms:[2,4194304],gg:[3,4194304],sg:[4,4194304],sg1000:[4,4194304],pce:[5,4194304]}
+function resetUpload(){
+  generation++;upload=candidate=undefined
+}
+function transfer(ready){
+  if(mode!==0&&mode!==9)throw Error()
+  if(ready){
+    resetUpload();keys.replaceChildren()
+    status.textContent='On the screen you scanned, choose Add and play. Then use this phone as Player 1.'
+    return
+  }
+  if(mode===9)return
+  mode=9;keys.className='catalog'
+  $('h1').textContent='Send a cartridge'
+  status.textContent='Only send a game you have permission to transfer to this screen. Its library keeps a temporary copy and can keep battery saves.'
+  const file=document.createElement('input'),select=document.createElement('button'),submit=document.createElement('button')
+  file.type='file';file.accept=Object.keys(profiles).map(k=>'.'+k).join(',');file.hidden=true
+  select.textContent='Choose a file';submit.textContent='Send to screen';submit.disabled=true
+  const backup=document.createElement('label'),portableBox=document.createElement('input')
+  const recover=document.createElement('label'),previous=document.createElement('input')
+  backup.hidden=recover.hidden=true
+  portableBox.type=previous.type='checkbox'
+  backup.append(portableBox,' Keep saves on this phone. Send progress to this screen and save updates in this browser. Pause and wait for confirmation before leaving.')
+  recover.append(previous,' Start from previous revision')
+  portableBox.onchange=()=>{recover.hidden=!portableBox.checked;previous.checked=false}
+  const tip=document.createElement('p')
+  tip.textContent='NES, Game Boy, Game Boy Color, Master System, Game Gear, SG-1000, PC Engine or CHIP-8. No ZIP files.'
+  tip.style.gridColumn='1/-1'
+  select.onclick=()=>file.click()
+  file.onchange=()=>{
+    candidate=undefined;submit.disabled=true
+    backup.hidden=recover.hidden=true;portableBox.checked=previous.checked=false
+    const f=file.files?.[0];file.value=''
+    const ext=/\.([a-z0-9]+)$/i.exec(f?.name||'')?.[1].toLowerCase()
+    if(!f||!Object.hasOwn(profiles,ext)||f.size<2||f.size>profiles[ext][1]){
+      tip.textContent='Choose a supported, uncompressed cartridge up to the system limit.';return
+    }
+    candidate={f,system:profiles[ext][0]}
+    tip.textContent=f.name+' · '+f.size+' bytes. Your file name stays on this phone.'
+    backup.hidden=candidate.system!==1
+    if(candidate.system===6)tip.textContent+=' Bluefin will measure both devices and choose where to run CHIP-8.'
+    submit.disabled=false
+  }
+  submit.onclick=async()=>{
+    if(!candidate||closed||mode!==9)return
+    select.disabled=submit.disabled=true
+    const {f,system}=candidate, current=generation
+    try{
+      const data=new Uint8Array(await f.arrayBuffer())
+      if(current!==generation||closed||mode!==9)return
+      if(data.length!==f.size)throw Error()
+      let extra=[],payload=data
+      if(system===1&&portableBox.checked) {
+        const key=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)),b=>b.toString(16).padStart(2,'0')).join('')
+        const entry=await withSave(key)
+        if(current!==generation||closed||mode!==9)return
+        if(previous.checked&&!entry.previous){
+          tip.textContent='No previous save on this phone. Clear the previous revision option to continue.'
+          submit.disabled=select.disabled=false;return
+        }
+        const battery=(previous.checked?entry.previous:entry.current)??new Uint8Array()
+        if(!(battery instanceof Uint8Array)||battery.length>262144||battery.length+data.length>8388608)throw Error()
+        portable={key,revision:entry.revision,sequence:0,used:0,bytes:new Uint8Array(262144)}
+        extra=word(battery.length)
+        payload=new Uint8Array(data.length+battery.length)
+        payload.set(data);payload.set(battery,data.length)
+      }else if(system===6){
+        extra=word(profileChip(data))
+        adaptive=data
+        probing=true
+      }
+      upload={data:payload,rom:data.length,extra,system,pos:-1};candidate=undefined
+      tip.textContent='Keep this page open until the transfer finishes.'
+      module.wakeGameGuest()
+    }catch{
+      tip.textContent='Check this file, browser storage and the 8 MiB transfer limit.'
+      select.disabled=false
+    }
+  }
+  keys.append(file,select,submit,backup,recover,tip)
+}
+function sendChunk(){
+  if(!upload||document.hidden)return new Uint8Array([0])
+  const {pos,data,system}=upload,n=data.length
+  if(pos===n)return new Uint8Array([0])
+  module.wakeGameGuest()
+  if(pos<0){
+    upload.pos=0
+    return new Uint8Array([9,system,...word(upload.rom),...upload.extra])
+  }
+  const end=Math.min(n,pos+2047),packet=new Uint8Array(1+end-pos)
+  packet[0]=10;packet.set(data.subarray(pos,end),1)
+  upload.pos=end
+  if(end===n||pos%32752===0)status.textContent='Sending to the screen · '+Math.floor(end*100/n)+'%'
+  return packet
+}
+// Store visual preferences only. No invitation, input, controller identity or game data.
+const preferenceKey='bluefin.controller.style.v1'
+const defaults={skin:'system',size:80,gap:12,left:false,swap:false,vibrate:false,deadzone:35}
+function preferences(value){
+  const p=value&&typeof value==='object'?value:{}
+  const bounded=(v,min,max,fallback)=>Number.isFinite(v)?Math.max(min,Math.min(max,Math.round(v))):fallback
+  return {skin:['system','midnight','ivory','arcade'].includes(p.skin)?p.skin:'system',size:bounded(p.size,60,100,80),gap:bounded(p.gap,4,24,12),left:p.left===true,swap:p.swap===true,vibrate:p.vibrate===true,deadzone:bounded(p.deadzone,15,60,35)}
+}
+let style=preferences(defaults)
+try{style=preferences(JSON.parse(localStorage.getItem(preferenceKey)))}catch{}
+function saveStyle(){try{localStorage.setItem(preferenceKey,JSON.stringify(style))}catch{}}
+let layout=0, selectedPad, availablePads=[]
+const skinNames=['classic','sega','pocket','classic','engine']
+function applyStyle(){
+  keys.dataset.skin=style.skin==='system'?skinNames[layout]:style.skin
+  keys.style.setProperty('--pad-size',style.size+'px')
+  keys.style.setProperty('--pad-gap',style.gap+'px')
+  keys.classList.toggle('left-handed',style.left)
+  keys.querySelector('.pad-actions')?.classList.toggle('swapped',style.swap)
+}
+function syncPhysical(pads){
+  let count=0,changed=false
+  for(const p of pads||[]){if(!p?.connected||p.mapping!=='standard')continue;if(availablePads[count++]!==p.index)changed=true}
+  changed=changed||count!==availablePads.length||!$('#pad-device')?.options.length
+  if(changed){
+    const available=Array.from(pads).filter(p=>p?.connected&&p.mapping==='standard')
+    availablePads=available.map(p=>p.index)
+    if(selectedPad===undefined)selectedPad=availablePads[0]
+    else if(!availablePads.includes(selectedPad)){selectedPad=null;classic.physical=0;updateClassic()}
+    const choice=$('#pad-device')
+    if(choice){
+      choice.replaceChildren()
+      if(selectedPad===null){const option=document.createElement('option');option.value='';option.textContent='Choose a controller';choice.append(option)}
+      for(const p of available){const option=document.createElement('option');option.value=String(p.index);option.textContent='Controller '+(p.index+1)+' · '+String(p.id||'Standard gamepad').slice(0,72);choice.append(option)}
+      choice.disabled=!available.length
+      if(!available.length){const option=document.createElement('option');option.textContent='Connect a Bluetooth controller in device settings';choice.append(option)}
+      else choice.value=selectedPad===null?'':String(selectedPad)
+    }
+  }
+  const hint=$('#pad-connection')
+  const text=selectedPad!=null&&availablePads.includes(selectedPad)?'Forwarding controller '+(selectedPad+1)+' · Touch controls also work':count?'Touch controller · Choose a physical controller in settings':'Touch controller · Bluetooth controllers connect in device settings'
+  if(hint&&hint.textContent!==text)hint.textContent=text
+  return physicalClassic(pads,selectedPad,style.deadzone/100)
+}
+// Tilt is an optional directional input for the current game only.
+let tiltEnabled=false, tiltOrigin, tiltSample, tiltAt=0, tiltGeneration=0
+function stopTilt(){
+  tiltGeneration++;tiltEnabled=false;tiltOrigin=tiltSample=undefined;classic.motion=0
+  window.removeEventListener('deviceorientation',tiltInput)
+  window.removeEventListener('orientationchange',recenterTilt)
+  screen.orientation?.removeEventListener?.('change',recenterTilt)
+  const button=$('#pad-tilt');if(button)button.textContent='Enable tilt directions'
+}
+function recenterTilt(){tiltOrigin=tiltSample=undefined;classic.motion=0;updateClassic()}
+function tiltInput(event){
+  if(!tiltEnabled||!classic.enabled||!Number.isFinite(event.beta)||!Number.isFinite(event.gamma))return
+  tiltAt=performance.now();tiltSample=[event.beta,event.gamma]
+  if(!tiltOrigin)tiltOrigin=tiltSample
+  const beta=event.beta-tiltOrigin[0],gamma=event.gamma-tiltOrigin[1]
+  const angle=((screen.orientation?.angle??window.orientation??0)%360+360)%360
+  const [x,y]=angle===90?[beta,-gamma]:angle===270?[-beta,gamma]:angle===180?[-gamma,-beta]:[gamma,beta]
+  const next=(x<-12?4:x>12?8:0)|(y<-12?1:y>12?2:0)
+  if(classic.motion!==next){classic.motion=next;updateClassic()}
+}
+async function toggleTilt(){
+  if(tiltEnabled){stopTilt();updateClassic();return}
+  const current=++tiltGeneration
+  const button=$('#pad-tilt')
+  if(!('DeviceOrientationEvent' in window)){button.textContent='Tilt unavailable on this device';return}
+  try{
+    if(typeof DeviceOrientationEvent.requestPermission==='function'&&await DeviceOrientationEvent.requestPermission()!=='granted')throw Error()
+    if(closed||mode!==7||current!==tiltGeneration)return
+    tiltEnabled=true;tiltOrigin=undefined;tiltSample=undefined;tiltAt=performance.now()
+    window.addEventListener('deviceorientation',tiltInput)
+    window.addEventListener('orientationchange',recenterTilt)
+    screen.orientation?.addEventListener?.('change',recenterTilt)
+    button.textContent='Disable tilt directions'
+    $('#pad-tilt-help').textContent='Hold the phone comfortably, then choose Center tilt. Tilt at least 12° to move. Touch directions also work.'
+  }catch{button.textContent='Tilt permission was declined. Try again'}
+}
+const classic=new ClassicController()
+let controllerSent=-1,controllerAt=0,controllerSeat=0,controllerPaused=false
+let ping, roundTrip
+function setLayout(profile){
+  if(layout!==profile||!keys.dataset.skin){layout=profile;applyStyle()}
+  const badge=keys.querySelector('.console-label')
+  const title=['Classic console','Master System','Game Gear','SG-1000','PC Engine'][profile]
+  if(badge.textContent!==title)badge.textContent=title
+  const [a,b,start,select]=[
+    ['A','B','Start','Select'],['1','2','Pause'],['1','2','Start'],['1','2'],['I','II','Run','Select']
+  ][profile]
+  for(const [bit,label] of [[16,a],[4096,b],[1024,controllerSeat&&profile!==0?undefined:start],[2048,controllerSeat&&profile!==0?undefined:select]]){
+    const button=keys.querySelector('[data-pad="'+bit+'"]')
+    button.hidden=!label
+    if(label&&button.textContent!==label){button.textContent=label;button.setAttribute('aria-label',label)}
+  }
+  const tip=keys.querySelector('.controller-tip')
+  const text='Slide on the D-pad. Hold a direction and a button together.'+(roundTrip==null?'':' Connection round trip '+roundTrip+' ms.')
+  if(tip.textContent!==text)tip.textContent=text
+}
+const keyboardClassic={ArrowUp:1,ArrowDown:2,ArrowLeft:4,ArrowRight:8,x:16,z:4096,Enter:1024,' ':2048}
+function updateClassic(){
+  for(const b of keys.querySelectorAll('[data-pad]'))b.setAttribute('aria-pressed',String(!!(classic.value&Number(b.dataset.pad))))
+  module?.wakeGameGuest?.()
+}
+function clearClassic(){classic.clear();updateClassic()}
+function pollClassic(now){
+  if(mode!==7)return
+  if(!recovering&&now-lastHost>3500){
+    recovering=true
+    clearClassic()
+    status.textContent='Waiting for the screen…'
+  }
+  classic.enabled=!controllerPaused&&!recovering&&!document.hidden&&document.hasFocus()
+  if(tiltEnabled&&now-tiltAt>300&&classic.motion){classic.motion=0;updateClassic()}
+  let pads=[]
+  try{pads=navigator.getGamepads?.()||[]}catch{}
+  const physical=syncPhysical(pads)
+  classic.physical=classic.enabled?physical:0
+  if(classic.value!==controllerSent||now-controllerAt>=100)updateClassic()
+}
+function controllerControls(){
+  mode=7;classic.clear();classic.enabled=!document.hidden&&!controllerPaused;controllerSent=-1
+  keys.replaceChildren();keys.className='controller';availablePads=[]
+  $('main').classList.add('play','controller-mode')
+  canvas.hidden=choose.hidden=$('#caption-form').hidden=$('#board').hidden=true
+  $('#promote').replaceChildren()
+  const badge=document.createElement('div');badge.className='console-label'
+  const connection=document.createElement('p');connection.id='pad-connection';connection.className='pad-connection'
+  const dpad=document.createElement('div');dpad.className='dpad';dpad.setAttribute('aria-label','Directional pad')
+  const actions=document.createElement('div');actions.className='pad-actions'
+  const system=document.createElement('div');system.className='pad-system'
+  for(const [label,bit,name] of [['↑',1,'Up'],['←',4,'Left'],['↓',2,'Down'],['→',8,'Right'],['B',4096,'B'],['A',16,'A'],['Select',2048,'Select'],['Start',1024,'Start']]){
+    const b=document.createElement('button');b.textContent=label;b.dataset.pad=String(bit);b.setAttribute('aria-label',name);b.setAttribute('aria-pressed','false');b.type='button'
+    const held=event=>{event.preventDefault();if(!classic.enabled)return;classic.contacts.set(event.pointerId,bit);try{b.setPointerCapture(event.pointerId)}catch{};if(style.vibrate){try{navigator.vibrate?.(8)}catch{}};updateClassic()}
+    b.addEventListener('pointerdown',held)
+    if(bit<=8)b.addEventListener('pointermove',event=>{
+      if(!classic.contacts.has(event.pointerId)||!classic.enabled)return
+      const target=document.elementFromPoint(event.clientX,event.clientY)?.closest('[data-pad]')
+      const next=target&&dpad.contains(target)?Number(target.dataset.pad):0
+      if(classic.contacts.get(event.pointerId)!==next){classic.contacts.set(event.pointerId,next);updateClassic()}
+    })
+    for(const type of ['pointerup','pointercancel','lostpointercapture'])b.addEventListener(type,event=>{classic.contacts.delete(event.pointerId);updateClassic()})
+    b.addEventListener('contextmenu',event=>event.preventDefault())
+    b.onkeydown=event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();if(!classic.enabled)return;classic.keyboard.add(bit);updateClassic()}}
+    b.onkeyup=event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();classic.keyboard.delete(bit);updateClassic()}}
+    ;(bit<=8?dpad:bit===16||bit===4096?actions:system).append(b)
+  }
+  const tip=document.createElement('p');tip.className='controller-tip';tip.textContent='Hold directions and buttons together. A paired controller also works. Keyboard: arrows, X, Z, Enter and Space.'
+  const settings=document.createElement('details');settings.className='pad-settings'
+  settings.innerHTML='<summary>Controller settings</summary><label>Skin <select id="pad-skin"><option value="system">Match console</option><option value="midnight">Midnight</option><option value="ivory">Ivory</option><option value="arcade">Arcade</option></select></label><label><input id="pad-haptics" type="checkbox"> Touch vibration where supported</label><label><input id="pad-left" type="checkbox"> Left-handed layout</label><label>Button size <input id="pad-size" type="range" min="60" max="100" value="80"></label><label>Button spacing <input id="pad-gap" type="range" min="4" max="24" value="12"></label><label>Physical controller <select id="pad-device"></select></label><label>Stick deadzone <input id="pad-deadzone" type="range" min="15" max="60" value="35"></label><p>One physical controller is forwarded to this player. Other players join on their own devices.</p><button id="pad-tilt" type="button">Enable tilt directions</button><button id="pad-center" type="button">Center tilt</button><p id="pad-tilt-help">Tilt is optional. Motion access is requested only when you enable it.</p><button id="pad-swap" type="button">Swap face button positions</button><button id="pad-reset" type="button">Reset controller settings</button>'
+  keys.append(badge,dpad,actions,system,connection,tip,settings)
+  const fields={'pad-skin':'skin','pad-size':'size','pad-gap':'gap','pad-deadzone':'deadzone','pad-haptics':'vibrate','pad-left':'left'}
+  function restore(){for(const [id,key] of Object.entries(fields)){const input=$('#'+id);if(input.type==='checkbox')input.checked=style[key];else input.value=String(style[key])}$('#pad-swap').setAttribute('aria-pressed',String(style.swap));applyStyle()}
+  for(const [id,key] of Object.entries(fields))$('#'+id).oninput=event=>{
+    const input=event.target
+    style=preferences({...style,[key]:input.type==='checkbox'?input.checked:input.type==='range'?Number(input.value):input.value})
+    clearClassic();saveStyle();restore()
+  }
+  $('#pad-swap').onclick=()=>{clearClassic();style.swap=!style.swap;saveStyle();restore()}
+  $('#pad-reset').onclick=()=>{stopTilt();clearClassic();style=preferences(defaults);saveStyle();restore()}
+  $('#pad-tilt').onclick=toggleTilt
+  $('#pad-center').onclick=()=>{tiltOrigin=tiltSample;classic.motion=0;updateClassic()}
+  $('#pad-device').onchange=event=>{clearClassic();selectedPad=event.target.value===''?null:Number(event.target.value)}
+  restore();syncPhysical([])
+}
+window.addEventListener('keydown',event=>{
+  if(mode!==7||event.target?.matches('input,summary,button'))return
+  const bit=keyboardClassic[event.key.length===1?event.key.toLowerCase():event.key]
+  if(bit){event.preventDefault();if(classic.enabled){classic.keyboard.add(bit);updateClassic()}}
+})
+window.addEventListener('keyup',event=>{
+  if(mode!==7)return
+  const bit=keyboardClassic[event.key.length===1?event.key.toLowerCase():event.key]
+  if(bit){event.preventDefault();classic.keyboard.delete(bit);updateClassic()}
+})
+window.addEventListener('gamepaddisconnected',event=>{if(event.gamepad?.index===selectedPad){selectedPad=null;availablePads=[];classic.physical=0;updateClassic()}})
+window.addEventListener('gamepadconnected',()=>{if(mode===7)pollClassic(performance.now())})
+window.addEventListener('blur',()=>{classic.enabled=false;clearClassic()})
+window.addEventListener('focus',()=>{if(mode===7){classic.enabled=!controllerPaused&&!recovering&&!document.hidden;updateClassic()}})
 const choose = $('#choose'), picker = $('input')
 let game, last, animation, latest, mask = 0, remoteKeys = 0, paused = false
 choose.onclick = () => picker.click()
@@ -35,6 +432,7 @@ picker.onchange = async () => {
 // the newest screen, so stale video frames never accumulate in an app queue.
 function advance(now) {
   animation = requestAnimationFrame(advance)
+  pollClassic(now)
   if (game && mode === 3) {
     const delta = Math.min(50, Math.max(0, now - last))
     last = now
@@ -57,10 +455,24 @@ function advance(now) {
 }
 function send() {
   if (closed) return null
+  if(reply){const packet=reply;reply=undefined;module.wakeGameGuest();return packet}
+  if(mode===9&&probing){
+    if(probing==='waiting')return new Uint8Array([0])
+    probing='waiting';return new Uint8Array([11])
+  }
+  if(mode===9)return sendChunk()
+  if(mode===7){
+    if(document.hidden||controllerPaused||!document.hasFocus())classic.enabled=false
+    controllerSent=classic.value;controllerAt=performance.now()
+    const frame=classic.packet()
+    if(frame[2]%16===0)ping=[frame[1],frame[2],controllerAt]
+    return frame
+  }
   if (document.hidden) return new Uint8Array([0])
   if (game && mode === 3) return paused ? new Uint8Array([0]) : latest ?? new Uint8Array([0])
   if (mode === 2 && remoteKeys) {
-    const frame = new Uint8Array([4, remoteKeys >> 8, remoteKeys & 255])
+    const frame = new Uint8Array(screenFrame===undefined?[4,remoteKeys>>8,remoteKeys&255]:
+      [14,screenFrame>>8,screenFrame&255,remoteKeys>>8,remoteKeys&255])
     remoteKeys = 0
     return frame
   }
@@ -68,8 +480,14 @@ function send() {
 }
 
 function finish(message) {
+  resetUpload()
+  portable=adaptive=reply=probing=screenFrame=undefined
+  $('#save-state')?.remove()
+  ping=roundTrip=undefined
   cancelAnimationFrame(animation)
   latest = undefined
+  stopTilt();classic.clear();classic.enabled=false;controllerSent=-1
+  keys.className='';keys.style.removeProperty('--pad-size');keys.style.removeProperty('--pad-gap');delete keys.dataset.skin;availablePads=[];selectedPad=undefined
   mask = remoteKeys = 0
   paused = false
   game?.free()
@@ -81,7 +499,7 @@ function finish(message) {
   partyEpoch = -1
   status.textContent = message
   keys.replaceChildren()
-  $('main').classList.remove('play')
+  $('main').classList.remove('play','controller-mode')
   $('h1').textContent = 'Game night'
   context.clearRect(0, 0, 64, 32)
   canvas.hidden = leave.hidden = true
@@ -207,6 +625,54 @@ function receiveBoard(frame) {
 }
 function receive(frame) {
   if (closed) return
+  if(frame[0]===11&&mode===9&&adaptive&&probing==='waiting'){
+    probing=false
+    reply=new Uint8Array([11]);module.wakeGameGuest();return
+  }
+  if(frame[0]===12){
+    receiveSave(frame).catch(()=>close())
+    return
+  }
+  if(mode===9&&adaptive&&(frame[0]===2||frame[0]===3)){
+    if(frame[0]===3){
+      game=new module.PocketGame(adaptive);last=performance.now()
+    }
+    resetUpload();adaptive=undefined;mode=0;keys.className=''
+  }
+  if(frame[0]===9){
+    if(frame.length!==2||frame[1]>1)throw Error()
+    transfer(!!frame[1]);return
+  }
+  if(frame[0]===8){
+    if(frame.length!==2||frame[1]>1)throw Error()
+    pickGame(!!frame[1]);return
+  }
+  if(frame[0]===7){
+    lastHost=performance.now();recovering=false;retries=0
+    if(![4,6].includes(frame.length)||frame[1]>1||frame[2]>1||frame[3]>4)throw Error()
+    if(ping&&frame[4]===ping[0]&&frame[5]===ping[1]){
+      roundTrip=Math.round(lastHost-ping[2]);ping=undefined
+    }
+    if(mode&&mode!==7&&mode!==8&&mode!==9)throw Error()
+    if(mode===9)resetUpload()
+    const fresh=mode!==7
+    const changed=controllerPaused!==(frame[2]===1)
+    controllerSeat=frame[1];controllerPaused=frame[2]===1
+    if(fresh)controllerControls()
+    if(portable&&!$('#save-state')){
+      const label=document.createElement('p');label.id='save-state'
+      label.textContent='Phone saves on · Pause to save progress'
+      status.after(label)
+    }
+    setLayout(frame[3])
+    classic.enabled=!controllerPaused&&!document.hidden&&document.hasFocus()
+    if(!classic.enabled)classic.clear()
+    $('h1').textContent='Player '+(controllerSeat+1)+' controller'
+    status.textContent=controllerPaused?'The host paused the game. Controls resume with the game.':'Connected to the game. Look at the selected screen to play.'
+    for(const b of keys.querySelectorAll('[data-pad]'))b.disabled=controllerPaused
+    if(fresh||changed)updateClassic()
+    return
+  }
   if (frame[0] === 6) { receiveBoard(frame); return }
   if (frame[0] === 5) { receiveParty(frame); return }
   if (mode && mode !== frame[0]) throw Error()
@@ -231,6 +697,7 @@ function receive(frame) {
       key.setAttribute('aria-pressed', String(vote === i+1))
     })
   } else {
+    screenFrame=frame.length===259?(frame[257]<<8)|frame[258]:undefined
     $('h1').textContent = 'Remote keypad'
     status.textContent = 'The game runs on the host.'
     for (let i = 0; i < 2048; ++i) {
@@ -247,6 +714,8 @@ function receive(frame) {
 
 let module
 async function connect() {
+  clearTimeout(retryTimer)
+  if(closed)return
   join.hidden = true
   leave.hidden = false
   status.textContent = 'Connecting to the game…'
@@ -264,10 +733,21 @@ async function connect() {
     animation = requestAnimationFrame(advance)
     await module.playGuest(code, send, receive)
   } catch {}
-  if (!closed) finish('Connection ended. Check the host is still inviting players.')
+  if (closed) return
+  // A finished call has already dropped its channel. Never race a second
+  // guest against it, and never retry an explicit Leave.
+  if(!portable&&(mode===7||retries>0)&&retries<3){
+    finish('Connection interrupted. Reconnecting…')
+    join.hidden=true;leave.hidden=false
+    retryTimer=setTimeout(connect,600*2**retries++)
+  }else{
+    retries=0
+    finish('Connection ended. Check the host is still inviting players.')
+  }
 }
 function close() {
   closed = true
+  clearTimeout(retryTimer)
   module?.wakeGameGuest?.()
   finish('You left the game. Scan the host’s invitation to join again.')
 }
@@ -275,6 +755,7 @@ leave.onclick = close
 window.addEventListener('pagehide',close)
 document.addEventListener('visibilitychange', () => {
   pending = []
+  clearClassic()
   mask = remoteKeys = 0
   last = performance.now()
   module?.wakeGameGuest?.()

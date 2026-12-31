@@ -1,0 +1,41 @@
+#ifndef BLUEFIN_NATIVE_REMOTE_H
+#define BLUEFIN_NATIVE_REMOTE_H
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+typedef struct BFCall BFCall;
+typedef struct BFEncoder BFEncoder;
+/* All callback data is borrowed for that invocation. Retain the call and
+   callback context through the blocking run. Stop may be called concurrently.
+   Free once, after network and capture queues are both done. */
+BFCall *bf_native_call(void);
+void bf_native_stop(const BFCall *);
+void bf_native_free(BFCall *);
+typedef void (*BFRoute)(void *,const uint8_t *,size_t);
+typedef void (*BFReady)(void *,int32_t,uint64_t);
+typedef bool (*BFRender)(void *,int64_t,const uint8_t *,size_t,const uint8_t *,size_t,const uint8_t *,size_t);
+/* Two 32-byte secrets followed by the selected peer route and independently
+   approved relays as length-delimited JSON. Zero fps selects the viewer role. */
+/* Flags 1 input, 2 system sound. Only the intersection may be signed by
+   the host. The host receives validated input, the viewer receives PCM. */
+typedef bool (*BFService)(void *,int64_t,const uint8_t *,size_t);
+uint8_t bf_native_permissions(const BFCall *);
+bool bf_native_audio(const BFCall *,int64_t,const uint8_t *,size_t);
+bool bf_native_input(const BFCall *,const uint8_t *,size_t);
+bool bf_native_run_services(const BFCall *,const uint8_t *,const uint8_t *,
+                   const uint8_t *,size_t,const uint8_t *,size_t,uint32_t,
+                   void *,BFRoute,BFReady,BFRender,uint8_t,BFService);
+#if __APPLE__
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX || TARGET_OS_MACCATALYST
+/* One encoder per host call, used on one serial queue. Submission retains
+   the immutable pixel buffer as needed. Positive means accepted for encoding,
+   zero skips a raw frame, negative is terminal. Drain only a live stream.
+   Stop revokes immediately. Freeing the encoder also retires its call. */
+BFEncoder *bf_native_stream_encoder(const BFCall *,uint32_t,uint32_t,uint32_t,uint32_t);
+int32_t bf_native_submit(BFEncoder *,void *,int64_t,bool);
+bool bf_native_drain(BFEncoder *);
+void bf_native_encoder_free(BFEncoder *);
+#endif
+#endif
+#endif

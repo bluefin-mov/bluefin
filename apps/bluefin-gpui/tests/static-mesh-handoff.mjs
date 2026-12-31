@@ -38,6 +38,7 @@ const env = process.env
 const requireLan = env.BLUEFIN_TEST_LAN === '1'
 const roomEnd = env.BLUEFIN_TEST_ROOM_END === '1'
 const automaticStorage = env.BLUEFIN_TEST_AUTOMATIC_STORAGE === '1'
+const friends = env.BLUEFIN_TEST_FRIENDS === '1'
 const bridge = automaticStorage || env.BLUEFIN_TEST_AUTO_NETWORK === '1'
 // With BLUEFIN_TEST_AUTO_NETWORK=1, exercise the passkey owner's actual
 // introduced grant, including a container that requires a browser transcode.
@@ -78,7 +79,7 @@ async function until(check, ms = 30000) {
 }
 
 // Bootstrap only. No HTTP session, password or local server address goes to a browser.
-async function admin(method, path, body, status = 200) {
+async function admin(method, path, body, status = 200, retry = false) {
   const response = await fetch(base + path, {
     method, redirect: 'error', signal: AbortSignal.timeout(20000),
     headers: {
@@ -87,6 +88,15 @@ async function admin(method, path, body, status = 200) {
     },
     body: JSON.stringify(body)
   })
+  if (response.status === 428 && !retry && path === '/Bluefin/Accounts/Mesh/Invite') {
+    const {id,code} = await response.json()
+    assert.equal(code,'native_approval_required')
+    const pending = await owner({action:'pendingApprovals'})
+    assert.equal(pending.length,1)
+    assert(pending[0].id === id && pending[0].action === 'Issue an invitation')
+    assert((await owner({action:'approveRequest',id})).approved)
+    return admin(method,path,body,status,true)
+  }
   assert.equal(response.status, status, method + ' ' + path.split('?')[0])
   if (status !== 204) return response.json()
 }
@@ -122,10 +132,10 @@ async function startFixture() {
   udp.close()
   async function start(selected) {
   server = spawn(candidate, [], { cwd: root, stdio: ['ignore', 'pipe', 'ignore'], env: {
-    ...(selected ? { BLUEFIN_LOCAL_CONNECT_MEDIA_ACCOUNT:selected,
-      BLUEFIN_LOCAL_CONNECT_SOCKET:join(root, 'identity/control.sock') } : {}),
+    BLUEFIN_LOCAL_CONNECT_SOCKET:join(root, 'identity/control.sock'),
+    ...(selected ? { BLUEFIN_LOCAL_CONNECT_MEDIA_ACCOUNT:selected } : {}),
     ...(ownerPlayback ? {BLUEFIN_OWNER_PLAYBACK:'1'} : {}),
-    ...(env.BLUEFIN_TEST_STORAGE || automaticStorage || ownerPlayback ? {BLUEFIN_MANAGED_STORAGE:join(root,'data')} : {}),
+    ...(env.BLUEFIN_TEST_STORAGE || automaticStorage || ownerPlayback || friends ? {BLUEFIN_MANAGED_STORAGE:join(root,'data')} : {}),
     PATH: env.PATH, TMPDIR: root, FERROFIN_BIND_ADDR: '127.0.0.1', FERROFIN_PORT: String(port),
     FERROFIN_DATA_DIR: join(root, 'data'), FERROFIN_CONFIG_DIR: join(root, 'config'),
     FERROFIN_CACHE_DIR: join(root, 'cache'), FERROFIN_WEB_DIR: join(root, 'web'),
@@ -175,6 +185,7 @@ async function startFixture() {
   await until(async () => (await admin('GET', '/Items?Recursive=true&IncludeItemTypes=Movie&Limit=20'))
     .Items.some(item => item.Name === 'Bluefin Relay Fixture'))
   if (bridge) return (await admin('POST','/Bluefin/Connect/Devices',{action:'issue',lifetimeSeconds:300})).code
+  await until(() => existsSync(join(root, 'identity/control.sock')))
   const invite = await admin('POST', '/Bluefin/Accounts/Mesh/Invite', {
     intent: 'device_connect', includeImages: false, lifetimeSeconds: 300
   })
@@ -381,13 +392,35 @@ async function receive(name, code, count, issuer) {
   } else if (issuer) {
     stage = name + ' device only, then explicit sharing'
     const list = issuer.locator('#pair-devices')
-    const share = list.getByRole('button',{name:'Share Original library'})
+    const introduced = friends && name === 'C'
+    const target = introduced ? list.locator('article').filter({hasText:'Just linked'}) : list
+    const share = target.getByRole('button',{name:introduced ? /^Share / : 'Share Original library'})
     await share.waitFor({timeout:60000})
     assert.equal(await page.evaluate(async () => (await sources()).length), 0)
     checkGrants(count-1)
     await share.tap()
+    stage = name + ' library and permission selection'
+    const mode = list.getByRole('combobox',{name:'Access'})
+    await mode.waitFor({timeout:30000})
+    const friend = friends && name === 'B'
+    assert.equal(await mode.locator('option[value=friend]').count(),introduced ? 0 : 1)
+    if (introduced) assert.equal(await mode.locator('option').count(),1)
+    await mode.selectOption(friend ? 'friend' : 'read')
     await list.getByRole('button',{name:'Confirm sharing'}).tap()
-    console.log('Device-only pairing created no grants. Confirmed library sharing for that peer.')
+    stage = name + ' trusted library review'
+    await until(async () => {
+      const pending = await owner({action:'pendingApprovals'})
+      if (!pending.length) return false
+      assert.equal(pending.length,1)
+      const [{action,id,details}] = pending
+      assert(action.startsWith('Share library'))
+      assert.equal(details.friendAccess,friend)
+      if (!(await issuer.locator('#pair-message').innerText()).includes(id)) return false
+      assert((await owner({action:'approveRequest',id})).approved)
+      return true
+    },90000)
+    stage = name + ' approved library handoff'
+    console.log('Device link created no grants. Matched the host review and confirmed the selected permissions.')
   }
   await until(() => page.evaluate(async first => {
     if (bluefinPreferences.getItem('bluefin.gpui.rememberLinks') !== 'true' || (await sources()).length !== 1) return false
@@ -410,6 +443,7 @@ async function issue(page, name) {
   await page.setViewportSize({ width: 1366, height: 850 })
   assert.equal(await page.locator('#pair-scope').inputValue(),'device')
   assert.equal(await page.locator('#pair-auto').count(),0)
+  if (friends) await page.locator('#pair-expiry').selectOption('86400')
   await page.locator('#pair-show').tap()
   await page.locator('#pair-qr[src]').waitFor({timeout:6000})
   if (useShortCode) {
@@ -433,7 +467,7 @@ async function verifyMedia(page, name, play = false, lan = false) {
   stage = name + ' account, catalog and media'
   // Keep handles and descriptors inside the page. Drive the real worker's
   // WindowClient-bound media grant with the same range as mesh_restore_process.
-  const result = await page.evaluate(async ({play, pressure, lan}) => {
+  const result = await page.evaluate(async ({play, pressure, lan, checkRole}) => {
     const [source] = await sources()
     const session = JSON.parse(await client.webLinkedLibraryOpen(source.id))
     const get = async (path, query = []) =>
@@ -442,6 +476,27 @@ async function verifyMedia(page, name, play = false, lan = false) {
     const items = await get('Items', [['Recursive', 'true'], ['IncludeItemTypes', 'Movie'], ['Limit', '20']])
     const movie = items.Items.find(item => item.Name === 'Bluefin Relay Fixture')
     if (!movie) throw Error('Missing fixture movie')
+    if (checkRole) {
+      const friend = checkRole === 'B'
+      if (me.BluefinFriendAccess !== friend) throw Error('Incorrect shared viewer role')
+      // Ask for conversion even on a browser that can play the original.
+      // The guest should receive a direct-play answer with no HLS plan.
+      const body = {
+        UserId:me.Id, IsPlayback:true, EnableDirectPlay:false, EnableDirectStream:false,
+        EnableTranscoding:true, AutoOpenLiveStream:false, MaxStreamingBitrate:4000000,
+        DeviceProfile:{
+          Name:'Fixture browser', MaxStreamingBitrate:4000000,
+          DirectPlayProfiles:[{Type:'Video',Container:'mp4',VideoCodec:'h264',AudioCodec:'aac'}],
+          TranscodingProfiles:[{Type:'Video',Container:'ts',Protocol:'hls',Context:'Streaming',
+            VideoCodec:'h264', AudioCodec:'aac', MinSegments:1, BreakOnNonKeyFrames:false}]
+        }
+      }
+      const info = JSON.parse(await client.webMeshRequest(session.handle,'POST',
+        'Items/'+movie.Id+'/PlaybackInfo','[]',JSON.stringify(body)))
+      if (!info.MediaSources?.length || info.MediaSources.some(s=>!!s.TranscodingUrl) !== friend) {
+        throw Error('Wrong playback conversion policy')
+      }
+    }
     const prefix = '/Videos/' + movie.Id + '/'
     const channel = new MessageChannel()
     const reply = new Promise(resolve => { channel.port1.onmessage = event => resolve(event.data) })
@@ -511,7 +566,8 @@ async function verifyMedia(page, name, play = false, lan = false) {
       return false
     }
     return { name: me.Name, status: response.status, bytes, direct }
-  }, {play,lan,pressure: play && env.BLUEFIN_TEST_BUSY_PLAYBACK === '1'})
+  }, {play,lan,checkRole:friends && ['B','C'].includes(name) ? name : null,
+    pressure:play && env.BLUEFIN_TEST_BUSY_PLAYBACK === '1'})
   if (play && env.BLUEFIN_TEST_BUSY_PLAYBACK === '1') {
     assert.equal(await page.evaluate(() => performance.getEntriesByType('resource')
       .filter(entry => new URL(entry.name).pathname === '/mesh-policy.json').length), 0)
@@ -712,11 +768,7 @@ async function storageTest(b,c) {
   console.log('Verified pinned owner, grant and withdrawal, encrypted two-block download, restore and deletion')
 }
 
-// In this fixture the server owns the library, the first browser has a
-// direct grant, and the second receives separate library approval.
-async function automaticStorageTest(direct) {
-  stage = 'Private download destination after direct approval'
-  await until(()=>!!db.prepare('SELECT count(*) n FROM BluefinPasskeyLibraries').get().n)
+function storageFixture() {
   const {account} = db.prepare('SELECT UserId account FROM BluefinMeshSessions LIMIT 1').get()
   writeFileSync(join(root,'data/policy.json'),JSON.stringify({
     account,verifier:'5'.repeat(64),quota:'unlimited'
@@ -725,15 +777,44 @@ async function automaticStorageTest(direct) {
     .filter(d=>d.isDirectory() && /^[0-9a-f]{64}$/.test(d.name))
     .flatMap(d=>readdirSync(join(root,'data',d.name)).filter(f=>f.endsWith('.data'))
       .map(f=>join(root,'data',d.name,f)))
-  const save = page=>page.evaluate(async()=>{
+  const save = (page, quota = 10000000)=>page.evaluate(async quota=>{
     Object.defineProperty(navigator.storage,'estimate',{
-      configurable:true,value:async()=>({quota:10000000,usage:0})
+      configurable:true,value:async()=>({quota,usage:0})
     })
     const sample = new Uint8Array(1048651).fill(90)
     await window.bluefinLocalDownloads.save(new Response(sample,{
       headers:{'content-type':'text/plain','content-length':String(sample.length)}
     }),'encrypted fixture.txt')
-  })
+  }, quota)
+  return {records,save}
+}
+
+async function friendStorageTest(friend, guest) {
+  const {records,save} = storageFixture()
+  stage = 'Friend has room for their own encrypted download'
+  await save(friend)
+  assert.equal(records().length, 0)
+  stage = 'Friend uses sponsored storage when their device is full'
+  await save(friend, 0)
+  assert.equal(records().length, 1)
+  const [record] = records()
+  const bytes = readFileSync(record)
+  assert.equal(bytes.length, 1048651+56)
+  assert(!bytes.includes(Buffer.alloc(256,90)))
+  assert(!readFileSync(record.replace('.data','.index')).includes(Buffer.from('encrypted fixture')))
+  stage = 'Read-only guest cannot use sponsored storage'
+  await save(guest, 0)
+  assert.deepEqual(records(), [record])
+  assert(readFileSync(record).equals(bytes))
+  console.log('Friend kept the first save locally and used encrypted server storage when full. Guest wrote no server data.')
+}
+
+// In this fixture the server owns the library, the first browser has a
+// direct grant, and the second receives separate library approval.
+async function automaticStorageTest(direct) {
+  stage = 'Private download destination after direct approval'
+  await until(()=>!!db.prepare('SELECT count(*) n FROM BluefinPasskeyLibraries').get().n)
+  const {records,save} = storageFixture()
   await save(direct)
   assert.equal(records().length,0)
   await assert.rejects(owner({action:'directResources',enabled:true}),/Library owner command failed/)
@@ -1010,7 +1091,20 @@ try {
     assert.equal((await owner({action:'autoShareLibrary',enabled:false})).autoShareLibrary,false)
   }
   const b = await receive('B', await issue(a, 'A'), 2, a)
-  if (bridge) {
+  if (friends) {
+    await restore(b,'B after reload',1)
+    const c = await receive('C',await issue(b,'B'),3,b)
+    await friendStorageTest(b,c)
+    const grants = db.prepare("SELECT a.FriendAccess,v.CanRequest,v.CanStore FROM BluefinDeviceAccess a JOIN BluefinSessionViewers v ON a.SessionId=v.SessionId ORDER BY a.FriendAccess DESC").all()
+    assert.deepEqual(grants.map(row => Object.values(row)),[[1,1,1],[0,0,0]])
+    await a.context().close()
+    await b.context().close()
+    await restore(c,'C after both issuers closed',1,true)
+    checkGrants(3)
+    assert.deepEqual(failures, [])
+    clearTimeout(timer)
+    console.log('A shared one library with B. B invited a read-only guest with no request or storage rights.')
+  } else if (bridge) {
     const view = await owner({action:'status'})
     assert.equal(view.peers.length,2)
     assert.equal(view.autoShareLibrary,false)
@@ -1153,7 +1247,10 @@ try {
           scoped:names.includes('bluefin-mesh-v1-'+bluefinConnectStorage.namespace),
           legacy:names.includes('bluefin-mesh-v1'), persistent:platform.meshRemembered(),
           receivers:journal.receivers?.length, approved:journal.receivers?.filter(r=>r.adopted).length,
-          offers:journal.authorities?.length, approvals:journal.approvals?.length}
+          offers:journal.authorities?.length, approvals:journal.approvals?.length,
+          links:document.querySelectorAll('#pair-devices article').length,
+          justLinked:document.querySelector('#pair-devices')?.textContent.includes('Just linked'),
+          canShare:document.querySelectorAll('#pair-devices article button.primary').length}
       }).catch(()=>null)
       if (counts) console.error('Link status', JSON.stringify(counts))
     }

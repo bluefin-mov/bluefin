@@ -132,7 +132,7 @@ def check(commit):
         digests.append(verify(forge, receipt, commit, key, workflow, github, name))
         if name == "bluefin-connect":
             counts, ignored, blockers = inventory(receipt, digests[-1])
-            require(counts == dict(connect=27, remote=19, screen=34), "Proof mutation totals changed")
+            require(counts == dict(connect=27, remote=19, screen=42), "Proof mutation totals changed")
             print(f"Signed mutation counts {counts}, total {sum(counts.values())}", file=sys.stderr)
             print(f"Reviewed {ignored} ignored tests, {blockers} open qualification blockers", file=sys.stderr)
     require(command("git", "rev-parse", "HEAD") == commit and not command("git", "status", "--porcelain"),

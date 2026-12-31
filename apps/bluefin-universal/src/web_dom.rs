@@ -739,12 +739,12 @@ fn dispatch(app: &mut Bluefin, ctx: &egui::Context, action: &str) {
         }
         "detail" => {
             if let Some(item) = app.model.rows.get(index).cloned() {
-                app.open_detail(ctx, item);
+                app.open_item(ctx, item, false);
             }
         }
         "hero-detail" => {
             if let Some(item) = app.home.featured.clone() {
-                app.open_detail(ctx, item);
+                app.open_item(ctx, item, false);
             }
         }
         "hero-play" => {

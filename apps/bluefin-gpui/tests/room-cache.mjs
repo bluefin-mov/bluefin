@@ -1,5 +1,5 @@
 // Run against a packaged site and a synthetic local clip. No external server.
-// Usage: node tests/room-cache.mjs <site> <clip> [--baseline]
+// Usage: node tests/room-cache.mjs <site> <clip> [--baseline] [--timing-off | --timing-on [--motion]]
 import assert from 'node:assert/strict'
 import {createRequire} from 'node:module'
 import {readFileSync,existsSync} from 'node:fs'
@@ -7,6 +7,7 @@ import {resolve,join,extname} from 'node:path'
 const {chromium} = createRequire(import.meta.url)('playwright')
 const root = resolve(process.argv[2]), file = resolve(process.argv[3])
 const baseline = process.argv.includes('--baseline')
+const motion = process.argv.includes('--motion')
 const origin = 'https://bluefin.mov'
 const rules = readFileSync(join(root,'_headers'),'utf8').split('\n')
 const headers = {}
@@ -20,7 +21,10 @@ const browser = await chromium.launch({args:[
   '--enable-unsafe-swiftshader','--use-gl=angle','--use-angle=vulkan','--enable-webgl',
   '--ignore-gpu-blocklist','--enable-unsafe-webgpu','--enable-features=Vulkan','--disable-vulkan-surface'
 ]})
-try {
+const timing = process.argv.slice(4).find(v=>v.startsWith('--timing-'))?.slice(9)
+async function run() {
+  assert(timing === undefined || ['on', 'off'].includes(timing))
+  assert(!motion || (timing === 'on' && !baseline), '--motion requires --timing-on without --baseline')
   const context = await browser.newContext({serviceWorkers:'block', viewport:{width:390,height:844}, deviceScaleFactor:3, isMobile:true, hasTouch:true})
   const page = await context.newPage()
   const errors = []
@@ -44,12 +48,18 @@ try {
   await page.waitForFunction(()=>typeof bluefinPreferences!=='undefined')
   console.log('Disposable passkey ready')
   await page.locator('canvas').first().waitFor({state:'visible'})
-  await page.evaluate(()=>bluefinPreferences.setItem('bluefin.gpui.rooms','on'))
+  await page.evaluate(mode=>bluefinPreferences.setItem('bluefin.gpui.rooms',mode),timing ?? 'on')
   const picker = page.waitForEvent('filechooser')
   await page.touchscreen.tap(169,32)
   await (await picker).setFiles(file)
   console.log('Synthetic clip selected')
   await page.waitForTimeout(1200)
+  if (timing) {
+    const {measurePlayback} = await import('./measure-playback.mjs')
+    await measurePlayback(page, cdp, timing, baseline, motion)
+    assert.deepEqual(errors, [])
+    return
+  }
   await page.touchscreen.tap(74,360)
   await page.waitForFunction(()=>[...document.querySelectorAll('video')].some(v=>v.src.startsWith('blob:') && v.videoWidth && v.currentTime>.1))
   await page.waitForSelector('#bf-room[data-ready]',{timeout:60000})
@@ -114,6 +124,27 @@ try {
   assert(sample.moved.rooms>0,'Camera changes must invalidate the room references')
   assert(sample.relit.rooms>0,'A room light change must invalidate the lighting references')
   assert(sample.switched.rooms>0 && sample.switched.movies===0,'An animated room must use the complete renderer')
-  if(!baseline) assert(sample.switched.released>=6,'Leaving the cached room must release its color, depth and aperture textures immediately')
+  if(!baseline) {
+    assert(sample.switched.released>=6,'Leaving the cached room must release its color, depth and aperture textures immediately')
+    // A seated OLED uses the same decoder for the browser plane and the
+    // lighting texture. A camera gesture must restore texture presentation.
+    const decoder = await page.locator('video[src^="blob:"]').first().elementHandle()
+    const projected = () => page.waitForFunction(v => {
+      const room = document.querySelector('#bf-room')
+      const rect = v.getBoundingClientRect()
+      return v.isConnected && v.hasAttribute('data-room-plane') &&
+        rect.width > 0 && rect.height > 0 && !room.hasAttribute('data-composite') &&
+        !room.hasAttribute('data-display-only')
+    }, decoder, {timeout:5000})
+    await projected()
+    await page.locator('#bf-room canvas').evaluate(canvas =>
+      canvas.dispatchEvent(new WheelEvent('wheel',{deltaY:-5,bubbles:true,cancelable:true})))
+    await page.waitForFunction(v => v.isConnected && !v.hasAttribute('data-room-plane') &&
+      document.querySelector('#bf-room[data-offset]'), decoder, {timeout:5000})
+    await page.locator('#bf-room [data-key=home]').evaluate(button=>button.click())
+    await projected()
+    assert(await decoder.evaluate(v=>!v.paused && v.currentTime>0))
+  }
   assert.deepEqual(errors,[])
-} finally {await browser.close()}
+}
+try {await run()} finally {await browser.close()}
