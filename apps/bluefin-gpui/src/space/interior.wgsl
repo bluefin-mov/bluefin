@@ -27,7 +27,8 @@ struct Scene {
 @group(0) @binding(14) var screenMap:texture_2d<f32>;
 @group(0) @binding(15) var roomProbe:texture_2d<f32>;
 struct Vertex {
-    @builtin(position) pos:vec4f,
+    // Depth and color must agree even when the fragment entry points differ.
+    @builtin(position) @invariant pos:vec4f,
     @location(0) p:vec4f, @location(1) n:vec4f, @location(2) uv:vec4f,
     @location(3) @interpolate(flat, either) materialBatch:vec2i, @location(4) base:vec3f,
     @location(14) ledFlux:vec4f,
@@ -1268,6 +1269,15 @@ fn coatReturn(surface:vec4f,cosine:f32)->vec3f {
 fn bodyReturn(surface:vec4f,cosine:f32)->vec3f {
     return (1.-coatReturn(surface,cosine))*(1.-step(.5,surface.r));
 }
+// Only the Penthouse's solid furnishings and OLED own their entire
+// footprint. Leave ink cutouts, the skyline and reflections to fs.
+@fragment fn penthouse_depth(@location(3) @interpolate(flat, either) materialBatch:vec2i)->@location(0) vec4f {
+    let room=materialBatch.x==52 && materialBatch.y==0;
+    let screen=materialBatch.x==20 && materialBatch.y==1;
+    if(!room && !screen){discard;}
+    return vec4f(0.);
+}
+
 // The Penthouse has no cinema projection or other rooms' materials.
 // Specialize only those invariants. Camera, lights, film and time stay live.
 override PENTHOUSE:bool=false;

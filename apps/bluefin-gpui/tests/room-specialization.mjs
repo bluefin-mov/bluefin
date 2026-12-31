@@ -47,18 +47,74 @@ try {
       return device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'check',constants}})
     }
     const before=await pipeline(baseline,{}), generic=await pipeline(candidate,{}), specialized=await pipeline(candidate,candidate.includes('fn roomEra()')?{PENTHOUSE:1}:{})
-    // Compile the production vertex/fragment interface with matching constants.
+    // The browser specializes only the color fragment, keeping one vertex transform.
     const roomModule=device.createShaderModule({code:candidate})
     const formats=['float32x3','float32x3','float32x2','float32','float32x3',
       'unorm8x4','unorm8x4','unorm8x4','unorm8x4']
     const positions=[0,12,24,32,36,48,52,56,60]
+    const vertex={module:roomModule,entryPoint:'vs',buffers:[{arrayStride:64,
+      attributes:formats.map((format,shaderLocation)=>({format,shaderLocation,offset:positions[shaderLocation]}))}]}
+    const depthStencil={format:'depth24plus',depthWriteEnabled:true,depthCompare:'less-equal'}
+    const format='rgba8unorm'
+    const depthFragment={module:roomModule,entryPoint:'penthouse_depth',targets:[{format,writeMask:0}]}
+    await device.createRenderPipelineAsync({layout:'auto',vertex,depthStencil,fragment:depthFragment})
     for(const constants of [{},{PENTHOUSE:1}]) {
-      await device.createRenderPipelineAsync({layout:'auto',
-        vertex:{module:roomModule,entryPoint:'vs',constants,buffers:[{arrayStride:64,
-          attributes:formats.map((format,shaderLocation)=>({format,shaderLocation,offset:positions[shaderLocation]}))}]},
-        fragment:{module:roomModule,entryPoint:'fs',constants,targets:[{format:'rgba8unorm'}]},
-        depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less-equal'}})
+      await device.createRenderPipelineAsync({layout:'auto',vertex,depthStencil,
+        fragment:{module:roomModule,entryPoint:'fs',constants,targets:[{format}]}})
     }
+
+    // The depth pass must never fill holes in decals, the sky or reflections.
+    // Draw a farther green triangle over each sample. Only the solid room and
+    // OLED should still show the original red clear color, including its alpha.
+    const cases=[[52,0],[20,1],[12,1],[104,1],[53,0],[57,0],[63,0],[52,8],[52,1],[20,0]]
+    const sampleModule=device.createShaderModule({code:`
+      struct Sample {
+        @builtin(position) pos:vec4f,
+        @location(3) @interpolate(flat, either) materialBatch:vec2i,
+      }
+      @vertex fn sample(@builtin(vertex_index) v:u32, @builtin(instance_index) id:u32)->Sample {
+        let batches=array(${cases.map(([m,b])=>`vec2i(${m},${b})`).join(',')});
+        let p=array(vec2f(-1.,-1.),vec2f(3.,-1.),vec2f(-1.,3.))[v];
+        return Sample(vec4f(p,.25,1.),batches[id]);
+      }
+      @vertex fn behind(@builtin(vertex_index) v:u32)->@builtin(position) vec4f {
+        let p=array(vec2f(-1.,-1.),vec2f(3.,-1.),vec2f(-1.,3.))[v];
+        return vec4f(p,.75,1.);
+      }
+      @fragment fn green()->@location(0) vec4f { return vec4f(0.,1.,0.,1.); }
+    `})
+    const coverage=await device.createRenderPipelineAsync({layout:'auto',depthStencil,
+      vertex:{module:sampleModule,entryPoint:'sample'},fragment:depthFragment})
+    const behind=await device.createRenderPipelineAsync({layout:'auto',depthStencil,
+      vertex:{module:sampleModule,entryPoint:'behind'},
+      fragment:{module:sampleModule,entryPoint:'green',targets:[{format}]}})
+    const extent=[cases.length,1]
+    const color=device.createTexture({size:extent,format,usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC})
+    const depth=device.createTexture({size:extent,format:depthStencil.format,usage:GPUTextureUsage.RENDER_ATTACHMENT})
+    const encoder=device.createCommandEncoder()
+    const pass=encoder.beginRenderPass({
+      colorAttachments:[{view:color.createView(),loadOp:'clear',clearValue:[1,0,0,1],storeOp:'store'}],
+      depthStencilAttachment:{view:depth.createView(),depthLoadOp:'clear',depthClearValue:1,depthStoreOp:'discard'}
+    })
+    pass.setPipeline(coverage)
+    for(let x=0;x<cases.length;x++) {
+      pass.setScissorRect(x,0,1,1)
+      pass.draw(3,1,0,x)
+    }
+    pass.setScissorRect(0,0,cases.length,1)
+    pass.setPipeline(behind)
+    pass.draw(3)
+    pass.end()
+    encoder.copyTextureToBuffer({texture:color},{buffer:read,bytesPerRow:256},extent)
+    device.queue.submit([encoder.finish()])
+    await read.mapAsync(GPUMapMode.READ)
+    const pixels=new Uint8Array(read.getMappedRange())
+    cases.forEach(([m,b],x)=>{
+      const expected=x<2?[255,0,0,255]:[0,255,0,255]
+      if(expected.some((v,i)=>v!==pixels[x*4+i])) throw Error(`Unexpected depth for material ${m}, batch ${b}`)
+    })
+    read.unmap()
+
     async function run(pipeline, values) {
       device.queue.writeBuffer(uniform,0,values)
       const a=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:uniform}}]})
@@ -91,7 +147,7 @@ try {
     const validation=await device.popErrorScope()
     if(validation) throw Error(validation.message)
     device.destroy()
-    return {comparisons,pointsPerComparison:count,maxError}
+    return {comparisons,pointsPerComparison:count,maxError,depthCases:cases.length}
   },{candidate,baseline})
   assert.equal(result.comparisons,7)
   console.log(JSON.stringify(result))

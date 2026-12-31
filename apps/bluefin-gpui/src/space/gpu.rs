@@ -18,7 +18,7 @@ pub struct Pass {
     ctx: WgpuContext,
     surface: Option<g::Surface<'static>>,
     config: g::SurfaceConfiguration,
-    pipeline: g::RenderPipeline,
+    pipelines: RoomPipelines,
     #[cfg(target_family = "wasm")]
     materials: BrowserMaterials,
     raster: native_raster::Raster,
@@ -89,24 +89,29 @@ const UNIFORM_BYTES: usize = (BASE_WORDS
     + 4 * (geometry::fixtures::PROFILES + 4 + 2 * geometry::fixtures::GLOSS_LIGHTS))
     * 4;
 
-// Compile only the opening room during setup. Keep the shared layout and
-// module so switching rooms needs at most one more pipeline per renderer.
+struct RoomPipelines {
+    color: g::RenderPipeline,
+    #[cfg(target_family = "wasm")]
+    penthouse_depth: Option<g::RenderPipeline>,
+}
+
+// Compile only the opening room during setup. Switch the color and depth
+// pipelines together, retaining at most one set for each room variant.
 #[cfg(target_family = "wasm")]
 struct BrowserMaterials {
     shader: g::ShaderModule,
     layout: g::PipelineLayout,
-    penthouse: bool,
-    alternate: Option<g::RenderPipeline>,
+    alternate: Option<RoomPipelines>,
 }
 
-fn room_pipeline(
+fn room_pipelines(
     d: &g::Device,
     shader: &g::ShaderModule,
     layout: &g::PipelineLayout,
     format: g::TextureFormat,
     penthouse: bool,
-) -> g::RenderPipeline {
-    d.create_render_pipeline(&g::RenderPipelineDescriptor {
+) -> RoomPipelines {
+    let descriptor = g::RenderPipelineDescriptor {
         label: Some("Listening room"),
         layout: Some(layout),
         vertex: g::VertexState {
@@ -143,7 +148,30 @@ fn room_pipeline(
             stencil: Default::default(),
             bias: Default::default(),
         }),
-    })
+    };
+    let color = d.create_render_pipeline(&descriptor);
+    #[cfg(target_family = "wasm")]
+    let penthouse_depth = penthouse.then(|| {
+        d.create_render_pipeline(&g::RenderPipelineDescriptor {
+            label: Some("Penthouse depth"),
+            fragment: Some(g::FragmentState {
+                module: shader,
+                entry_point: Some("penthouse_depth"),
+                compilation_options: Default::default(),
+                targets: &[Some(g::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: g::ColorWrites::empty(),
+                })],
+            }),
+            ..descriptor
+        })
+    });
+    RoomPipelines {
+        color,
+        #[cfg(target_family = "wasm")]
+        penthouse_depth,
+    }
 }
 
 impl Pass {
@@ -215,7 +243,7 @@ impl Pass {
         let native_layout = native_raster::layout(d);
         #[cfg(not(target_family = "wasm"))]
         let penthouse = false;
-        let pipeline = room_pipeline(d, &shader, &native_layout, format, penthouse);
+        let pipelines = room_pipelines(d, &shader, &native_layout, format, penthouse);
         let raster = native_raster::Raster::new(d, &ctx.queue, &shader, &native_layout, format, config.format);
         let integrator = d.create_shader_module(g::ShaderModuleDescriptor {
             label: Some("Video light sources"),
@@ -325,12 +353,11 @@ impl Pass {
             ctx,
             surface: Some(surface),
             config,
-            pipeline,
+            pipelines,
             #[cfg(target_family = "wasm")]
             materials: BrowserMaterials {
                 shader,
                 layout: native_layout,
-                penthouse,
                 alternate: None,
             },
             raster,
@@ -367,14 +394,14 @@ impl Pass {
     }
 
     // Switch with the installed assets, never in the camera or video loop.
-    // Both pipelines have the same explicit material bind group layout.
+    // All pipelines use the same explicit material bind group layout.
     #[cfg(target_family = "wasm")]
     pub(super) fn select_room(&mut self, id: usize) {
         let materials = &mut self.materials;
         let penthouse = id == 5;
-        if penthouse != materials.penthouse {
+        if penthouse != self.pipelines.penthouse_depth.is_some() {
             let alternate = materials.alternate.get_or_insert_with(|| {
-                room_pipeline(
+                room_pipelines(
                     &self.ctx.device,
                     &materials.shader,
                     &materials.layout,
@@ -382,8 +409,7 @@ impl Pass {
                     penthouse,
                 )
             });
-            std::mem::swap(&mut self.pipeline, alternate);
-            materials.penthouse = penthouse;
+            std::mem::swap(&mut self.pipelines, alternate);
         }
     }
 
@@ -693,7 +719,7 @@ impl Pass {
             }
             d.create_bind_group(&g::BindGroupDescriptor {
                 label: None,
-                layout: &self.pipeline.get_bind_group_layout(0),
+                layout: &self.pipelines.color.get_bind_group_layout(0),
                 entries: &entries,
             })
         };
@@ -855,12 +881,9 @@ impl Pass {
                 }),
                 ..Default::default()
             });
-            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, materials, &[]);
-
             pass.set_vertex_buffer(0, mesh.slice(..));
             let [split, actor, count] = self.bounds;
-            pass.draw(split..actor, 1..2);
             let reflect = self.mirror_start != 0
                 && self
                     .indices
@@ -875,14 +898,25 @@ impl Pass {
                     g::IndexFormat::Uint16
                 };
                 pass.set_index_buffer(indices.slice(..), format);
-                self.plan.visible(
-                    false,
-                    moving,
-                    &camera.projection,
-                    &camera.view,
-                    camera.eye,
-                    |range| pass.draw_indexed(range, 0, 0..1),
-                );
+                let mut draw_main = |pipeline: &g::RenderPipeline| {
+                    pass.set_pipeline(pipeline);
+                    pass.draw(split..actor, 1..2);
+                    self.plan.visible(
+                        false,
+                        moving,
+                        &camera.projection,
+                        &camera.view,
+                        camera.eye,
+                        |range| pass.draw_indexed(range, 0, 0..1),
+                    );
+                };
+                // Populate the same depth attachment before expensive shading.
+                // Keep LessEqual and the original order for coplanar surfaces.
+                #[cfg(target_family = "wasm")]
+                if let Some(depth) = &self.pipelines.penthouse_depth {
+                    draw_main(depth);
+                }
+                draw_main(&self.pipelines.color);
                 if reflect {
                     self.plan.visible(
                         true,
@@ -894,6 +928,8 @@ impl Pass {
                     );
                 }
             } else {
+                pass.set_pipeline(&self.pipelines.color);
+                pass.draw(split..actor, 1..2);
                 pass.draw(0..split, 0..1);
             }
             for i in 0..party::COUNT {
