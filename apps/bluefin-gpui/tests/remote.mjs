@@ -185,7 +185,7 @@ async function preparePreview(host, width, height) {
   }, [width,height])
 }
 
-async function appPreview() {
+async function appPreview(saveData = false) {
   // An app preview is a separate grant. Exercise real capture, VP8 scaling
   // and drawing between a desktop-sized host and a touch viewer.
   const appHost = await fixture(), phone = await fixture()
@@ -204,7 +204,11 @@ async function appPreview() {
   }
   assert.equal(await appHost.evaluate(() => window.previewArgs), undefined)
   assert.deepEqual(await appHost.evaluate(() => [wakes, !!window.previewStream, picks]), [0,false,0])
+  const quality = appHost.getByRole('checkbox',{name:'Use less data for the preview'})
+  assert.equal(await quality.isChecked(), false)
+  if (saveData) await quality.check()
   await click(appHost, 'Show Bluefin preview')
+  assert(await quality.isDisabled())
   assert.deepEqual(await appHost.evaluate(() => window.previewArgs), [])
   await appHost.evaluate(() => redraw('#1dddaa'))
   await appHost.waitForFunction(() => wakes >= 2)
@@ -214,7 +218,7 @@ async function appPreview() {
     const canvas = window.feed = document.querySelector('canvas.feed')
     const pixel = canvas.getContext('2d').getImageData(20,20,1,1).data
     return [canvas.width, canvas.height, pixel[1] > 185 && pixel[0] < 60, picks]
-  }), [1024,576,true,0])
+  }), saveData ? [1024,576,true,0] : [1920,1080,true,0])
   for (const [width,height] of [[320,568],[568,320],[844,390],[390,760]]) {
     await phone.setViewportSize({width,height})
     assert(await phone.locator('#bf-remote').evaluate(panel => {
@@ -447,6 +451,7 @@ try {
 
   if (engine === 'chromium') {
     await appPreview()
+    await appPreview(true)
     await previewRecovery()
 
     for (const withSound of [false, true]) {
@@ -454,7 +459,7 @@ try {
       await pair(sender)
       assert(await viewer.evaluate(() => openPanel()))
       await viewer.evaluate(() => readyLink())
-      if (withSound) await sender.getByRole('checkbox').check()
+      if (withSound) await sender.getByRole('checkbox', {name:'Include audio if available'}).check()
       await click(sender, 'Choose a screen')
       assert.equal(await sender.evaluate(() => options.audio), withSound)
       await exchange(sender, viewer)
@@ -584,7 +589,7 @@ try {
     await pair(audioOnly)
     assert(await noPicture.evaluate(() => openPanel()))
     await noPicture.evaluate(() => readyLink())
-    await audioOnly.getByRole('checkbox').check()
+    await audioOnly.getByRole('checkbox', {name:'Include audio if available'}).check()
     await click(audioOnly, 'Choose a screen')
     await exchange(audioOnly, noPicture, false)
     assert(await noPicture.getByRole('button', { name:'Enable sound' }).isDisabled())

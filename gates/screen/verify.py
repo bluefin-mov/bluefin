@@ -294,7 +294,7 @@ def production(inputs):
             and "backlog > 131072" in media
             and "if (data === 'preview') {" in media
             and "if (!e.isTrusted || done || preview.disabled || !canApplyRemoteCommand()) return" in media
-            and "enqueue(Uint8Array.of(10, 2))\n            startPreview()" in media
+            and "enqueue(Uint8Array.of(10, 2))\n            startPreview(saveData.checked)" in media
             and "if (!e.isTrusted || done || controls.disabled || !canApplyRemoteCommand()) return" in media
             and "enqueue(Uint8Array.of(10, 1))" in media
             and "if (surface && (!surface.isConnected || !canApplyRemoteCommand()))" in media,

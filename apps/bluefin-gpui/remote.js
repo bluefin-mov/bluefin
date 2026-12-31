@@ -1005,7 +1005,8 @@ export function openRemote(start, hosted, review, mode, key) {
         canvas.width > 4096 || canvas.height > 4096 || canvas.width * canvas.height > 4096 * 2304) return
     return canvas
   }
-  function startPreview() {
+  /** @param {boolean} saveData */
+  function startPreview(saveData) {
     const canvas = previewSurface()
     if (!canvas) return previewUnavailable()
     try {
@@ -1016,11 +1017,11 @@ export function openRemote(start, hosted, review, mode, key) {
       const track = stream.getVideoTracks()[0]
       if (!track) return previewUnavailable()
       awaitPreview()
-      void encodeVideo(track, canvas).catch(previewUnavailable)
+      void encodeVideo(track, canvas, saveData).catch(previewUnavailable)
     } catch { previewUnavailable() }
   }
   /** @param {MediaStreamTrack} screen @param {HTMLCanvasElement} [surface] */
-  async function encodeVideo(screen, surface) {
+  async function encodeVideo(screen, surface, saveData = false) {
     const input = new processors.MediaStreamTrackProcessor({track:screen, maxBufferSize:1}).readable.getReader()
     let live = true, encoding = 0
     const fail = surface ? previewUnavailable : unavailable
@@ -1090,7 +1091,7 @@ export function openRemote(start, hosted, review, mode, key) {
         // The preview lives in a 32rem dialog. Let WebCodecs scale it at
         // encode time, without a second canvas or a readback of GPUI pixels.
         // Desktop sharing keeps the original resolution for precise input.
-        const scale = surface ? Math.min(1, 1024 / Math.max(displayWidth, displayHeight)) : 1
+        const scale = surface && saveData ? Math.min(1, 1024 / Math.max(displayWidth, displayHeight)) : 1
         const nextWidth = Math.max(1, Math.round(displayWidth * scale))
         const nextHeight = Math.max(1, Math.round(displayHeight * scale))
         if (width !== nextWidth || height !== nextHeight) {
@@ -1481,14 +1482,19 @@ export function openRemote(start, hosted, review, mode, key) {
           status.textContent = 'Bluefin navigation and playback controls allowed'
         })
         if (data === 'preview') {
+          const quality = element('label', '', body)
+          const saveData = element('input', '', quality)
+          saveData.type = 'checkbox'
+          quality.append(' Use less data for the preview')
           const preview = button('Show Bluefin preview', e => {
             if (!e.isTrusted || done || preview.disabled || !canApplyRemoteCommand()) return
             preview.disabled = true
             previewNote = preview
             if (!previewSurface()) return previewUnavailable()
             preview.textContent = 'Starting Bluefin preview…'
+            saveData.disabled = true
             enqueue(Uint8Array.of(10, 2))
-            startPreview()
+            startPreview(saveData.checked)
           })
           element('p', 'Preview shares what’s visible in Bluefin. Desktop and audio stay off.', body)
           if (hostSession?.includes(key)) {
