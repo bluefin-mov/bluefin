@@ -1,0 +1,25 @@
+mod references {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // PRODUCTION_REFERENCES
+
+    // This is an induction step on the serial VideoToolbox delivery queue.
+    // It does not assume when or whether hardware will honor an IDR request.
+    #[kani::proof]
+    fn no_delta_after_lost_reference() {
+        let lost: bool = kani::any();
+        let oversized: bool = kani::any();
+        let idr: bool = kani::any();
+        let chain = References::default();
+        chain.need_idr.store(lost, Ordering::Release);
+        let send = chain.send(oversized, idr);
+        assert!(send == (!oversized && (idr || !lost)),
+            "every sent frame fits and has a usable reference");
+        assert_eq!(chain.discarded.load(Ordering::Acquire), u64::from(!send));
+        assert!(chain.need_idr.load(Ordering::Acquire) != send,
+            "exactly a dropped reference requires refresh");
+        kani::cover!(lost && send && idr);
+        kani::cover!(lost && !send && !idr && !oversized);
+        kani::cover!(!lost && !send && oversized);
+        kani::cover!(!lost && send && !idr);
+    }
+}

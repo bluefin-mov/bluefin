@@ -1,0 +1,30 @@
+[package]
+name = "bluefin-desktop-native"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace]
+
+[features]
+default = ["connect"]
+connect = ["dep:bluefin-native-remote", "dep:mesh-connect"]
+
+[dependencies]
+bluefin-native-remote = { optional = true, path = "../../../bluefin-apple/native-remote" }
+mesh-connect = { optional = true, path = "../../../../crates/mesh-connect", default-features = false, features = ["mesh-protocols"] }
+rust_h264 = { version = "=0.6.1", features = ["dev-internals"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.dev.package.rust_h264]
+opt-level = 3
+
+[patch.crates-io]
+iroh = { path = "../../../../vendor/iroh-server-1.7.0" }
+noq-proto = { path = "../../../bluefin-apple/iroh-modern/vendor/noq-proto-1.7.0" }
+netdev = { path = "../../../bluefin-apple/iroh-modern/vendor/netdev-0.48.1" }
+netwatch = { path = "../../../bluefin-apple/iroh-modern/vendor/netwatch-0.20.3" }

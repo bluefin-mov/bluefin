@@ -87,7 +87,7 @@ mod tests {
         Ok(AccessUnit {
             pts_us,
             keyframe,
-            annex_b: vec![],
+            packet: vec![0; 10],
         })
     }
 

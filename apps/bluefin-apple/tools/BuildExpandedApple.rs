@@ -119,14 +119,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         legal_tool.lists.display()
     ));
     if scheme == "BluefinMac" && env::var("BLUEFIN_NATIVE_REMOTE").as_deref() == Ok("1") {
-        if passkey_configuration::from_env(true)?.as_deref() != Some("bluefin.mov") {
-            return Err("Native Remote requires the matching bluefin.mov passkey identity".into());
-        }
-        c.args([
-            "BLUEFIN_REMOTE_DOMAIN=bluefin.mov",
-            "BLUEFIN_MAC_ENTITLEMENTS=Mac/BluefinRemote.entitlements",
-            "OTHER_SWIFT_FLAGS=$(inherited) -DBLUEFIN_NATIVE_REMOTE -Xcc -DBLUEFIN_NATIVE_REMOTE=1",
-        ]);
+        passkey_configuration::configure_remote(&mut c, true)?;
     }
     if let Some(triple) = triple {
         let core = PathBuf::from(env::var_os("BLUEFIN_CORE_OUT").ok_or("Set BLUEFIN_CORE_OUT")?)

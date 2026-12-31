@@ -46,7 +46,8 @@ and removes the disposable source copy on completion.
 
 Each attempt runs Forge `ci check` and `ci run` with ephemeral state and a
 fresh workflow. It checks formatting of the production Remote permission
-module, Rust compiler availability, the [ownership probes](../PROOFS.md)
+module, browser grants, [capture and frame accounting](../../apps/bluefin-apple/native-remote/qa/benchmark),
+Rust compiler availability, the [ownership probes](../PROOFS.md)
 and the desktop app and host tests. Then the [Remote](../remote/README.md)
 and [screen](../screen/README.md) drivers run their pinned Forge proof
 contracts, cover checks and fault injections. The runner checks the ordered

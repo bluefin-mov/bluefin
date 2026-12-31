@@ -123,9 +123,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             latency.push(elapsed.as_secs_f64() * 1000.);
             keys += usize::from(au.keyframe);
-            bytes += au.annex_b.len();
+            bytes += au.encoded_len();
             if let Some(file) = &mut output {
-                file.write_all(&au.annex_b)?;
+                file.write_all(&au.into_annex_b())?;
             }
         }
         if streaming {

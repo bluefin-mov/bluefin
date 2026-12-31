@@ -10,6 +10,9 @@ name = "bluefin_android"
 crate-type = ["cdylib", "rlib"]
 [dependencies]
 bluefin-apple-core = { path = "../../bluefin-apple/rust" }
+bluefin-native-remote = { path = "../../bluefin-apple/native-remote", features = ["apple-core"] }
+mesh-connect = { path = "../../../crates/mesh-connect", default-features = false, features = ["native-account", "mesh-protocols"] }
+zeroize = "1"
 jni = { version = "=0.21.1", default-features = false }
 serde_json = "1"
 [patch.crates-io]

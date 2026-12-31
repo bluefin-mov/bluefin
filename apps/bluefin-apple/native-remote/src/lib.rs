@@ -12,7 +12,7 @@ use mesh_connect::{
         },
     },
 };
-use ring::hmac;
+use ring::{hkdf, hmac};
 use std::{
     collections::VecDeque,
     sync::{
@@ -28,6 +28,8 @@ use zeroize::Zeroizing;
 pub use bluefin_remote_mac_capture::Encoder;
 
 pub use mesh_connect::native::rooms::native_avc::Permissions;
+mod approval;
+mod browser;
 #[path = "../../../bluefin-gpui/desktop/host/src/protocol.rs"]
 mod protocol;
 mod services;
@@ -37,15 +39,74 @@ pub struct Owner {
     device: DeviceIdentity,
     // A single-purpose HMAC key derived by the personal passkey provider.
     // This is never a device seed, pairing secret or a library credential.
-    remote: Zeroizing<[u8; 32]>,
+    authority: Authority,
+}
+enum Authority {
+    Native(Zeroizing<[u8; 32]>),
+    Browser([u8; 32]),
 }
 impl Owner {
+    /// Public pin chosen by the owner at build time. It can never be used
+    /// as a symmetric proof key or to enroll unattended sharing.
+    pub fn browser(device: DeviceIdentity, pin: [u8; 32]) -> Result<Self> {
+        if pin == [0; 32] {
+            return Err(Error::Authentication);
+        }
+        Ok(Self {
+            device,
+            authority: Authority::Browser(pin),
+        })
+    }
+    fn root(&self) -> Option<&[u8]> {
+        match &self.authority {
+            Authority::Native(key) => Some(key.as_slice()),
+            Authority::Browser(_) => None,
+        }
+    }
     pub fn new(device: DeviceIdentity, remote: Zeroizing<[u8; 32]>) -> Result<Self> {
         if *remote == [0; 32] {
             return Err(Error::Authentication);
         }
-        Ok(Self { device, remote })
+        Ok(Self {
+            device,
+            authority: Authority::Native(remote),
+        })
     }
+    /// Derive an independent verifier for one ordered viewer and host. Never
+    /// persist the personal proof root, installation seed or a live transcript.
+    /// Both installations use their existing Connect certificate pins.
+    pub fn saved_share_key(&self, peer: Peer, hosting: bool) -> Result<Zeroizing<[u8; 32]>> {
+        let local = self.pin()?;
+        if peer.endpoint_id == local.endpoint_id
+            || peer.endpoint_id == [0; 32]
+            || peer.certificate_sha256 == [0; 32]
+            || peer.certificate_sha256 == local.certificate_sha256
+        {
+            return Err(Error::Authentication);
+        }
+        let (viewer, host) = if hosting {
+            (peer, local)
+        } else {
+            (local, peer)
+        };
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"Bluefin Remote saved share v1");
+        let root = salt.extract(self.root().ok_or(Error::Authentication)?);
+        let mut key = Zeroizing::new([0; 32]);
+        root.expand(
+            &[
+                &viewer.endpoint_id,
+                &viewer.certificate_sha256,
+                &host.endpoint_id,
+                &host.certificate_sha256,
+            ],
+            hkdf::HKDF_SHA256,
+        )
+        .map_err(|_| Error::Crypto)?
+        .fill(key.as_mut())
+        .map_err(|_| Error::Crypto)?;
+        Ok(key)
+    }
+
     fn proof(&self, context: &[u8]) -> Option<[u8; 32]> {
         let prefix = b"Bluefin linked screen personal passkey v5\0";
         if context.len() != prefix.len() + 97
@@ -54,7 +115,7 @@ impl Owner {
         {
             return None;
         }
-        let key = hmac::Key::new(hmac::HMAC_SHA256, self.remote.as_slice());
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.root()?);
         hmac::sign(&key, context).as_ref().try_into().ok()
     }
     pub fn pin(&self) -> Result<Peer> {
@@ -90,7 +151,7 @@ impl Queue {
         // With a short frame interval the two hardware slots can consume the
         // whole window, even when compression and peer consumption keep up.
         // Allow one overlapping packet only while the peer is keeping up.
-        if period < 10_000 && self.last_rtt_us < 2 * period {
+        if period <= 16_667 && self.last_rtt_us < 2 * period {
             return (baseline as usize).max(3);
         }
         baseline as usize
@@ -107,6 +168,7 @@ impl Queue {
 
 #[derive(Default)]
 pub struct Call {
+    browser: browser::Gate,
     claimed: AtomicBool,
     stopped: AtomicBool,
     connected: AtomicBool,
@@ -132,6 +194,7 @@ impl Drop for Retire<'_> {
 impl Call {
     pub fn revoke(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.browser.cancel();
         self.stop.notify_one();
         self.wake.notify_one();
         if let Ok(mut q) = self.state.lock() {
@@ -168,6 +231,13 @@ impl Call {
         if !q.data.front().is_some_and(|v| v.first() == Some(&1))
             && let Some(packet) = q.extras.pop()
         {
+            // An expired input edge or withdrawn grant is terminal, not a
+            // clean disconnect eligible for a new viewer attempt. Unlock
+            // before revoke clears the rest of the call's owned queues.
+            if packet.is_none() {
+                drop(q);
+                self.revoke();
+            }
             return packet;
         }
         Some(q.data.pop_front().unwrap_or_default())
@@ -297,25 +367,35 @@ impl Call {
             result = work => result,
         }
     }
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         &self,
         owner: &Owner,
         link: &LinkedScreen,
         role: ScreenRole,
+        peer: Peer,
         ready: impl FnOnce(Path),
         mut decode: impl FnMut(Sample<'_>, &dyn Fn() -> Option<bool>) -> bool,
         mut services: Services<impl FnMut(i64, &[u8]) -> bool>,
     ) -> Result<()> {
         let start = Instant::now();
         // Keep the large Connect handshake off the capture and UI worker stacks.
-        let channel = Box::pin(link.channel(|ctx| {
-            std::future::ready(if self.ended() {
-                None
-            } else {
-                owner.proof(&ctx)
-            })
-        }))
-        .await?;
+        let channel = match &owner.authority {
+            Authority::Native(_) => {
+                Box::pin(link.channel(|ctx| {
+                    std::future::ready(if self.ended() {
+                        None
+                    } else {
+                        owner.proof(&ctx)
+                    })
+                }))
+                .await?
+            }
+            Authority::Browser(pin) => {
+                let spec = browser::Scope::new(*pin, owner.pin()?, peer, role, services.allowed)?;
+                Box::pin(link.interactive_channel(|ctx| self.browser.prove(spec, ctx))).await?
+            }
+        };
         let stream = channel
             .negotiate_native(services.allowed)
             .await
@@ -437,6 +517,7 @@ impl Call {
                     owner,
                     &link,
                     ScreenRole::Share,
+                    peer,
                     ready,
                     |_, _| false,
                     services,
@@ -477,6 +558,7 @@ impl Call {
         if self.ended() {
             return Err(Error::Closed);
         }
+        let peer = route.peer;
         let link = self
             .until_stopped(Box::pin(LinkedScreen::open(
                 &owner.device,
@@ -486,7 +568,15 @@ impl Call {
             )))
             .await?;
         let result = self
-            .until_stopped(self.run(owner, &link, ScreenRole::View, ready, decode, services))
+            .until_stopped(self.run(
+                owner,
+                &link,
+                ScreenRole::View,
+                peer,
+                ready,
+                decode,
+                services,
+            ))
             .await;
         drop(retire);
         link.close().await;
@@ -868,6 +958,66 @@ mod tests {
                 .is_err()
         );
     }
+    #[test]
+    fn recovery_capability_is_pair_role_certificate_and_owner_specific() {
+        let a = owner(7);
+        let b = owner(7);
+        let other = owner(7);
+        let host = a.pin().unwrap();
+        let viewer = b.pin().unwrap();
+        let grant = a.saved_share_key(viewer, true).unwrap();
+        assert!(grant.as_slice() == b.saved_share_key(host, false).unwrap().as_slice());
+        assert!(grant.as_slice() != a.root().unwrap());
+        assert!(grant.as_slice() != a.saved_share_key(viewer, false).unwrap().as_slice());
+        assert!(grant.as_slice() != other.saved_share_key(host, false).unwrap().as_slice());
+        let mut changed = viewer;
+        changed.certificate_sha256[0] ^= 1;
+        assert!(grant.as_slice() != a.saved_share_key(changed, true).unwrap().as_slice());
+        let stranger = Owner::new(b.device, Zeroizing::new([9; 32])).unwrap();
+        assert!(grant.as_slice() != stranger.saved_share_key(host, false).unwrap().as_slice());
+        assert!(a.saved_share_key(host, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn restored_host_uses_fresh_peer_proof_and_rejects_other_owner() {
+        let a = owner(4);
+        let b = owner(4);
+        use mesh_connect::native::mesh_runtime::MeshRuntime;
+        let server = MeshRuntime::start(&a.device, ([0; 4], 0).into(), vec![])
+            .await
+            .unwrap();
+        let client = MeshRuntime::start(&b.device, ([0; 4], 0).into(), vec![])
+            .await
+            .unwrap();
+        let (route, peer) = pair(&a, &b).await;
+        server.set_peers(vec![peer]).await.unwrap();
+        client.set_peers(vec![route.clone()]).await.unwrap();
+        let view_pin = b.pin().unwrap();
+        let host_pin = a.pin().unwrap();
+        let key = a.saved_share_key(view_pin, true).unwrap();
+        let viewer = b.saved_share_key(host_pin, false).unwrap();
+        let restored = Owner::new(
+            DeviceIdentity::from_seed(*a.device.export_seed()).unwrap(),
+            key,
+        )
+        .unwrap();
+        drop(a);
+        let wrong = Owner::new(
+            DeviceIdentity::from_seed(*b.device.export_seed()).unwrap(),
+            Zeroizing::new([1; 32]),
+        )
+        .unwrap();
+        let b = Owner::new(b.device, viewer).unwrap();
+        timeout(Duration::from_secs(60), async {
+            call_once(&restored, &wrong, view_pin, &route, Case::WrongKey).await;
+            call_once(&restored, &b, view_pin, &route, Case::StopHost).await;
+        })
+        .await
+        .unwrap();
+        server.shutdown().await;
+        client.shutdown().await;
+    }
+
     #[tokio::test]
     async fn signed_rights_gate_pcm_and_held_input_on_direct_connect() {
         for (host_bits, view_bits) in [(0, 3), (1, 2), (2, 3), (3, 1), (3, 3), (1, 1)] {

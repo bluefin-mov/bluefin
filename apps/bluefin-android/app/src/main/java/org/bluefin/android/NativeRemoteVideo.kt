@@ -5,6 +5,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.container.NalUnitUtil
 import java.io.Closeable
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val MAX_PACKET = 2 * 1024 * 1024
 
@@ -12,7 +13,9 @@ private const val MAX_PACKET = 2 * 1024 * 1024
  * supply samples. This adapter cannot establish a call or grant any rights.
  * Close on the same worker after the call returns, including cancellation. */
 internal class NativeRemoteVideo(
+    private val onRevoked: () -> Unit = {},
     private val onClosed: () -> Unit = {},
+    private val audio: (Long, ByteArray) -> Boolean = { _, _ -> false },
     private val open: (Format) -> Decoder,
 ) : Closeable {
     class Format(val width: Int, val height: Int, val profile: Int, val sps: ByteArray, val pps: ByteArray)
@@ -26,10 +29,11 @@ internal class NativeRemoteVideo(
     private var decoder: Decoder? = null
     private var lastPts = -1L
     private var closed = false
-    @Volatile private var revoked = false
+    private val stopped = AtomicBoolean()
+    private val revoked get() = stopped.get()
 
     // UI-thread revocation never waits for decoder output.
-    fun revoke() { revoked = true }
+    fun revoke() { if (stopped.compareAndSet(false, true)) onRevoked() }
 
     override fun close() {
         if (closed) return
@@ -48,6 +52,9 @@ internal class NativeRemoteVideo(
         format = null
         old?.close()
     }
+
+    fun renderAudio(ptsUs: Long, bytes: ByteArray): Boolean =
+        !closed && !revoked && audio(ptsUs, bytes)
 
     fun render(ptsUs: Long, sps: ByteArray, pps: ByteArray, avcc: ByteArray): Boolean {
         try {

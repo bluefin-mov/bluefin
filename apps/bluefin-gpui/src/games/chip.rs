@@ -200,6 +200,9 @@ impl Machine {
         self.clip = clip;
         self.vblank = vblank;
     }
+    pub(super) fn release_keys(&mut self) {
+        self.keys.fill(0);
+    }
     pub fn press(&mut self, key: u8) {
         if let Some(t) = self.keys.get_mut(key as usize) {
             self.pressed |= 1 << key;
@@ -627,6 +630,9 @@ impl PocketGame {
         Machine::new(bytes)
             .map(Self)
             .ok_or_else(|| "Invalid CHIP-8 file".into())
+    }
+    pub fn release(&mut self) {
+        self.0.release_keys();
     }
     pub fn step(&mut self, elapsed: f64, mask: u16) -> Vec<u8> {
         for i in 0..16 {

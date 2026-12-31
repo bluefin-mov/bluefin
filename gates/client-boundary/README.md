@@ -41,14 +41,14 @@ bounded CARGO_TARGET_DIR required for the check itself.
 
 ## Official native YouTube player exception
 
-The Apple client remains a SwiftUI and AVFoundation app. Its single reviewed
-web boundary is `apps/bluefin-apple/Sources/YouTubeVideo.swift`: an OS-provided
+The Apple client remains a SwiftUI and AVFoundation app. Its official YouTube
+player boundary is `apps/bluefin-apple/Sources/YouTubeVideo.swift`: an OS-provided
 WKWebView for YouTube's official visible player. This does not admit a web app
 shell or a general provider browser. Rust validates the exact video and fresh
 authenticated server eligibility before this component is created.
 
-The source gate rejects WebKit or JavaScript-runtime entry points in other
-Apple source files. In the named component it requires server admission, the
+The source gate rejects WebKit and JavaScript runtime entry points outside
+the official player. In that component it requires server admission, the
 actual installed bundle identity, the fixed official SDK/embed endpoints,
 visible provider controls, user-initiated playback and lifecycle suspension/
 disposal. Arbitrary URL loads, HTML/script loaders, extra JavaScript engines and
@@ -56,3 +56,17 @@ unreviewed HTTPS origins remain rejected. The exception has positive and
 negative regression tests; it does not suppress existing package or server
 connector checks. See `docs/YOUTUBE-PLAYER.md` for the provider boundary and
 qualification requirements.
+
+## Native Remote
+
+The native app shell and Remote use the same source checks as every other
+screen. Neither the old host filename nor the current Remote view admits
+a WebKit runtime. Personal Remote passkey approval uses a system
+authentication session. The optional legacy gateway opens externally on
+platforms that support it.
+
+The Apple and Android all-feature graphs include the exact local native
+Remote and Mac capture manifests. The gate checks the package names and
+canonical paths, rejects registry substitutions, and scans their source,
+the C boundary, the browser approval assets and the shared input decoder.
+The Universal client receives no additional dependencies through this rule.

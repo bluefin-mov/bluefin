@@ -4,16 +4,6 @@ use std::{env, error::Error, fs, path::Path, process::Command};
 const REVIEWED_NOQ_MANIFEST: &str =
     "apps/bluefin-apple/iroh-modern/vendor/noq-proto-1.7.0/Cargo.toml";
 const REVIEWED_IROH_MANIFEST: &str = "vendor/iroh-server-1.7.0/Cargo.toml";
-const APPLE_REMOTE: &[(&str, &str)] = &[
-    (
-        "bluefin-native-remote",
-        "apps/bluefin-apple/native-remote/Cargo.toml",
-    ),
-    (
-        "bluefin-remote-mac-capture",
-        "apps/bluefin-apple/tools/mac-capture/Cargo.toml",
-    ),
-];
 const LOCAL_MANIFESTS: &[&str] = &[
     REVIEWED_IROH_MANIFEST,
     "apps/bluefin-apple/rust/Cargo.toml",
@@ -29,6 +19,25 @@ const LOCAL_MANIFESTS: &[&str] = &[
     "vendor/rustls-provider-rustcrypto-pq/Cargo.toml",
     "apps/bluefin-android/rust/Cargo.toml",
     "apps/bluefin-universal/Cargo.toml",
+];
+// Only these two reviewed application libraries may supply native Remote.
+// Check the name and exact non-redirected path together, even on Android.
+const REMOTE_LIBS: &[(&str, &str)] = &[
+    (
+        "bluefin-native-remote",
+        "apps/bluefin-apple/native-remote/Cargo.toml",
+    ),
+    (
+        "bluefin-remote-mac-capture",
+        "apps/bluefin-apple/tools/mac-capture/Cargo.toml",
+    ),
+];
+const REMOTE_SOURCES: &[&str] = &[
+    "apps/bluefin-apple/native-remote/src",
+    "apps/bluefin-apple/native-remote/NativeRemote.h",
+    "apps/bluefin-apple/native-remote/approval",
+    "apps/bluefin-apple/tools/mac-capture/src",
+    "apps/bluefin-gpui/desktop/host/src/protocol.rs",
 ];
 const SHARED_SOURCE_ROOTS: &[&str] = &[
     "apps/bluefin-apple/rust/src",
@@ -52,10 +61,6 @@ const CLIENTS: &[Client] = &[
         sources: &[
             "apps/bluefin-apple/Sources",
             "apps/bluefin-apple/include",
-            "apps/bluefin-apple/native-remote/src",
-            "apps/bluefin-apple/native-remote/NativeRemote.h",
-            "apps/bluefin-apple/tools/mac-capture/src",
-            "apps/bluefin-gpui/desktop/host/src/protocol.rs",
         ],
     },
     Client {
@@ -260,10 +265,15 @@ fn check_sources(path: &Path) -> Result<usize, Box<dyn Error>> {
     Ok(1)
 }
 
-fn check_packages(
+#[cfg(test)]
+fn check_packages(repo: &Path, metadata: &serde_json::Value) -> Result<usize, Box<dyn Error>> {
+    check_client_packages(repo, metadata, "apple")
+}
+
+fn check_client_packages(
     repo: &Path,
-    client: &str,
     metadata: &serde_json::Value,
+    client: &str,
 ) -> Result<usize, Box<dyn Error>> {
     if !metadata["resolve"]["nodes"].is_array() {
         return Err("Cargo must return a resolved dependency graph".into());
@@ -285,14 +295,18 @@ fn check_packages(
         if name == "iroh" && !package["source"].is_null() {
             return Err("Native clients must select the reviewed local Iroh source".into());
         }
-        if let Some((_, path)) = APPLE_REMOTE.iter().find(|(package, _)| *package == name) {
-            let expected = repo.join(path);
-            if client != "apple"
+        if let Some((_, relative)) = REMOTE_LIBS.iter().find(|(expected, _)| *expected == name) {
+            let path = Path::new(
+                package["manifest_path"]
+                    .as_str()
+                    .ok_or("Manifest missing")?,
+            );
+            if !matches!(client, "apple" | "android")
                 || !package["source"].is_null()
-                || expected.canonicalize()? != expected
-                || package["manifest_path"].as_str().map(Path::new) != Some(expected.as_path())
+                || path != repo.join(relative)
+                || path.canonicalize()? != path
             {
-                return Err("Native Remote must use the reviewed local Apple source".into());
+                return Err("Unreviewed native Remote dependency".into());
             }
             continue;
         }
@@ -354,9 +368,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
         }
         let packages =
-            check_packages(&repo, client.name, &serde_json::from_slice(&output.stdout)?)?;
+            check_client_packages(&repo, &serde_json::from_slice(&output.stdout)?, client.name)?;
+        let remote = match client.name {
+            "apple" | "android" => REMOTE_SOURCES,
+            _ => &[],
+        };
         let mut sources = 0;
-        for root in SHARED_SOURCE_ROOTS.iter().chain(client.sources) {
+        for root in SHARED_SOURCE_ROOTS
+            .iter()
+            .chain(client.sources)
+            .chain(remote)
+        {
             let path = repo.join(root);
             sources += check_sources(&path).map_err(|error| {
                 format!("Cannot inspect native source {}: {error}", path.display())
@@ -379,6 +401,47 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn retired_web_surfaces_cannot_reintroduce_a_browser() {
+        for path in [
+            "apps/bluefin-apple/Sources/NativeHost.swift",
+            "apps/bluefin-apple/Sources/GPUIWebHost.swift",
+            "apps/bluefin-apple/Sources/RemoteView.swift",
+        ] {
+            assert!(check_apple_web_source(path, "import SwiftUI").is_ok());
+            for marker in NATIVE_WEB_MARKERS {
+                assert!(check_apple_web_source(path, marker).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn native_remote_is_local_reviewed_and_scanned() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        for (name, relative) in REMOTE_LIBS {
+            let mut g = json!({"resolve":{"nodes":[]}, "packages":[{
+                "name":name, "source":null, "manifest_path":repo.join(relative)
+            }]});
+            for client in ["apple", "android"] {
+                assert_eq!(check_client_packages(&repo, &g, client).unwrap(), 1);
+            }
+            assert!(check_client_packages(&repo, &g, "universal").is_err());
+            g["packages"][0]["source"] = json!("registry+https://example.invalid");
+            assert!(check_packages(&repo, &g).is_err());
+            g["packages"][0]["source"] = json!(null);
+            g["packages"][0]["manifest_path"] = json!(repo.join("crates/ferrofin-api/Cargo.toml"));
+            assert!(check_packages(&repo, &g).is_err());
+        }
+        for source in REMOTE_SOURCES {
+            assert!(check_sources(&repo.join(source)).unwrap() > 0);
+        }
+    }
+
+    #[test]
     fn direct_service_calls_and_renamed_local_dependencies_are_rejected() {
         for text in ["JellyseerrClient", "Seerr", "X-Api-Key", "/api/v1/request"] {
             assert!(check_text(text).is_err(), "{text}");
@@ -394,31 +457,31 @@ mod tests {
             "name":"innocent-name", "source":null,
             "manifest_path":repo.join("crates/ferrofin-api/Cargo.toml")
         }]});
-        assert!(check_packages(repo, "apple", &graph).is_err());
+        assert!(check_packages(repo, &graph).is_err());
     }
 
     #[test]
-    fn native_remote_is_limited_to_exact_local_apple_packages() {
+    fn android_remote_rejects_registry_or_redirected_packages() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(2)
             .unwrap()
             .canonicalize()
             .unwrap();
-        for (name, path) in APPLE_REMOTE {
+        for (name, path) in REMOTE_LIBS {
             let mut graph = json!({"resolve":{"nodes":[]}, "packages":[{
                 "name": name, "source": null, "manifest_path": repo.join(path)
             }]});
-            assert_eq!(check_packages(&repo, "apple", &graph).unwrap(), 1);
-            for client in ["universal", "android"] {
-                assert!(check_packages(&repo, client, &graph).is_err());
+            assert_eq!(check_client_packages(&repo, &graph, "android").unwrap(), 1);
+            for client in ["universal", "desktop"] {
+                assert!(check_client_packages(&repo, &graph, client).is_err());
             }
             graph["packages"][0]["source"] = json!("registry+https://example.invalid");
-            assert!(check_packages(&repo, "apple", &graph).is_err());
+            assert!(check_client_packages(&repo, &graph, "android").is_err());
             graph["packages"][0]["source"] = json!(null);
             graph["packages"][0]["manifest_path"] =
                 json!(repo.join("crates/ferrofin-api/Cargo.toml"));
-            assert!(check_packages(&repo, "apple", &graph).is_err());
+            assert!(check_client_packages(&repo, &graph, "android").is_err());
         }
     }
 
@@ -432,7 +495,7 @@ mod tests {
             "name":"noq-proto", "source":null,
             "manifest_path":repo.join("apps/bluefin-apple/iroh-modern/vendor/noq-proto-1.7.0/Cargo.toml")
         }]});
-        assert_eq!(check_packages(repo, "apple", &graph).unwrap(), 1);
+        assert_eq!(check_packages(repo, &graph).unwrap(), 1);
     }
 
     #[test]
@@ -445,16 +508,16 @@ mod tests {
             "name":"iroh", "source":null,
             "manifest_path":repo.join(REVIEWED_IROH_MANIFEST)
         }]});
-        assert_eq!(check_packages(repo, "apple", &reviewed).unwrap(), 1);
+        assert_eq!(check_packages(repo, &reviewed).unwrap(), 1);
         let registry = json!({"resolve":{"nodes":[]}, "packages":[{
             "name":"iroh", "source":"registry+https://github.com/rust-lang/crates.io-index"
         }]});
-        assert!(check_packages(repo, "apple", &registry).is_err());
+        assert!(check_packages(repo, &registry).is_err());
         let alternate = json!({"resolve":{"nodes":[]}, "packages":[{
             "name":"iroh", "source":null,
             "manifest_path":repo.join("apps/bluefin-apple/rust/Cargo.toml")
         }]});
-        assert!(check_packages(repo, "apple", &alternate).is_err());
+        assert!(check_packages(repo, &alternate).is_err());
     }
 
     #[test]
@@ -466,12 +529,12 @@ mod tests {
         let registry = json!({"resolve":{"nodes":[]}, "packages":[{
             "name":"noq-proto", "source":"registry+https://github.com/rust-lang/crates.io-index"
         }]});
-        assert!(check_packages(repo, "apple", &registry).is_err());
+        assert!(check_packages(repo, &registry).is_err());
         let alternate = json!({"resolve":{"nodes":[]}, "packages":[{
             "name":"noq-proto", "source":null,
             "manifest_path":repo.join("apps/bluefin-apple/rust/Cargo.toml")
         }]});
-        assert!(check_packages(repo, "apple", &alternate).is_err());
+        assert!(check_packages(repo, &alternate).is_err());
     }
 
     #[test]
@@ -497,7 +560,7 @@ mod tests {
         })
         .collect();
         let graph = json!({"resolve":{"nodes":[]}, "packages":packages});
-        assert_eq!(check_packages(repo, "apple", &graph).unwrap(), 4);
+        assert_eq!(check_packages(repo, &graph).unwrap(), 4);
     }
 
     #[test]
@@ -516,7 +579,7 @@ mod tests {
                 "name":name, "source":null,
                 "manifest_path":repo.join("crates/ferrofin-api/Cargo.toml")
             }]});
-            assert!(check_packages(repo, "apple", &graph).is_err(), "{name}");
+            assert!(check_packages(repo, &graph).is_err(), "{name}");
         }
     }
 
@@ -606,7 +669,7 @@ mod tests {
                  "manifest_path": repo.join("crates/bluefin-catalog/Cargo.toml")}
             ]
         });
-        assert_eq!(check_packages(repo, "apple", &graph).unwrap(), 2);
+        assert_eq!(check_packages(repo, &graph).unwrap(), 2);
         graph["resolve"]["nodes"][1]["features"] = json!(["http", "hosted"]);
         graph["resolve"]["nodes"][1]["deps"] = json!([{
             "name": "innocent_alias", "pkg": "hosted",
@@ -622,7 +685,7 @@ mod tests {
             "id": "hosted", "name": "innocent-alias", "source": null,
             "manifest_path": repo.join("crates/bluefin-discovery/Cargo.toml")
         }));
-        let error = check_packages(repo, "apple", &graph).unwrap_err();
+        let error = check_packages(repo, &graph).unwrap_err();
         assert!(
             error.to_string().contains("Unapproved local dependency"),
             "{error}"
@@ -634,8 +697,8 @@ mod tests {
         let graph = json!({"resolve":{"nodes":[]}, "packages":[{
             "name":"seerr-sdk", "source":"registry+https://example.com"
         }]});
-        assert!(check_packages(Path::new("."), "apple", &graph).is_err());
-        assert!(check_packages(Path::new("."), "apple", &json!({"packages":[]})).is_err());
+        assert!(check_packages(Path::new("."), &graph).is_err());
+        assert!(check_packages(Path::new("."), &json!({"packages":[]})).is_err());
     }
     #[test]
     fn only_the_official_youtube_component_can_host_the_native_web_player() {

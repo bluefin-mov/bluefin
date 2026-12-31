@@ -1,5 +1,6 @@
 """Verify private, commit-specific Connect evidence before any release job."""
 import base64
+from collections import Counter
 import gzip
 import hashlib
 import json
@@ -118,9 +119,28 @@ def summarize(logs):
             and ignored > 0, "Unreviewed or missing Rust test exclusion")
     require([name for name, tag, _ in reviewed if tag == "Measure"] == [ROOM],
             "Unexpected benchmark inventory")
-    counts = {step: len(re.findall(r"^Rejected fault in ", logs[step + "-proof"], re.M))
-              for step in ("connect", "remote", "screen")}
-    return counts, len(rows), sum(tag == "Block" for _, tag, _ in reviewed)
+    return mutation_counts(logs), len(rows), sum(tag == "Block" for _, tag, _ in reviewed)
+
+
+# Keep these counts independent of the producer. A newly added, omitted or
+# relocated obligation must be reviewed even when the grand total is unchanged.
+MUTATIONS = {
+    "connect": {"resource_grant.rs": 19, "trust.rs": 5, "Connect.tla": 4, "Membership.tla": 4, "Receiver.tla": 7},
+    "remote": {"lib.rs": 6, "permissions.rs": 12, "lifetime.rs": 1},
+    "screen": {"lib.rs": 36, "linked_screen.rs": 9, "protocol.rs": 7},
+}
+
+
+def mutation_counts(logs):
+    counts = {}
+    for step, reviewed in MUTATIONS.items():
+        # Some mutated expressions are multiline. Count only their headers.
+        output = logs.get(step + "-proof", "")
+        headers = [line for line in output.splitlines() if line.startswith("Rejected fault in ")]
+        sources = Counter(line.split(" ", 4)[3] for line in headers)
+        require(sources == reviewed, "Proof mutation inventory changed for " + step)
+        counts[step] = len(headers)
+    return counts
 
 
 def require_qualification(checklist, blockers):
@@ -164,7 +184,7 @@ def check(commit):
             print("Verified all 256 game loopback acknowledgements", file=sys.stderr)
         if name == "bluefin-connect":
             counts, ignored, blockers = inventory(receipt, digests[-1])
-            require(counts == dict(connect=39, remote=19, screen=42), "Proof mutation totals changed")
+            require(counts == dict(connect=39, remote=19, screen=52), "Proof mutation totals changed")
             print(f"Signed mutation counts {counts}, total {sum(counts.values())}", file=sys.stderr)
             print(f"Reviewed {ignored} ignored tests, {blockers} open qualification blockers", file=sys.stderr)
     require(command("git", "rev-parse", "HEAD") == commit and not command("git", "status", "--porcelain"),

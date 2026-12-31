@@ -180,8 +180,35 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
     private val nearbyRevision = MutableStateFlow(0L)
     val nearbyChanges: StateFlow<Long> get() = nearbyRevision
 
+    private var remote: NativeRemoteLink? = null
+
+    suspend fun remoteTargets(): List<NativeRemoteTarget> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val snapshot = ledger.load()
+            val profile = snapshot.profile ?: return@withLock emptyList()
+            profile.peers.filter { profile.remoteRoute(it) != null }.map { NativeRemoteTarget(it, snapshot.revision) }
+        }
+    }
+
+    // Re-read the exact journal after the system prompt. Never hold the
+    // coordinator mutex during network or decoder work, even while connecting.
+    suspend fun withRemoteLink(target: NativeRemoteTarget, stop: () -> Unit,
+        view: (NativeRemoteLink) -> Boolean): Boolean = withContext(Dispatchers.IO) {
+        val link = mutex.withLock {
+            check(remote == null)
+            NativeRemoteLink.acquire(ledger.load(), target, stop).also { remote = it }
+        }
+        try {
+            currentCoroutineContext().ensureActive()
+            view(link)
+        } finally {
+            withContext(NonCancellable) { mutex.withLock { if (remote === link) remote = null } }
+        }
+    }
+
     private fun profile() = checkNotNull(record.profile) { "No device identity is saved." }
     private fun save(next: DeviceLinkProfile) {
+        remote?.takeUnless { it.current(next) }?.let { remote = null; it.stop() }
         record = ledger.save(record, next)
         nearbyRevision.value = record.revision
         if (next.incoming != null || next.outgoing != null) savedWork()
@@ -514,6 +541,7 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
     suspend fun forget(peer: DeviceLinkPeer): DeviceLinkView = owned {
         val current = profile()
         check(current.outgoing == null && current.incoming == null) { "Finish the pending connection before removing a device." }
+        remote?.takeIf { it.connects(peer) }?.let { remote = null; it.stop() }
         removeLibraryHandoffs(peer)
         music?.forget(current.seed, peer) // Fence this peer's grants/readers before removing its protected identity.
         protocols?.forget(current.seed, peer)

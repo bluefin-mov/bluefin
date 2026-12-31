@@ -17,6 +17,8 @@ import prove
 POLICY = "apps/bluefin-universal/src/remote/permissions.rs"
 FORMAT = ["rustfmt", "--edition", "2024"]
 SUITES = ("remote", "screen")
+BENCHMARK = "apps/bluefin-apple/native-remote/qa/benchmark"
+MEASUREMENT_TESTS = ("test_capture.py", "test_benchmark.py", "test_stream.py")
 
 
 def require(ok, reason):
@@ -66,6 +68,9 @@ def workflow(out):
     py = [sys.executable, "-I", "-B"]
     steps = [
         step("format", FORMAT + ["--check", POLICY]),
+        step("browser-grants", ["node", "apps/bluefin-apple/native-remote/qa/browser.mjs"]),
+        step("measurements", py + ["-m", "unittest", "discover", "-s", BENCHMARK,
+                                   "-p", "test_*.py", "-v"]),
         step("compiler", ["rustc", "--version"]),
         step("ownership", py + ["-m", "unittest", "discover", "-s", "gates/tests",
                                 "-p", "test_remote_ownership.py", "-v"]),
@@ -156,6 +161,8 @@ def verify_proofs(root, folder):
 def validate(forge, root, out, files, fix):
     # unittest discovery exits successfully when a matching file is absent.
     require((root / "gates/tests/test_remote_ownership.py").is_file(), "Missing ownership probes")
+    for name in MEASUREMENT_TESTS:
+        require((root / BENCHMARK / name).is_file(), "Missing measurement tests")
     for number in (1, 2):
         folder = out / f"attempt-{number}"
         failure = attempt(forge, root, folder)

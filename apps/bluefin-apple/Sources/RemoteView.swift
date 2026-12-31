@@ -195,9 +195,13 @@ struct RemoteView: View {
             Text(verbatim: PersonalRemote.url.absoluteString).font(.headline)
             #endif
             #if BLUEFIN_NATIVE_REMOTE && os(iOS)
+            #if BLUEFIN_BROWSER_REMOTE
+            NativeRemoteDevices()
+            #else
             if Bundle.main.object(forInfoDictionaryKey: "BluefinPasskeyRelyingPartyID") as? String == "bluefin.mov" {
                 NativeRemoteDevices()
             }
+            #endif
             #endif
             #if BLUEFIN_NATIVE_REMOTE && os(iOS)
             DisclosureGroup("Browser and gateway options") {

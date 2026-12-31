@@ -367,6 +367,36 @@ impl Courier {
         }
     }
 }
+#[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
+impl Courier {
+    pub(super) fn paint_pocket(&self, screen: &mut super::pocket::Screen) {
+        let route = &ROUTES[self.stage];
+        let x = |v: f32| (v / 5.) as usize;
+        let y = |v: f32| (v / 6.) as usize;
+        for &(left, top, width, height) in route.rocks {
+            screen.rect(x(left), y(top), x(width), y(height).max(1));
+        }
+        for (i, &(a, b)) in route.gusts.iter().enumerate() {
+            if self.taken & (1 << i) == 0 {
+                screen.rect(x(a), y(b), 1, 1);
+            }
+        }
+        for i in 0..route.drones.len() {
+            let (a, b) = self.drone(i);
+            screen.rect(x(a) - 1, y(b), 3, 1);
+            screen.rect(x(a), y(b) - 1, 1, 3);
+        }
+        let (a, b) = route.light;
+        screen.rect(x(a), y(b) - 2, 1, 5);
+        screen.rect(x(a), y(b) - 2, 3, 1);
+        screen.rect(x(self.x - R), y(self.y - R), 2, 2);
+        if self.clear {
+            screen.rect(29, 2, 7, 1);
+            screen.rect(32, 0, 1, 5);
+        }
+    }
+}
+
 // Scene geometry lives in a single GPUI canvas. No textures or per-tile views.
 use super::*;
 impl Courier {

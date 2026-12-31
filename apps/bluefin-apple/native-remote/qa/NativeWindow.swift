@@ -116,6 +116,11 @@ struct NativeWindow {
         let viewer = NativeRemoteVideo(ready: { path, delay in
             print("viewer_relayed=\(path) handshake_us=\(delay)")
         }, present: {pixel,pts in sink.receive(pixel,pts)})
+        let selectedScreen = panel.screen ?? NSScreen.main
+        let displayID = (selectedScreen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+        let mode = displayID.flatMap(CGDisplayCopyDisplayMode)
+        print("source_mode_hz=\(mode?.refreshRate ?? 0) source_mode_width=\(mode?.pixelWidth ?? 0) source_mode_height=\(mode?.pixelHeight ?? 0)")
+        print("screen_max_hz=\(selectedScreen?.maximumFramesPerSecond ?? 0) visibility_requested=\(visible) source_on_screen=\(source.isOnScreen)")
         let capture = NativeRemoteCapture(call:sender,fps:120)
         let jobs = DispatchGroup()
         defer {sender.stop();viewer.stop()}
@@ -146,6 +151,7 @@ struct NativeWindow {
         try await Task.sleep(for: .seconds(2))
         let startUpdates = updatesIssued
         let initial = capture.totals()
+        let firstCadence = capture.cadence()
         let before = sink.lock.withLock {sink.outputs}
         let started = DispatchTime.now()
         try await Task.sleep(for: .seconds(seconds))
@@ -153,6 +159,7 @@ struct NativeWindow {
         let requestedUpdates = updatesIssued - startUpdates
         let wasVisible = panel.occlusionState.contains(.visible)
         let final = capture.totals()
+        let cadence = capture.cadence()
         let after = sink.lock.withLock {sink.outputs}
         await capture.stop()
         viewer.stop()
@@ -161,8 +168,11 @@ struct NativeWindow {
         }
         let totals = capture.totals()
         let hz = panel.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 0
-        print("local=\(local) visible=\(visible) on_screen=\(source.isOnScreen) panel_visible=\(panel.occlusionState.contains(.visible))")
+        print("local=\(local) visible=\(visible) on_screen=\(source.isOnScreen) panel_visible=\(wasVisible)")
         print("redraw_hz=\(Double(requestedUpdates)/time) high_refresh_eligible=\(visible && wasVisible && hz >= 120)")
+        let captured = final.complete - initial.complete
+        print("callbacks=\(cadence.callbacks-firstCadence.callbacks) idle=\(cadence.idle-firstCadence.idle) blank=\(cadence.blank-firstCadence.blank) source_gap=\(cadence.sourceGaps-firstCadence.sourceGaps) callback_gap=\(cadence.callbackGaps-firstCadence.callbackGaps)")
+        print("encode_submit_mean_us=\(captured == 0 ? 0 : (cadence.encodeUs-firstCadence.encodeUs)/captured) encode_submit_max_us=\(cadence.encodeMaxUs)")
         print("capture_hz=\(Double(final.complete - initial.complete) / time) measured_skip=\(final.skipped - initial.skipped) measured_submit=\(final.submitted - initial.submitted)")
         print("complete=\(totals.complete) submitted=\(totals.submitted) skipped=\(totals.skipped) screen_max_hz=\(hz)")
         let ages = Array(sink.ages[before..<after])

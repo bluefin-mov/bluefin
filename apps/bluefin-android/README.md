@@ -25,26 +25,41 @@ Back returns without relaunching. With no compatible default browser, verify
 that the menu offers recovery and **Done** remains reachable. On a TV without
 passkey support, open the same link on a phone or computer using your passkey.
 
-### Native video receiver (integration pending)
+### View a linked screen in Bluefin
 
-Android has a view-only rendering adapter for the native AVC stream. It has
-no connection action. The app still needs an owner-passkey-bound personal
-session and a JNI bridge to the protected Rust viewer. A library login,
-gateway approval or return from the browser cannot start this decoder.
+Build the JNI library with the matching Android sources. The native action
+requires Android 9 or later and `-PbluefinPasskeyRelyingPartyId=bluefin.mov`.
+For distribution, verify the signed app's Digital Asset Links association
+with that domain and a Credential Manager provider that returns the WebAuthn
+PRF extension. Builds without that relying party retain the browser option.
 
-The intended consumer binds a visible, focused `NativeRemoteSurface` on the UI
-thread and closes the returned `NativeRemoteVideo` on the serial call worker.
-Its `render` method takes the Rust render callback's microsecond timestamp,
-SPS, PPS and four-byte-length AVCC picture. Absent parameter sets use empty
-arrays. It checks dimensions with Media3, reuses playback's hardware decoder
-selection policy and writes Annex B into MediaCodec's input buffer. Only a
-matching frame-rendered callback can return success. Loss of visibility,
-focus or surface invalidates the binding. The eventual call owner must also
-stop the transport on revocation and close the receiver on every exit.
+Link both devices through Bluefin Connect, resume device connections and
+start screen sharing on the host for this Android device. Open **Remote →
+View a linked screen in Bluefin**, select the linked computer and verify the
+same personal passkey used on the host. If the Mac chose to restore this
+share, turn on **Connect to a saved Mac share** before selecting the Mac.
+The viewer derives a verifier specific to this pair of devices and never
+falls back to the regular proof. This Android viewer receives video
+only. It offers no control or audio. Disconnect, leaving the viewer, losing
+focus or the secure surface, pausing Connect or forgetting the peer stops
+the call. Reconnecting requires a new selection and passkey assertion.
 
-`NativeRemoteVideoTest` exercises the parser, conversion, reconfiguration
-and receipt rules with a JVM decoder double. Device decoding, presentation
-timing, lifecycle transitions and end-to-end sessions remain unqualified.
+The non-exported viewer runs in the main app process. The isolated browser
+menu passes no identity, URL or credentials. The viewer checks a fresh
+challenge, the installed app signing origin, the relying party and user
+verification before deriving the same scoped proof as the web vault. It
+rechecks the protected journal revision and confirmed peer route after the
+prompt. A missing PRF, provisional route, library session or gateway approval
+cannot start a call. The shared Rust viewer verifies both peers and delivers
+AVC directly to the secure MediaCodec surface. Frame credit follows the
+matching frame-rendered callback. No proof is saved for a later call.
+
+Host tests cover the shared derivation vector, rejection cases, journal
+changes, cancellation and frame handling. On a matched signed package verify
+the actual passkey prompt, first picture, disconnect, revocation during
+connection and playback, foreground loss and fresh reconnect. Check a
+different personal credential fails. Device decoding, timing and end-to-end
+operation require separate qualification.
 
 ### Optional Moonlight Web gateway
 
@@ -449,3 +464,37 @@ Media3 retains its native HLS adaptation and decoder fallback. A stalled direct 
 or a recoverable decoder/audio-route failure can request one measured-bandwidth compatibility
 stream, retaining the selected source, tracks and absolute resume position. Authentication,
 permission and DRM errors never trigger this retry. Capability reads run off the UI thread.
+
+### Native Remote control and computer sound
+
+The native screen picker offers separate **Request keyboard and mouse** and
+**Request computer sound** choices. Both start off. The Mac host must grant each
+service. The shared Rust Remote engine intersects those grants with the viewer's
+request, and accepts control only after decoding a picture. Library access does
+not grant either service. The previous view-only JNI entry remains available.
+
+Tap and drag on the displayed screen sends a left-button pointer gesture.
+A physical keyboard uses the shared bounded USB key subset. Physical mice can
+move, scroll and send primary, secondary and middle buttons. Escape is delivered
+to the remote application. Use **Disconnect** to end the session. Losing focus,
+visibility, the surface or the linked-device permission ends the call and
+releases its held input. A rejected or full native input queue revokes the call
+instead of losing a key-release edge. No arbitrary duration limit is imposed.
+
+Enable **Use gamepad as keyboard** together with keyboard and mouse control.
+The Mac receives the same key events as it does from the Apple viewer. D-pad
+and left stick map to arrows, A to Space, B to Escape, X and Y to those keys,
+L1 and R1 to Q and E, and Start to Return. Center the stick once after joining
+or refocusing. Releasing or unplugging one controller leaves keys held by
+other controllers and keyboards pressed. All controllers share one keyboard.
+This option sends discrete key events. Native analog precision, separate
+player seats, triggers and rumble still require a game protocol.
+
+Requested computer sound uses host-approved, 48 kHz stereo PCM. Playback has a
+bounded submission queue and uses nonblocking AudioTrack writes. A slow decoder
+or output device cannot make the worker wait for a full audio buffer. Timestamp
+replay and malformed packets are rejected, and long gaps flush queued sound.
+The viewer requests no microphone permission. It closes audio with the call.
+Output timing, audible synchronization, hardware decoder behavior, touch/mouse
+mapping, actual Bluetooth keyboards and controller hardware require physical
+qualification. Virtual keyboard support and microphone transmission remain open.

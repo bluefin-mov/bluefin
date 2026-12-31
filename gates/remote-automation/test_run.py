@@ -36,6 +36,10 @@ class LocalGate(unittest.TestCase):
         self.ownership = self.root / "gates/tests/test_remote_ownership.py"
         self.ownership.parent.mkdir()
         self.ownership.touch()
+        folder = self.root / gate.BENCHMARK
+        folder.mkdir(parents=True)
+        for name in gate.MEASUREMENT_TESTS:
+            (folder / name).touch()
 
     def success(self, forge, root, out):
         out.mkdir()
@@ -57,6 +61,16 @@ class LocalGate(unittest.TestCase):
         self.ownership.unlink()
         with self.assertRaisesRegex(ValueError, "Missing ownership"):
             self.validate()
+
+    def test_missing_measurement_suites_fail_before_discovery(self):
+        steps = {step["id"]: step for step in gate.workflow(self.out)["steps"]}
+        self.assertIn(gate.BENCHMARK, steps["measurements"]["argv"])
+        for name in gate.MEASUREMENT_TESTS:
+            path = self.root / gate.BENCHMARK / name
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, "Missing measurement tests"):
+                self.validate()
+            path.touch()
 
     def test_complete_and_incomplete_proofs(self):
         with patch.object(gate, "attempt", self.success):

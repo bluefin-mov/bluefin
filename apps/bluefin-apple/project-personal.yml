@@ -6,12 +6,26 @@ include:
 name: BluefinPersonal
 settings:
   base:
+    BLUEFIN_PERSONAL_IOS_BUNDLE: mov.bluefin.app
     SWIFT_ACTIVE_COMPILATION_CONDITIONS:REPLACE: ["$(inherited)"]
 targets:
   Bluefin:
     settings:
       base:
         CODE_SIGN_ENTITLEMENTS: PersonalTeam.entitlements
+        PRODUCT_BUNDLE_IDENTIFIER: "$(BLUEFIN_PERSONAL_IOS_BUNDLE)"
+  BluefinWidgets:
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(BLUEFIN_PERSONAL_IOS_BUNDLE).widgets"
+  BluefinWatch:
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(BLUEFIN_PERSONAL_IOS_BUNDLE).watch"
+    info:
+      path: Watch-Personal-Info.plist
+      properties:
+        WKCompanionAppBundleIdentifier: "$(BLUEFIN_PERSONAL_IOS_BUNDLE)"
   BluefinTV:
     dependencies:REPLACE:
       - package: AetherEngine

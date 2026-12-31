@@ -51,6 +51,20 @@ mod tests {
     use super::valid_rp_id;
 
     #[test]
+    fn pins_are_canonical_and_nonzero() {
+        assert!(super::valid_owner_key(&"3a".repeat(32)));
+        for bad in [
+            "0".repeat(64),
+            "f".repeat(63),
+            "F".repeat(64),
+            "z".repeat(64),
+            "f".repeat(65),
+        ] {
+            assert!(!super::valid_owner_key(&bad));
+        }
+    }
+
+    #[test]
     fn validates_distribution_domain_without_accepting_build_or_url_injection() {
         assert!(valid_rp_id("accounts.example"));
         assert!(valid_rp_id("passkeys-2.example.org"));
@@ -76,14 +90,74 @@ mod tests {
     }
 }
 
+// Interactive browser builds are explicit. Never retry a failed native assertion
+// with a web login, or promote an unprovisioned profile to distribution.
+pub fn browser_config() -> Result<Option<(String, String)>, Box<dyn Error>> {
+    if env::var_os("BLUEFIN_REMOTE_BROWSER_DOMAIN").is_none()
+        && env::var_os("BLUEFIN_REMOTE_OWNER_KEY").is_none()
+    {
+        return Ok(None);
+    }
+    let domain = env::var("BLUEFIN_REMOTE_BROWSER_DOMAIN")?;
+    let key = env::var("BLUEFIN_REMOTE_OWNER_KEY")?;
+    if !valid_rp_id(&domain)
+        || !valid_owner_key(&key)
+        || env::var("BLUEFIN_APP_PROFILE").as_deref() != Ok("personal")
+        || env::var("BLUEFIN_NATIVE_REMOTE").as_deref() != Ok("1")
+        || env::var_os("BLUEFIN_PASSKEY_RP_ID").is_some()
+    {
+        return Err(
+            "Use the personal Remote profile with its HTTPS domain and public owner key only"
+                .into(),
+        );
+    }
+    Ok(Some((domain, key)))
+}
+fn valid_owner_key(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
+        && value.bytes().any(|v| v != b'0')
+}
+pub fn configure_remote(
+    command: &mut std::process::Command,
+    mac: bool,
+) -> Result<(), Box<dyn Error>> {
+    if let Some((domain, key)) = browser_config()? {
+        if !mac && let Some(value) = env::var_os("BLUEFIN_REMOTE_IOS_BUNDLE") {
+            let bundle = value.into_string().map_err(|_| "Invalid personal bundle")?;
+            if !valid_rp_id(&bundle) || bundle == "mov.bluefin.app.mac" {
+                return Err("Use the exact lowercase personal iOS bundle identifier".into());
+            }
+            command.arg(format!("BLUEFIN_PERSONAL_IOS_BUNDLE={bundle}"));
+        }
+        command.arg(format!("BLUEFIN_REMOTE_BROWSER_DOMAIN={domain}"))
+            .arg(format!("BLUEFIN_REMOTE_OWNER_KEY={key}"))
+            .arg("BLUEFIN_REMOTE_DOMAIN=")
+            .arg("SWIFT_ACTIVE_COMPILATION_CONDITIONS=")
+            .arg("OTHER_SWIFT_FLAGS=$(inherited) -DBLUEFIN_NATIVE_REMOTE -DBLUEFIN_BROWSER_REMOTE -Xcc -DBLUEFIN_NATIVE_REMOTE=1")
+            .arg(if mac {"BLUEFIN_MAC_ENTITLEMENTS=Mac/BrowserRemote.entitlements"} else {"BLUEFIN_IOS_ENTITLEMENTS=PersonalTeam.entitlements"});
+    } else {
+        if from_env(true)?.as_deref() != Some("bluefin.mov") {
+            return Err("Native Remote requires the matching bluefin.mov passkey identity".into());
+        }
+        command.args(["BLUEFIN_REMOTE_DOMAIN=bluefin.mov", "BLUEFIN_REMOTE_OWNER_KEY=", "BLUEFIN_REMOTE_BROWSER_DOMAIN=",
+            "OTHER_SWIFT_FLAGS=$(inherited) -DBLUEFIN_NATIVE_REMOTE -Xcc -DBLUEFIN_NATIVE_REMOTE=1"])
+            .arg(if mac {"BLUEFIN_MAC_ENTITLEMENTS=Mac/BluefinRemote.entitlements"}else{"BLUEFIN_IOS_ENTITLEMENTS=BluefinRemote.entitlements"});
+    }
+    Ok(())
+}
+
 /// Signing a development pair is separate from distribution and from simulator builds.
 pub fn configure_remote_signing(command: &mut std::process::Command) -> Result<(), Box<dyn Error>> {
     if env::var("BLUEFIN_NATIVE_REMOTE").as_deref() != Ok("1")
-        || from_env(true)?.as_deref() != Some("bluefin.mov")
-        || !matches!(
-            env::var("BLUEFIN_APP_PROFILE").as_deref(),
-            Err(env::VarError::NotPresent) | Ok("provisioned")
-        )
+        || (browser_config()?.is_none()
+            && (from_env(true)?.as_deref() != Some("bluefin.mov")
+                || !matches!(
+                    env::var("BLUEFIN_APP_PROFILE").as_deref(),
+                    Err(env::VarError::NotPresent) | Ok("provisioned")
+                )))
     {
         return Err(
             "Signed Remote builds require the provisioned native Remote configuration".into(),

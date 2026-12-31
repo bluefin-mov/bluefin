@@ -4,6 +4,8 @@ use super::*;
 use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, TouchDragEvent, TouchPhase};
 mod beacon;
 mod model;
+#[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
+mod pocket;
 use model::{Breaker, Catcher, Trail};
 
 enum Game {
@@ -48,7 +50,7 @@ impl Arcade {
             Game::Catch(c) => c.active,
         }
     }
-    pub(super) fn key(&mut self, key: &str, _cursor: &mut usize) {
+    pub(super) fn key(&mut self, key: &str) {
         let enter = matches!(key, "enter" | "space");
         match &mut self.game {
             Game::Sprint(d) => d.key(key),

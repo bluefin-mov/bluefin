@@ -8,9 +8,88 @@ type Decode =
     extern "C" fn(*mut c_void, i64, *const u8, usize, *const u8, usize, *const u8, usize) -> bool;
 type Bound = extern "C" fn(*mut c_void, *const u8, usize);
 
+// Standalone hosts and viewers can use the same installation concurrently.
+// Connect owns one endpoint per installation and rejects leases from a
+// different executor. Only the executor is shared; each call still owns its
+// authorization, queues, callbacks and cancellation. App builds continue to
+// use the account executor, including its active Connect leases.
+#[cfg(not(feature = "apple-core"))]
+fn standalone_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("bluefin-remote-io")
+                .enable_all()
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_native_call() -> *mut Arc<Call> {
     Box::into_raw(Box::default())
+}
+
+/// Zero means the prior attempt cannot be resumed automatically.
+#[unsafe(no_mangle)]
+pub extern "C" fn bf_native_retry_ms(
+    attempts: u8,
+    picture: bool,
+    same: bool,
+    clean: bool,
+    cancelled: bool,
+) -> u32 {
+    mesh_connect::native::rooms::native_avc::retry_delay_ms(
+        attempts, picture, same, clean, cancelled,
+    )
+    .unwrap_or(0)
+}
+
+/// # Safety
+/// The two 32-byte inputs and route must remain readable. The separate
+/// 32-byte output must be writable and exclusive for the entire call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_saved_key(
+    seed: *const [u8; 32],
+    key: *const [u8; 32],
+    route: *const u8,
+    len: usize,
+    hosting: bool,
+    result: *mut [u8; 32],
+) -> bool {
+    if result.is_null() {
+        return false;
+    }
+    unsafe {
+        result.write([0; 32]);
+    }
+    if seed.is_null() || key.is_null() || route.is_null() || !(1..=8192).contains(&len) {
+        return false;
+    }
+    catch_unwind(|| {
+        let (seed, key, bytes) = unsafe { (&*seed, &*key, slice::from_raw_parts(route, len)) };
+        let Ok(route) = serde_json::from_slice::<PeerRoute>(bytes) else {
+            return false;
+        };
+        if route.validate().is_err() {
+            return false;
+        }
+        let Ok(scoped) = DeviceIdentity::from_seed(*seed)
+            .and_then(|device| Owner::new(device, Zeroizing::new(*key)))
+            .and_then(|owner| owner.saved_share_key(route.peer, hosting))
+        else {
+            return false;
+        };
+        unsafe {
+            result.write(*scoped);
+        }
+        true
+    })
+    .unwrap_or(false)
 }
 
 /// # Safety
@@ -35,7 +114,8 @@ pub unsafe extern "C" fn bf_native_free(call: *mut Arc<Call>) {
 /// Only the caller owns the session. It borrows the call and callback context
 /// for this blocking operation. The two 32-byte inputs, route and approved
 /// relay list must remain readable. All callback data is valid only during
-/// that callback. Swift must never unwind through this ABI.
+/// that callback. Context and callbacks must support serial use on the
+/// session worker. Swift must never unwind through this ABI.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_native_run_services(
     call: *const Arc<Call>,
@@ -52,6 +132,69 @@ pub unsafe extern "C" fn bf_native_run_services(
     decode: Option<Decode>,
     flags: u8,
     service: Option<extern "C" fn(*mut c_void, i64, *const u8, usize) -> bool>,
+) -> bool {
+    unsafe {
+        bf_native_run_authorized(
+            call, seed, key, route, len, relays, n, fps, ctx, bound, ready, decode, flags, service,
+            false,
+        )
+    }
+}
+
+/// # Safety
+/// The handle must remain live. The caller owns 230 writable bytes at output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_browser_request(
+    call: *const Arc<Call>,
+    output: *mut [u8; browser::REQUEST],
+) -> bool {
+    if output.is_null() {
+        return false;
+    }
+    let Some(request) = unsafe { call.as_ref() }.and_then(|c| c.browser_request()) else {
+        return false;
+    };
+    unsafe { output.write(request) };
+    true
+}
+
+/// # Safety
+/// The handle must remain live. The answer must point to 160 readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_browser_answer(
+    call: *const Arc<Call>,
+    answer: *const [u8; browser::ANSWER],
+) -> bool {
+    let (Some(call), Some(answer)) = (unsafe { call.as_ref() }, unsafe { answer.as_ref() }) else {
+        return false;
+    };
+    call.browser_answer(answer)
+}
+
+/// # Safety
+/// In browser mode key is the pinned public key.
+/// Only the caller owns the session. It borrows the call and callback context
+/// for this blocking operation. The two 32-byte inputs, route and approved
+/// relay list must remain readable. All callback data is valid only during
+/// that callback. Context and callbacks must support serial use on the
+/// session worker. Swift must never unwind through this ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_run_authorized(
+    call: *const Arc<Call>,
+    seed: *const [u8; 32],
+    key: *const [u8; 32],
+    route: *const u8,
+    len: usize,
+    relays: *const u8,
+    n: usize,
+    fps: u32,
+    ctx: *mut c_void,
+    bound: Option<Bound>,
+    ready: Option<Feedback>,
+    decode: Option<Decode>,
+    flags: u8,
+    service: Option<extern "C" fn(*mut c_void, i64, *const u8, usize) -> bool>,
+    browser: bool,
 ) -> bool {
     catch_unwind(|| {
         if call.is_null()
@@ -75,88 +218,112 @@ pub unsafe extern "C" fn bf_native_run_services(
                 slice::from_raw_parts(relays, n),
             )
         };
-        let Ok(peer) = serde_json::from_slice::<PeerRoute>(bytes) else {
-            return false;
-        };
-        if peer.validate().is_err() {
-            return false;
-        }
-        let Ok(urls) = serde_json::from_slice::<Vec<String>>(approved) else {
-            return false;
-        };
-        let Ok(owner) =
-            DeviceIdentity::from_seed(*seed).and_then(|d| Owner::new(d, Zeroizing::new(*key)))
-        else {
-            return false;
-        };
-        #[cfg(feature = "apple-core")]
-        let Ok(runtime) = mesh_connect::account::compat::runtime() else {
-            return false;
-        };
-        #[cfg(not(feature = "apple-core"))]
-        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-        else {
-            return false;
-        };
-        let Some(rights) = Permissions::new(flags) else {
-            return false;
-        };
-        if ((fps == 0 && rights.audio()) || (fps != 0 && rights.input())) && service.is_none() {
-            return false;
-        }
-        let services = Services::new(rights, |pts, bytes: &[u8]| {
-            service.is_some_and(|f| f(ctx, pts, bytes.as_ptr(), bytes.len()))
-        });
-        let connected = |p: Path| {
-            if let Some(f) = ready {
-                f(ctx, p.relayed.map_or(-1, i32::from), p.handshake_us)
+        // A dispatch worker on Apple may have just 512 KiB. Polling the
+        // Connect handshake there can exhaust its stack before authentication.
+        // Join before returning any borrowed context to the caller.
+        struct Context(*mut c_void);
+        // SAFETY: The blocking ABI grants this worker exclusive use of the
+        // opaque context for callbacks. Nothing escapes the thread scope.
+        unsafe impl Send for Context {}
+        impl Context {
+            fn into_inner(self) -> *mut c_void {
+                self.0
             }
-        };
-        if let Some(render) = decode {
-            runtime
-                .block_on(c.view_with(
-                    &owner,
-                    peer,
-                    urls,
-                    connected,
-                    |s, _| {
-                        let (a, b) = s.parameters.unwrap_or_default();
-                        render(
-                            ctx,
-                            s.pts_us,
-                            a.as_ptr(),
-                            a.len(),
-                            b.as_ptr(),
-                            b.len(),
-                            s.data.as_ptr(),
-                            s.data.len(),
-                        )
-                    },
-                    services,
-                ))
-                .is_ok()
-        } else {
-            runtime
-                .block_on(c.host_with(
-                    &owner,
-                    peer.peer,
-                    urls,
-                    fps,
-                    |r| {
-                        if let Some(f) = bound
-                            && let Ok(data) = serde_json::to_vec(&r)
-                        {
-                            f(ctx, data.as_ptr(), data.len())
-                        }
-                    },
-                    connected,
-                    services,
-                ))
-                .is_ok()
         }
+        let context = Context(ctx);
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("bluefin-remote".into())
+                .stack_size(4 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
+                    let ctx = context.into_inner();
+                    let Ok(peer) = serde_json::from_slice::<PeerRoute>(bytes) else {
+                        return false;
+                    };
+                    if peer.validate().is_err() {
+                        return false;
+                    }
+                    let Ok(urls) = serde_json::from_slice::<Vec<String>>(approved) else {
+                        return false;
+                    };
+                    let Ok(owner) = DeviceIdentity::from_seed(*seed).and_then(|d| {
+                        if browser {
+                            Owner::browser(d, *key)
+                        } else {
+                            Owner::new(d, Zeroizing::new(*key))
+                        }
+                    }) else {
+                        return false;
+                    };
+                    #[cfg(feature = "apple-core")]
+                    let Ok(runtime) = mesh_connect::account::compat::runtime() else {
+                        return false;
+                    };
+                    #[cfg(not(feature = "apple-core"))]
+                    let Some(runtime) = standalone_runtime() else {
+                        return false;
+                    };
+                    let Some(rights) = Permissions::new(flags) else {
+                        return false;
+                    };
+                    if ((fps == 0 && rights.audio()) || (fps != 0 && rights.input()))
+                        && service.is_none()
+                    {
+                        return false;
+                    }
+                    let services = Services::new(rights, |pts, bytes: &[u8]| {
+                        service.is_some_and(|f| f(ctx, pts, bytes.as_ptr(), bytes.len()))
+                    });
+                    let connected = |p: Path| {
+                        if let Some(f) = ready {
+                            f(ctx, p.relayed.map_or(-1, i32::from), p.handshake_us)
+                        }
+                    };
+                    if let Some(render) = decode {
+                        runtime
+                            .block_on(c.view_with(
+                                &owner,
+                                peer,
+                                urls,
+                                connected,
+                                |s, _| {
+                                    let (a, b) = s.parameters.unwrap_or_default();
+                                    render(
+                                        ctx,
+                                        s.pts_us,
+                                        a.as_ptr(),
+                                        a.len(),
+                                        b.as_ptr(),
+                                        b.len(),
+                                        s.data.as_ptr(),
+                                        s.data.len(),
+                                    )
+                                },
+                                services,
+                            ))
+                            .is_ok()
+                    } else {
+                        runtime
+                            .block_on(c.host_with(
+                                &owner,
+                                peer.peer,
+                                urls,
+                                fps,
+                                |r| {
+                                    if let Some(f) = bound
+                                        && let Ok(data) = serde_json::to_vec(&r)
+                                    {
+                                        f(ctx, data.as_ptr(), data.len())
+                                    }
+                                },
+                                connected,
+                                services,
+                            ))
+                            .is_ok()
+                    }
+                })
+                .is_ok_and(|worker| worker.join().unwrap_or(false))
+        })
     })
     .unwrap_or(false)
 }
@@ -198,6 +365,30 @@ pub unsafe extern "C" fn bf_native_input(
     unsafe { call.as_ref() }.is_some_and(|c| c.input(unsafe { slice::from_raw_parts(data, n) }))
 }
 
+// Only the ordered encoder callback mutates the reference state. The
+// capture producer can observe it between submissions, including when
+// an already submitted delta is still in flight behind an oversized IDR.
+#[cfg(any(test, target_os = "macos", target_abi = "macabi"))]
+#[derive(Default)]
+struct References {
+    need_idr: AtomicBool,
+    discarded: std::sync::atomic::AtomicU64,
+}
+#[cfg(any(test, target_os = "macos", target_abi = "macabi"))]
+impl References {
+    fn send(&self, oversized: bool, idr: bool) -> bool {
+        if oversized || (!idr && self.need_idr.load(Ordering::Acquire)) {
+            self.need_idr.store(true, Ordering::Release);
+            self.discarded.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if idr {
+            self.need_idr.store(false, Ordering::Release);
+        }
+        true
+    }
+}
+
 #[cfg(any(target_os = "macos", target_abi = "macabi"))]
 mod capture {
     use super::*;
@@ -206,6 +397,7 @@ mod capture {
     pub struct StreamEncoder {
         call: Arc<Call>,
         session: Encoder,
+        references: Arc<References>,
     }
 
     impl Drop for StreamEncoder {
@@ -232,8 +424,18 @@ mod capture {
             return ptr::null_mut();
         }
         let output = call.clone();
+        let references = Arc::new(References::default());
+        let chain = references.clone();
         let session = Encoder::interactive(w, h, hz, rate).and_then(|encoder| {
             encoder.with_delivery(move |result| {
+                if output.ended() {
+                    return false;
+                }
+                if let Ok(unit) = &result
+                    && !chain.send(unit.oversized(), unit.keyframe)
+                {
+                    return true;
+                }
                 if result
                     .and_then(|unit| unit.into_native_packet())
                     .is_ok_and(|packet| output.complete_encoding(packet))
@@ -248,6 +450,7 @@ mod capture {
         session.map_or(ptr::null_mut(), |session| {
             Box::into_raw(Box::new(StreamEncoder {
                 call: call.clone(),
+                references,
                 session,
             }))
         })
@@ -273,6 +476,7 @@ mod capture {
         if !c.reserve_encoding() {
             return 0;
         }
+        let force = force || enc.references.need_idr.load(Ordering::Acquire);
         match unsafe { enc.session.try_submit(pixel, pts, force) } {
             Ok(false) if !c.ended() => {
                 c.cancel_encoding();
@@ -284,6 +488,14 @@ mod capture {
                 -1
             }
         }
+    }
+
+    /// # Safety
+    /// The serial producer must own the encoder during this read.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn bf_native_discarded(encoder: *const StreamEncoder) -> u64 {
+        unsafe { encoder.as_ref() }
+            .map_or(0, |enc| enc.references.discarded.load(Ordering::Acquire))
     }
 
     /// # Safety
@@ -398,6 +610,53 @@ mod tests {
         assert!(!call.claim_encoder());
     }
 
+    #[cfg(not(feature = "apple-core"))]
+    #[test]
+    fn standalone_viewer_shares_the_listener_without_owning_its_lifetime() {
+        use mesh_connect::native::PqcEndpoint;
+        let device = DeviceIdentity::generate().unwrap();
+        let runtime = standalone_runtime().unwrap();
+        let inbox = runtime
+            .block_on(ScreenInbox::listen(&device, Vec::new()))
+            .unwrap();
+        let before = inbox.peer_route().unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    standalone_runtime().unwrap().block_on(async {
+                        let viewer = PqcEndpoint::client(&device).await.unwrap();
+                        assert_eq!(viewer.endpoint_id(), before.peer.endpoint_id);
+                        assert_eq!(viewer.certificate_sha256(), before.peer.certificate_sha256);
+                        assert_eq!(viewer.direct_addresses(), before.direct_addresses);
+                        viewer.close().await;
+                    });
+                })
+                .join()
+                .unwrap();
+        });
+        let after = inbox.peer_route().unwrap();
+        assert_eq!(after.peer, before.peer);
+        assert_eq!(after.direct_addresses, before.direct_addresses);
+        runtime.block_on(inbox.close());
+        assert!(inbox.peer_route().is_err());
+    }
+
+    #[test]
+    fn lost_reference_requires_an_in_budget_idr() {
+        let r = References::default();
+        assert!(r.send(false, true));
+        for key in [false, true] {
+            assert!(!r.send(true, key));
+            assert!(!r.send(false, false));
+            assert!(!r.send(true, true));
+            assert!(r.need_idr.load(Ordering::Acquire));
+            assert!(r.send(false, true));
+            assert!(!r.need_idr.load(Ordering::Acquire));
+            assert!(r.send(false, false));
+        }
+        assert_eq!(r.discarded.load(Ordering::Acquire), 6);
+    }
+
     #[test]
     fn pending_compression_and_unacknowledged_packets_share_the_window() {
         let mut q = Queue {
@@ -429,6 +688,12 @@ mod tests {
         q.last_rtt_us = 20_000;
         assert!(!q.available(1));
         q.fps = 60;
+        assert!(q.available(1));
+        assert!(!q.available(2));
+        q.last_rtt_us = 33_334;
+        assert!(!q.available(1));
+        q.fps = 30;
+        q.last_rtt_us = 5_000;
         assert!(!q.available(1));
     }
 

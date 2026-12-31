@@ -1,4 +1,5 @@
 //! Android owns JNI conversion only. Transport, authentication and storage stay in the shared core.
+mod remote;
 use jni::{
     objects::{JByteArray, JClass, JString},
     sys::jstring,

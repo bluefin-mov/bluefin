@@ -190,6 +190,24 @@ impl Run {
         }
         run
     }
+    pub(super) fn key(&mut self, key: &str) {
+        match key {
+            "enter" | "space" => {
+                self.running = !self.running;
+            }
+            "left" | "a" => self.lane = self.lane.saturating_sub(1),
+            "right" | "d" => self.lane = (self.lane + 1).min(4),
+            _ => {
+                if let Some(lane) = key
+                    .strip_prefix("lane-")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|i| *i < 5)
+                {
+                    self.lane = lane;
+                }
+            }
+        }
+    }
     fn advance(&mut self) {
         self.gates.rotate_right(1);
         self.gates[0] = (self.gates[1] + draw(&mut self.state, 3) as usize).clamp(1, 5) - 1;

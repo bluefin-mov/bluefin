@@ -32,7 +32,15 @@ socket or authentication path. Its benchmark accepts only generated images.
    A false submission result skips only a raw sample. Native peers negotiate
    AVC separately. Convert each complete access unit with `into_native_packet()`
    for the length-prefixed wire format. A keyframe contains SPS, PPS and IDR.
-   Terminate on an unusable reference or rejected packet.
+   The native path writes length prefixes and the ten-byte header while
+   unpacking. Only the benchmark converts to Annex B. A picture that exceeds
+   the wire bound is withheld with its dependent deltas. The next submission
+   requests an IDR. Delivery can resume only at an in-budget keyframe.
+   Malformed data or a rejected submission still terminates delivery.
+   The generated loop reports discarded encoded pictures separately. Its
+   default mode fails on any loss. The explicit `exercise-recovery` option
+   still checks exact accounting and invalid frames but permits a measured
+   discard. A recovery result is insufficient for lossless acceptance.
 5. Call `drain()?` when input goes idle or a measured sequence ends. On
    withdrawal of consent, selection or peer authorization, revoke delivery
    immediately before tearing down the encoder. Recreate it for a new size

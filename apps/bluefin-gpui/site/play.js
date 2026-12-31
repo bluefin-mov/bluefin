@@ -235,10 +235,10 @@ function preferences(value){
 let style=preferences(defaults)
 try{style=preferences(JSON.parse(localStorage.getItem(preferenceKey)))}catch{}
 function saveStyle(){try{localStorage.setItem(preferenceKey,JSON.stringify(style))}catch{}}
-let layout=0, selectedPad, availablePads=[]
+let classicLayout=0, selectedPad, availablePads=[]
 const skinNames=['classic','sega','pocket','classic','engine']
 function applyStyle(){
-  keys.dataset.skin=style.skin==='system'?skinNames[layout]:style.skin
+  keys.dataset.skin=style.skin==='system'?skinNames[classicLayout]:style.skin
   keys.style.setProperty('--pad-size',style.size+'px')
   keys.style.setProperty('--pad-gap',style.gap+'px')
   keys.classList.toggle('left-handed',style.left)
@@ -308,7 +308,7 @@ const classic=new ClassicController()
 let controllerSent=-1,controllerAt=0,controllerSeat=0,controllerPaused=false
 let ping, roundTrip
 function setLayout(profile){
-  if(layout!==profile||!keys.dataset.skin){layout=profile;applyStyle()}
+  if(classicLayout!==profile||!keys.dataset.skin){classicLayout=profile;applyStyle()}
   const badge=keys.querySelector('.console-label')
   const title=['Classic console','Master System','Game Gear','SG-1000','PC Engine'][profile]
   if(badge.textContent!==title)badge.textContent=title
@@ -406,26 +406,193 @@ window.addEventListener('blur',()=>{classic.enabled=false;clearClassic()})
 window.addEventListener('focus',()=>{if(mode===7){classic.enabled=!controllerPaused&&!recovering&&!document.hidden;updateClassic()}})
 const choose = $('#choose'), picker = $('input')
 let game, last, animation, latest, mask = 0, remoteKeys = 0, paused = false
+let selection = 0, arcade, armed = false, active = 0, repeatAt = 0
+const pointers = new Map(), keyboard = new Map()
+const titles = [
+  ['reef', 'Reef Run', 'Steer through the gaps. Action starts or pauses.'],
+  ['prism', 'Prism Break', 'Move the paddle. Action serves or pauses.'],
+  ['current', 'Current Runner', 'Steer to collect pearls. Action starts or pauses.'],
+  ['stars', 'Star Catch', 'Catch crosses and dodge blocks. Action starts or pauses.'],
+  ['beacon', 'Beacon Sprint', 'Run left or right. Down stops. Action jumps. Reach the flag.']
+]
+const layout = document.createElement('button')
+layout.hidden = true
+layout.style.marginTop = '12px'
+keys.after(layout)
+let directions = false
+const feedback = document.createElement('button')
+feedback.hidden = true
+feedback.style.marginTop = '12px'
+feedback.textContent = 'Touch feedback off'
+feedback.setAttribute('aria-pressed', 'false')
+layout.after(feedback)
+let vibrating = false
+function vibrate(duration) {
+  try { navigator.vibrate?.(duration) } catch {}
+}
+feedback.onclick = () => {
+  if (!playing()) return
+  vibrating = !vibrating
+  feedback.textContent = 'Touch feedback ' + (vibrating ? 'on' : 'off')
+  feedback.setAttribute('aria-pressed', String(vibrating))
+  if (vibrating) vibrate(12)
+  else vibrate(0)
+}
+function touchFeedback() {
+  if (vibrating && playing()) vibrate(12)
+}
+
+const settings = document.createElement('button')
+settings.hidden = true
+settings.textContent = 'Controller settings'
+settings.setAttribute('aria-expanded', 'false')
+settings.style.marginTop = '12px'
+feedback.after(settings)
+const options = document.createElement('fieldset')
+options.hidden = true
+options.style.cssText = 'border:1px solid #42647a;border-radius:16px;padding:14px;margin:12px 0;text-align:left'
+settings.after(options)
+const legend = document.createElement('legend')
+legend.textContent = 'Touch controller'
+options.append(legend)
+const config = {position:'center',size:'normal',action:5}
+function preference(title, values) {
+  const label = document.createElement('label')
+  label.style.cssText = 'display:block;margin:8px 0'
+  label.append(title + ' ')
+  const select = document.createElement('select')
+  select.setAttribute('aria-label',title)
+  select.style.cssText = 'font:inherit;max-width:100%;padding:8px;border-radius:8px'
+  for (const [value,text] of values) {
+    const option = document.createElement('option')
+    option.value = value
+    option.textContent = text
+    select.append(option)
+  }
+  label.append(select)
+  options.append(label)
+  return select
+}
+const position = preference('Direction pad position', [['center','Center'],['left','Left'],['right','Right']])
+const size = preference('Button size', [['normal','Standard'],['large','Large']])
+const actionKey = preference('Action key', [0,1,3,5,7,9,10,11,12,13,14,15].map(n=>[String(n),n.toString(16).toUpperCase()]))
+actionKey.value = '5'
+const explanation = document.createElement('p')
+explanation.textContent = 'Changing or resetting controls releases pressed buttons. Action key applies to the direction pad for CHIP-8. Arcade games use their own action.'
+options.append(explanation)
+const reset = document.createElement('button')
+reset.textContent = 'Reset controls'
+options.append(reset)
+function configure() {
+  if (!playing()) return
+  releaseInputs()
+  config.position = position.value
+  config.size = size.value
+  config.action = Number(actionKey.value)
+  buttons(directions)
+}
+for (const select of [position,size,actionKey]) select.onchange = configure
+reset.onclick = () => {
+  if (!playing()) return
+  position.value = 'center'
+  size.value = 'normal'
+  actionKey.value = '5'
+  configure()
+}
+settings.onclick = () => {
+  if (!playing()) return
+  releaseInputs()
+  options.hidden = !options.hidden
+  settings.setAttribute('aria-expanded', String(!options.hidden))
+}
+function selectedAction() { return arcade ? 5 : config.action }
+
+const focused = () => !document.hidden && document.hasFocus()
+const playing = () => !closed && !paused && focused() && (mode === 2 || mode === 3 && !!game)
+function releaseInputs() {
+  mask = remoteKeys = active = repeatAt = 0
+  pointers.clear()
+  keyboard.clear()
+  if (vibrating) vibrate(0)
+  armed = false
+  game?.release?.()
+  last = performance.now()
+}
+
+function press(bits) {
+  if (!playing() || !bits) return
+  if (mode === 3) mask |= bits
+  else {
+    remoteKeys |= bits
+    module.wakeGameGuest?.()
+  }
+}
+
+// One bounded press set per animation tick. Repeat directions at the same
+// cadence as native Games. Actions stay edges. A controller must return to
+// neutral after entry, blur, pause or removal before it can supply input.
+function samplePad(now = performance.now()) {
+  if (!playing()) return
+  const held = module.gameGuestButtons?.() ?? 0
+  if (!held) armed = true
+  let bits = 0
+  if (armed) {
+    if (held & 1) bits |= 1 << 2
+    if (held & 2) bits |= 1 << 8
+    if (held & 4) bits |= 1 << 4
+    if (held & 8) bits |= 1 << 6
+    if (held & 16) bits |= 1 << selectedAction()
+  }
+  for (const value of pointers.values()) bits |= value
+  for (const value of keyboard.values()) bits |= value
+  // Opposing directions from different sources resolve to neutral. A raw
+  // hex keypad retains arbitrary simultaneous keys for CHIP-8 programs.
+  if (directions) {
+    if ((bits & 0x104) === 0x104) bits &= ~0x104
+    if ((bits & 0x50) === 0x50) bits &= ~0x50
+  }
+  const edge = bits & ~active
+  if (bits !== active) repeatAt = now + 340
+  active = bits
+  const movement = directions ? bits & (arcade?.[0] === 'beacon' ? 0x150 : 0x154) : 0
+  if (edge) press(edge)
+  else if (movement && now >= repeatAt) {
+    repeatAt = now + 140
+    press(movement)
+  }
+}
+
+function gameStatus() {
+  status.textContent = paused ? 'Paused on the other screen.' :
+    arcade ? arcade[2] : 'Playing on the other screen. Keep this page open.'
+}
+
+function startGame(next, title) {
+  selection++
+  game = next
+  arcade = title
+  latest = undefined
+  releaseInputs()
+  choose.hidden = true
+  $('h1').textContent = title?.[1] ?? 'CHIP-8'
+  gameStatus()
+  buttons(!!arcade)
+}
+
 choose.onclick = () => picker.click()
 picker.onchange = async () => {
   const file = picker.files[0]
   picker.value = ''
-  if (!file || closed || mode !== 3) return
+  if (!file || closed || mode !== 3 || game) return
+  const attempt = ++selection
   try {
     if (!/\.ch8$/i.test(file.name) || file.size < 2 || file.size > 3584) throw Error()
     const bytes = new Uint8Array(await file.arrayBuffer())
-    if (closed || mode !== 3) return
-    game?.free()
-    game = undefined
-    game = new module.PocketGame(bytes)
-    latest = undefined
-    mask = 0
-    last = performance.now()
-    choose.hidden = true
-    status.textContent = 'Playing on the other screen. Keep this page open.'
-    controls(3)
+    if (attempt !== selection || closed || mode !== 3) return
+    if (bytes.length !== file.size) throw Error()
+    startGame(new module.PocketGame(bytes))
   } catch {
-    status.textContent = 'Choose a classic CHIP-8 file up to 3,584 bytes.'
+    if (attempt === selection) status.textContent = 'Choose a classic CHIP-8 file up to 3,584 bytes.'
   }
 }
 // Compute follows the display refresh rate. A congested connection reads only
@@ -433,10 +600,11 @@ picker.onchange = async () => {
 function advance(now) {
   animation = requestAnimationFrame(advance)
   pollClassic(now)
+  samplePad(now)
   if (game && mode === 3) {
     const delta = Math.min(50, Math.max(0, now - last))
     last = now
-    if (paused || document.hidden) { mask = 0; return }
+    if (!playing()) { mask = 0; return }
     const frame = game.step(delta, mask)
     mask = 0
     if (frame.length === 257) {
@@ -446,11 +614,8 @@ function advance(now) {
       }
       return
     }
-    game.free()
-    game = undefined
-    choose.hidden = false
-    keys.replaceChildren()
-    status.textContent = 'Stopped. Choose a compatible CHIP-8 game.'
+    close()
+    status.textContent = 'Game stopped. Scan a fresh invitation to choose another program.'
   }
 }
 function send() {
@@ -468,7 +633,7 @@ function send() {
     if(frame[2]%16===0)ping=[frame[1],frame[2],controllerAt]
     return frame
   }
-  if (document.hidden) return new Uint8Array([0])
+  if (document.hidden || ((mode === 2 || mode === 3) && !focused())) return new Uint8Array([0])
   if (game && mode === 3) return paused ? new Uint8Array([0]) : latest ?? new Uint8Array([0])
   if (mode === 2 && remoteKeys) {
     const frame = new Uint8Array(screenFrame===undefined?[4,remoteKeys>>8,remoteKeys&255]:
@@ -488,7 +653,20 @@ function finish(message) {
   latest = undefined
   stopTilt();classic.clear();classic.enabled=false;controllerSent=-1
   keys.className='';keys.style.removeProperty('--pad-size');keys.style.removeProperty('--pad-gap');delete keys.dataset.skin;availablePads=[];selectedPad=undefined
-  mask = remoteKeys = 0
+  selection++
+  releaseInputs()
+  arcade = undefined
+  layout.hidden = feedback.hidden = settings.hidden = options.hidden = true
+  settings.setAttribute('aria-expanded', 'false')
+  config.position = position.value = 'center'
+  config.size = size.value = 'normal'
+  config.action = 5
+  actionKey.value = '5'
+  vibrating = false
+  feedback.textContent = 'Touch feedback off'
+  feedback.setAttribute('aria-pressed', 'false')
+  keys.style.gridTemplateColumns = ''
+  keys.classList.remove('hex')
   paused = false
   game?.free()
   game = undefined
@@ -510,6 +688,70 @@ function finish(message) {
   mode = round = 0
 }
 
+function buttons(directional) {
+  directions = directional
+  feedback.hidden = typeof navigator.vibrate !== 'function'
+  settings.hidden = false
+  actionKey.disabled = !!arcade
+  actionKey.value = String(selectedAction())
+  layout.hidden = !!arcade
+  layout.textContent = directional ? 'Show hex keypad' : 'Show direction pad'
+  keys.replaceChildren()
+  keys.classList.add('hex')
+  keys.style.gridTemplateColumns = directional ? (config.position === 'center' ? 'repeat(3,1fr)' : 'repeat(4,1fr)') : ''
+  const action = selectedAction().toString(16).toUpperCase()
+  const labels = directional ? ['2', '4', action, '6', '8'] : Array.from('123C456D789EA0BF')
+  const names = {2:'↑', 4:'←', [action]:'Action', 6:'→', 8:'↓'}
+  const accessible = {2:'Up', 4:'Left', [action]:'Action', 6:'Right', 8:'Down'}
+  for (const label of labels) {
+    const bit = 1 << parseInt(label, 16)
+    const button = document.createElement('button')
+    button.textContent = directional ? names[label] : label
+    if (directional) {
+      button.setAttribute('aria-label', accessible[label])
+      button.style.minHeight = config.size === 'large' ? '18dvh' : '12dvh'
+      const center = config.position === 'right' ? 3 : 2
+      button.style.gridRow = label === '2' ? '1' : label === '8' ? '3' : '2'
+      button.style.gridColumn = String(label === '4' ? center-1 : label === '6' ? center+1 :
+        label === action ? (config.position === 'left' ? 4 : config.position === 'right' ? 1 : 2) : center)
+      button.style.padding = '.4rem'
+    } else {
+      button.style.minHeight = config.size === 'large' ? '12dvh' : '8dvh'
+    }
+    button.style.touchAction = 'none'
+    button.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || !playing()) return
+      button.setPointerCapture(event.pointerId)
+      pointers.set(event.pointerId, bit)
+      touchFeedback()
+      samplePad()
+    })
+    const release = event => {
+      pointers.delete(event.pointerId)
+      samplePad()
+    }
+    button.addEventListener('pointerup', release)
+    button.addEventListener('pointercancel', event => {
+      pointers.delete(event.pointerId)
+      // A cancelled gesture must not leave an unsent press in the packet.
+      mask &= ~bit
+      remoteKeys &= ~bit
+      samplePad()
+    })
+    button.addEventListener('lostpointercapture', release)
+    // Keyboard and accessibility activation have no preceding pointerdown.
+    button.addEventListener('click', event => {
+      if (event.detail === 0) { press(bit); touchFeedback() }
+    })
+    keys.append(button)
+  }
+}
+layout.onclick = () => {
+  if (!playing()) return
+  releaseInputs()
+  buttons(!directions)
+}
+
 function controls(kind) {
   mode = kind
   // Old guests stay on fixed-length frames. A legacy host sees a no-op.
@@ -520,26 +762,33 @@ function controls(kind) {
   keys.replaceChildren()
   $('main').classList.add('play')
   canvas.hidden = kind !== 2
-  keys.classList.toggle('hex', kind !== 1)
-  if (kind === 3 && !game) {
+  if (kind === 3) {
     $('h1').textContent = 'Play from this phone'
-    status.textContent = 'Choose a CHIP-8 game you have permission to use. The file stays here. The other screen receives pixels and can press game keys.'
+    status.textContent = 'Choose a game to run here. The other screen gets pixels and can press game keys. Keep this page open. Only use files you have permission to play.'
     choose.hidden = false
+    for (const title of titles) {
+      const button = document.createElement('button')
+      button.textContent = title[1]
+      button.style.fontSize = '1.05rem'
+      button.style.minHeight = '64px'
+      button.onclick = () => {
+        if (closed || mode !== 3 || game) return
+        startGame(module.PocketArcade.choose(title[0]), title)
+      }
+      keys.append(button)
+    }
     return
   }
-  const labels = kind !== 1 ? '123C456D789EA0BF' : 'ABCD'
-  Array.from(labels).forEach((label, i) => {
+  if (kind === 2) {
+    buttons(false)
+    return
+  }
+  Array.from('ABCD').forEach((label, i) => {
     const button = document.createElement('button')
     button.textContent = label
     button.addEventListener('click', () => {
-      if (kind === 1) {
-        pending = [[1, round, i + 1]]
-        for (const key of keys.children) key.setAttribute('aria-pressed', String(button === key))
-      } else if (kind === 3) {
-        if (!paused) mask |= 1 << parseInt(label,16)
-      } else {
-        remoteKeys |= 1 << parseInt(label,16)
-      }
+      pending = [[1, round, i + 1]]
+      for (const key of keys.children) key.setAttribute('aria-pressed', String(button === key))
       module.wakeGameGuest?.()
     })
     keys.append(button)
@@ -683,11 +932,12 @@ function receive(frame) {
   if (mode && mode !== frame[0]) throw Error()
   if (!mode) controls(frame[0])
   if (mode === 3) {
-    paused = frame[3] === 1
-    if (paused) mask = 0
+    const nextPaused = frame[3] === 1
+    if (paused !== nextPaused) releaseInputs()
+    paused = nextPaused
     if (game) {
-      status.textContent = paused ? 'Paused on the other screen.' : 'Playing on the other screen. Keep this page open.'
-      if (!paused) mask |= (frame[1] << 8) | frame[2]
+      gameStatus()
+      if (playing()) mask |= (frame[1] << 8) | frame[2]
     }
   } else if (mode === 1) {
     const [, seat, turn, vote, answer, score] = frame
@@ -704,7 +954,7 @@ function receive(frame) {
   } else {
     screenFrame=frame.length===259?(frame[257]<<8)|frame[258]:undefined
     $('h1').textContent = 'Remote keypad'
-    status.textContent = 'The game runs on the host.'
+    status.textContent = directions ? 'Use touch, arrow keys or a gamepad. Hold a direction to move. Action presses 5.' : 'Use touch, 0–9 and A–F, or a gamepad. Switch to the direction pad for arcade controls.'
     for (let i = 0; i < 2048; ++i) {
       const on = frame[1 + (i >> 3)] & (128 >> (i % 8))
       const j = i * 4
@@ -758,10 +1008,34 @@ function close() {
 }
 leave.onclick = close
 window.addEventListener('pagehide',close)
+function keyboardBit(event) {
+  if (['Space','Enter'].includes(event.code) && event.target?.closest?.('button') && !keys.contains(event.target)) return -1
+  if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing ||
+      event.target?.closest?.('input,textarea,select,[contenteditable]')) return -1
+  if (directions) return ({ArrowUp:2,ArrowLeft:4,ArrowRight:6,ArrowDown:8,Space:selectedAction(),Enter:selectedAction()})[event.code] ?? -1
+  const key = event.key?.toUpperCase()
+  return /^[0-9A-F]$/.test(key ?? '') ? parseInt(key,16) : -1
+}
+window.addEventListener('keydown', event => {
+  if (!playing() || event.repeat) return
+  const key = keyboardBit(event)
+  if (key < 0 || !Number.isInteger(key)) return
+  event.preventDefault()
+  keyboard.set(event.code, 1 << key)
+  samplePad()
+})
+window.addEventListener('keyup', event => {
+  if (!keyboard.has(event.code)) return
+  event.preventDefault()
+  keyboard.delete(event.code)
+  samplePad()
+})
+window.addEventListener('blur', releaseInputs)
+window.addEventListener('gamepaddisconnected', releaseInputs)
 document.addEventListener('visibilitychange', () => {
   pending = []
   clearClassic()
-  mask = remoteKeys = 0
+  releaseInputs()
   last = performance.now()
   module?.wakeGameGuest?.()
 })

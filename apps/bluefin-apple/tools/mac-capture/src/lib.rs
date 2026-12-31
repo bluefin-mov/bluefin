@@ -15,8 +15,9 @@ pub struct AccessUnit {
     pub pts_us: i64,
     /// An independently decodable IDR with in-band SPS and PPS.
     pub keyframe: bool,
-    /// One H.264 access unit with four-byte Annex B start codes.
-    pub annex_b: Vec<u8>,
+    /// Native header followed by length-prefixed AVC units. Built only
+    /// by the checked VideoToolbox unpacker. Never scan compressed data.
+    packet: Vec<u8>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,7 +42,12 @@ impl std::error::Error for Error {}
 mod avc {
     use super::{AccessUnit, Error};
 
-    const START: [u8; 4] = [0, 0, 0, 1];
+    fn push_unit(packet: &mut Vec<u8>, nal: &[u8]) -> Result<(), Error> {
+        let len = u32::try_from(nal.len()).map_err(|_| Error::InvalidSample)?;
+        packet.extend_from_slice(&len.to_be_bytes());
+        packet.extend_from_slice(nal);
+        Ok(())
+    }
 
     /// Read length-prefixed NAL units without assuming a single slice per frame.
     #[cfg(any(target_os = "macos", target_abi = "macabi", test))]
@@ -55,7 +61,9 @@ mod avc {
         if !matches!(length_size, 1 | 2 | 4) {
             return Err(Error::InvalidSample);
         }
-        let mut annex_b = Vec::with_capacity(bytes.len() + sps.len() + pps.len() + 8);
+        let mut packet = Vec::with_capacity(bytes.len() + sps.len() + pps.len() + 18);
+        packet.extend_from_slice(&[11, 0]);
+        packet.extend_from_slice(&pts_us.to_be_bytes());
         let mut idr = None;
         while !bytes.is_empty() {
             let (prefix, rest) = bytes
@@ -75,26 +83,25 @@ mod avc {
                 }
                 if key && idr.is_none() {
                     // Put the parameter sets before any prefix SEI or delimiter.
-                    let prefix = annex_b.len();
+                    let prefix = packet.len() - 10;
                     for (set, expected) in [(sps, 7), (pps, 8)] {
                         if set.first().map(|b| b & 0x9f) != Some(expected) {
                             return Err(Error::InvalidSample);
                         }
-                        annex_b.extend_from_slice(&START);
-                        annex_b.extend_from_slice(set);
+                        push_unit(&mut packet, set)?;
                     }
-                    annex_b.rotate_left(prefix);
+                    packet[10..].rotate_left(prefix);
+                    packet[1] = 1;
                 }
                 idr = Some(key);
             }
-            annex_b.extend_from_slice(&START);
-            annex_b.extend_from_slice(nal);
+            push_unit(&mut packet, nal)?;
             bytes = tail;
         }
         Ok(AccessUnit {
             pts_us,
             keyframe: idr.ok_or(Error::InvalidSample)?,
-            annex_b,
+            packet,
         })
     }
 
@@ -108,7 +115,7 @@ mod avc {
             assert_eq!(au.pts_us, 72);
             assert!(au.keyframe);
             assert_eq!(
-                au.annex_b,
+                au.into_annex_b(),
                 [
                     0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x68, 0, 0, 0, 1, 0x65, 1, 0, 0, 0, 1, 0x65, 2
                 ]
@@ -120,7 +127,7 @@ mod avc {
             for input in [&[2, 0x41, 3][..], &[0, 2, 0x41, 3], &[0, 0, 0, 2, 0x41, 3]] {
                 let au = unpack(7, input, input.len() - 2, &[], &[]).unwrap();
                 assert!(!au.keyframe);
-                assert_eq!(au.annex_b, [0, 0, 0, 1, 0x41, 3]);
+                assert_eq!(au.into_annex_b(), [0, 0, 0, 1, 0x41, 3]);
             }
         }
 
@@ -148,40 +155,63 @@ mod avc {
     }
 }
 
+pub const MAX_NATIVE_PACKET: usize = 2 * 1024 * 1024;
+
 impl AccessUnit {
-    /// Transfer the compressed allocation into a native Connect packet. Our
-    /// unpacker normalizes every start code to four bytes. The emulation
-    /// prevention bytes in the intervening EBSP remain untouched.
+    pub fn oversized(&self) -> bool {
+        self.packet.len() > MAX_NATIVE_PACKET
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        self.packet.len() - 10
+    }
+
+    /// Only synthetic benchmarks need Annex B. The stream retains the
+    /// length prefixes supplied by the encoder and transfers the allocation.
+    #[cfg(any(test, feature = "bench"))]
+    pub fn into_annex_b(mut self) -> Vec<u8> {
+        let mut start = 10;
+        while start < self.packet.len() {
+            let length = &mut self.packet[start..start + 4];
+            let size = u32::from_be_bytes(length[..].try_into().unwrap()) as usize;
+            length.copy_from_slice(&[0, 0, 0, 1]);
+            start += size + 4;
+        }
+        self.packet.drain(..10);
+        self.packet
+    }
+
     pub fn into_native_packet(self) -> Result<Vec<u8>, Error> {
-        let mut bytes = self.annex_b;
-        if self.pts_us < 0
-            || bytes.len() > 2 * 1024 * 1024 - 10
-            || !bytes.starts_with(&[0, 0, 0, 1])
-        {
+        if self.pts_us < 0 || self.oversized() || self.packet.len() <= 10 {
             return Err(Error::InvalidSample);
         }
-        let mut pos = 0;
-        loop {
-            let begin = pos + 4;
-            let end = bytes[begin..]
-                .windows(4)
-                .position(|s| s == [0, 0, 0, 1])
-                .map_or(bytes.len(), |offset| begin + offset);
-            if end - begin < 2 {
+        let mut rest = &self.packet[10..];
+        while !rest.is_empty() {
+            let (len, body) = rest.split_first_chunk::<4>().ok_or(Error::InvalidSample)?;
+            let size = u32::from_be_bytes(*len) as usize;
+            if size < 2 {
                 return Err(Error::InvalidSample);
             }
-            bytes[pos..begin].copy_from_slice(&((end - begin) as u32).to_be_bytes());
-            if end == bytes.len() {
-                break;
-            }
-            pos = end;
+            rest = body.get(size..).ok_or(Error::InvalidSample)?;
         }
-        bytes.resize(bytes.len() + 10, 0);
-        bytes.rotate_right(10);
-        bytes[0] = 11;
-        bytes[1] = self.keyframe as u8;
-        bytes[2..10].copy_from_slice(&self.pts_us.to_be_bytes());
-        Ok(bytes)
+        Ok(self.packet)
+    }
+}
+
+#[test]
+fn native_packet_preserves_payload_and_moves_the_same_allocation() {
+    let sample = avc::unpack(1, &[0, 0, 0, 7, 0x41, 0, 0, 3, 0, 0, 2], 4, &[], &[]).unwrap();
+    let address = sample.packet.as_ptr();
+    let packet = sample.into_native_packet().unwrap();
+    assert_eq!(address, packet.as_ptr());
+    assert_eq!(&packet[10..], &[0, 0, 0, 7, 0x41, 0, 0, 3, 0, 0, 2]);
+    for extra in [0, 1] {
+        let size = MAX_NATIVE_PACKET - 14 + extra;
+        let mut bytes = (size as u32).to_be_bytes().to_vec();
+        bytes.resize(size + 4, 0x41);
+        let sample = avc::unpack(2, &bytes, 4, &[], &[]).unwrap();
+        assert_eq!(sample.oversized(), extra == 1);
+        assert_eq!(sample.into_native_packet().is_ok(), extra == 0);
     }
 }
 #[test]

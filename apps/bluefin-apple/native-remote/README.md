@@ -4,8 +4,10 @@ This opt-in build adds Mac Catalyst hosting and iPhone, iPad and Mac
 viewing. The Mac shares a system picker selection. The apps use Bluefin
 Connect for authenticated video, control and audio. Each service requires
 both peers to agree. Browser and gateway clients keep their own negotiation.
-The native path has no dependency on a browser, extension, separate media
-socket or third-party desktop account.
+The provisioned native path needs no browser, extension, separate media
+socket or third-party desktop account. An experimental
+[personal build](BrowserApproval.md) uses a system browser for fresh
+passkey approval on each end. Both profiles transport media via Connect.
 
 ## Build and identity
 
@@ -22,9 +24,9 @@ Remote also requires the personal web passkey's PRF output. AuthenticationServic
 must verify the user. The credential identifier, origin and Remote scope
 are encoded the same way as in the web vault. A passkey for a different
 account produces a different proof. No library token, provisional link or
-peer label can substitute for this proof. The private Remote key is scoped
-to the active share or viewer attempt and is never serialized to the journal. The app currently asks
-for a new assertion when opening a native call.
+peer label can substitute for this proof. The personal Remote key stays out of
+the Connect journal. Each viewer opening and initial host enrollment
+requires a verified personal assertion.
 
 ## Start and stop a share
 
@@ -42,8 +44,12 @@ and relay policy. A library invitation grants no desktop privileges.
   **View only** to release held inputs. Touch supports tap, two-finger
   secondary tap, dragging and scrolling. Hardware keyboard, mouse and
   trackpad events share the same scoped input protocol. A controller
-  maps the D-pad to arrows, A/B to Space/Escape, X/Y to X/Y, shoulders
-  to Q/E and Menu to Return. Analog passthrough and haptics remain open.
+  maps the D-pad and left stick to arrows, A/B to Space/Escape, X/Y to
+  X/Y, shoulders to Q/E and Menu to Return. Center the stick after
+  attaching a controller or returning to the app. Already held buttons
+  stay suppressed for that controller until released. The D-pad takes
+  precedence on each axis. Controllers and the keyboard share one set
+  of keys. Analog passthrough, separate seats and haptics remain open.
 - **Share system sound** and **Play shared sound** must both be enabled
   for audio. Capture excludes the sharing app and uses no microphone.
   System sound may include audio outside a selected window.
@@ -54,6 +60,31 @@ and relay policy. A library invitation grants no desktop privileges.
   negotiates rights again. A stopped share cannot resume after reboot.
   Leaving Remote, stopping sharing or changing the selection retires it.
   There is no session duration cap. Failure deadlines still apply.
+
+## Saved Mac shares
+
+In the opt-in Catalyst build, **Restore sharing when Bluefin opens** is
+a separate host decision. Select the intended device and a full display.
+Enable **Connect to a saved Mac share** on the viewer. Both actions require
+the personal passkey for enrollment. Only after an authenticated session
+starts does the host store a verifier scoped to the ordered installation
+identities and certificate pins. Storage requires device-local Keychain
+protection and Secure Enclave wrapping. No raw passkey output is saved.
+
+Bluefin can reopen the listener after login when the app becomes active.
+The approved viewer, installation, display identity, geometry, OS access
+and Connect link must still match. The negotiated service set bounds
+subsequent offers. A changed display or missing serial prevents restoration.
+Use **Stop and remove** in the app banner to revoke. Pausing Connect,
+forgetting the viewer or signing out also removes the saved share.
+Bringing Bluefin to the background stops the host. This does not install
+a login item or provide access at the login screen.
+
+After a clean disconnect with video, an active saved viewer can make up
+to three fresh attempts. Each uses a new wire grant and new media surfaces.
+A failed authentication, changed link or cancellation ends recovery.
+The saved-share path still needs signed physical qualification, including
+Keychain deletion and restoration across an actual reboot.
 
 ## Signed device qualification
 
@@ -157,6 +188,9 @@ compile_remote_check() {
         -framework Security -framework SystemConfiguration -framework Network \
         -framework IOKit -liconv -lresolv "$@"
 }
+xcrun swiftc -swift-version 6 -O -DBLUEFIN_NATIVE_REMOTE \
+    ../Sources/NativeRemoteControls.swift qa/NativePadTest.swift -o "$CARGO_TARGET_DIR/pad-test"
+"$CARGO_TARGET_DIR/pad-test"
 compile_remote_check qa/NativeLoop.swift -o "$CARGO_TARGET_DIR/native-loop"
 compile_remote_check -DOWN_WINDOW qa/NativeLoop.swift qa/NativeWindow.swift -o "$CARGO_TARGET_DIR/native-window"
 compile_remote_check ../Sources/NativeRemoteHostInput.swift qa/HostInputTest.swift -o "$CARGO_TARGET_DIR/input-test"
@@ -200,7 +234,22 @@ Omit `strict` to compare the ordinary Mach wait with a strict dispatch timer.
 This changes only the generated source in the test. Check that submitted,
 backpressure and missed deadlines add up to planned frames, including the
 two-second warm-up. Achieved FPS excludes warm-up. A successful exit checks
-ordered delivery of admitted frames. It does not guarantee the target rate.
+ordered delivery of admitted frames. After the encoder flush, local and
+reflect runs allow up to three seconds for the expected number of pictures
+to finish. The throughput interval ends before this wait. Compare
+`drain_us`, `expected`, `finished`, `discarded_reference_frames`, and
+`metal_frames`. For a diagnostic that deliberately stresses recovery, append
+`exercise-recovery` to count discarded pictures separately. An unaccounted
+picture still fails the run. A successful exit does not guarantee the target
+rate, physical presentation or zero drops.
+
+Check the counters in an individual strict native-loop log with
+`python3 -B qa/benchmark/stream.py loop.log --exit-code "$result"`.
+Save the actual producer exit code in `result` immediately after the
+run. Add `--receiver receiver.log` for a matching reflect run. The
+checker reconciles source slots, drained pictures, discarded references,
+path counts and return receipts. The supplied logs do not authenticate
+devices or prove physical performance.
 
 Append `services` after `strict` to send silent PCM packets and simulated
 control edges alongside generated video, for example

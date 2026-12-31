@@ -1,0 +1,1004 @@
+{
+  "scope": "Additional normal dependencies from locked Android and Apple metadata, excluding build, development and procedural macro edges. Includes supplemental texts for optional Remote components. Does not determine final binary membership or distribution clearance.",
+  "combined": "third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt",
+  "targets": [
+    {
+      "index": "android-aarch64-linux-android.json",
+      "manifest": "apps/bluefin-android/rust/Cargo.toml",
+      "lock_sha256": "02fe97cb04c85e32ad1fa675c44d4c092ffc0f449cb66ae01ebb13beb443c7c2",
+      "default_candidates": 351,
+      "added": [
+        "age 0.13.0",
+        "age-core 0.13.0",
+        "bech32 0.12.0",
+        "bluefin-native-remote 0.1.0",
+        "cookie-factory 0.3.3",
+        "fluent 0.17.0",
+        "fluent-bundle 0.16.0",
+        "fluent-langneg 0.13.1",
+        "fluent-syntax 0.12.0",
+        "futures 0.3.34",
+        "futures-executor 0.3.34",
+        "hpke 0.15.3",
+        "i18n-embed 0.16.0",
+        "intl-memoizer 0.5.3",
+        "intl_pluralrules 7.0.2",
+        "io_tee 0.1.1",
+        "nom 8.0.0",
+        "p521 0.14.1",
+        "pbkdf2 0.13.0",
+        "redb 5.0.1",
+        "rust-embed 8.14.0",
+        "rust-embed-utils 8.14.0",
+        "salsa20 0.11.0",
+        "same-file 1.0.6",
+        "scrypt 0.12.0",
+        "secrecy 0.10.3",
+        "turboshake 0.7.1",
+        "type-map 0.5.1",
+        "unic-langid 0.9.6",
+        "unic-langid-impl 0.9.6",
+        "walkdir 2.5.1",
+        "x-wing 0.1.1"
+      ]
+    },
+    {
+      "index": "android-armv7-linux-androideabi.json",
+      "manifest": "apps/bluefin-android/rust/Cargo.toml",
+      "lock_sha256": "02fe97cb04c85e32ad1fa675c44d4c092ffc0f449cb66ae01ebb13beb443c7c2",
+      "default_candidates": 349,
+      "added": [
+        "age 0.13.0",
+        "age-core 0.13.0",
+        "bech32 0.12.0",
+        "bluefin-native-remote 0.1.0",
+        "cookie-factory 0.3.3",
+        "fluent 0.17.0",
+        "fluent-bundle 0.16.0",
+        "fluent-langneg 0.13.1",
+        "fluent-syntax 0.12.0",
+        "futures 0.3.34",
+        "futures-executor 0.3.34",
+        "hpke 0.15.3",
+        "i18n-embed 0.16.0",
+        "intl-memoizer 0.5.3",
+        "intl_pluralrules 7.0.2",
+        "io_tee 0.1.1",
+        "nom 8.0.0",
+        "p521 0.14.1",
+        "pbkdf2 0.13.0",
+        "redb 5.0.1",
+        "rust-embed 8.14.0",
+        "rust-embed-utils 8.14.0",
+        "salsa20 0.11.0",
+        "same-file 1.0.6",
+        "scrypt 0.12.0",
+        "secrecy 0.10.3",
+        "turboshake 0.7.1",
+        "type-map 0.5.1",
+        "unic-langid 0.9.6",
+        "unic-langid-impl 0.9.6",
+        "walkdir 2.5.1",
+        "x-wing 0.1.1"
+      ]
+    },
+    {
+      "index": "android-x86_64-linux-android.json",
+      "manifest": "apps/bluefin-android/rust/Cargo.toml",
+      "lock_sha256": "02fe97cb04c85e32ad1fa675c44d4c092ffc0f449cb66ae01ebb13beb443c7c2",
+      "default_candidates": 352,
+      "added": [
+        "age 0.13.0",
+        "age-core 0.13.0",
+        "bech32 0.12.0",
+        "bluefin-native-remote 0.1.0",
+        "cookie-factory 0.3.3",
+        "fluent 0.17.0",
+        "fluent-bundle 0.16.0",
+        "fluent-langneg 0.13.1",
+        "fluent-syntax 0.12.0",
+        "futures 0.3.34",
+        "futures-executor 0.3.34",
+        "hpke 0.15.3",
+        "i18n-embed 0.16.0",
+        "intl-memoizer 0.5.3",
+        "intl_pluralrules 7.0.2",
+        "io_tee 0.1.1",
+        "nom 8.0.0",
+        "p521 0.14.1",
+        "pbkdf2 0.13.0",
+        "redb 5.0.1",
+        "rust-embed 8.14.0",
+        "rust-embed-utils 8.14.0",
+        "salsa20 0.11.0",
+        "same-file 1.0.6",
+        "scrypt 0.12.0",
+        "secrecy 0.10.3",
+        "turboshake 0.7.1",
+        "type-map 0.5.1",
+        "unic-langid 0.9.6",
+        "unic-langid-impl 0.9.6",
+        "walkdir 2.5.1",
+        "x-wing 0.1.1"
+      ]
+    },
+    {
+      "index": "apple-aarch64-apple-ios-macabi.json",
+      "manifest": "apps/bluefin-apple/rust/Cargo.toml",
+      "lock_sha256": "dbfc5b51be66e272b3895b7fe0494ad2dbb094456f7942aef2955225fe16c38a",
+      "default_candidates": 345,
+      "added": [
+        "age 0.13.0",
+        "age-core 0.13.0",
+        "bech32 0.12.0",
+        "cookie-factory 0.3.3",
+        "fluent 0.17.0",
+        "fluent-bundle 0.16.0",
+        "fluent-langneg 0.13.1",
+        "fluent-syntax 0.12.0",
+        "futures 0.3.34",
+        "futures-executor 0.3.34",
+        "hpke 0.15.3",
+        "i18n-embed 0.16.0",
+        "intl-memoizer 0.5.3",
+        "intl_pluralrules 7.0.2",
+        "io_tee 0.1.1",
+        "nom 8.0.0",
+        "p521 0.14.1",
+        "pbkdf2 0.13.0",
+        "redb 5.0.1",
+        "rust-embed 8.14.0",
+        "rust-embed-utils 8.14.0",
+        "salsa20 0.11.0",
+        "same-file 1.0.6",
+        "scrypt 0.12.0",
+        "secrecy 0.10.3",
+        "thiserror 1.0.69",
+        "turboshake 0.7.1",
+        "type-map 0.5.1",
+        "unic-langid 0.9.6",
+        "unic-langid-impl 0.9.6",
+        "walkdir 2.5.1",
+        "x-wing 0.1.1"
+      ]
+    },
+    {
+      "index": "apple-aarch64-apple-ios-sim.json",
+      "manifest": "apps/bluefin-apple/rust/Cargo.toml",
+      "lock_sha256": "dbfc5b51be66e272b3895b7fe0494ad2dbb094456f7942aef2955225fe16c38a",
+      "default_candidates": 345,
+      "added": [
+        "age 0.13.0",
+        "age-core 0.13.0",
+        "bech32 0.12.0",
+        "cookie-factory 0.3.3",
+        "fluent 0.17.0",
+        "fluent-bundle 0.16.0",
+        "fluent-langneg 0.13.1",
+        "fluent-syntax 0.12.0",
+        "futures 0.3.34",
+        "futures-executor 0.3.34",
+        "hpke 0.15.3",
+        "i18n-embed 0.16.0",
+        "intl-memoizer 0.5.3",
+        "intl_pluralrules 7.0.2",
+        "io_tee 0.1.1",
+        "nom 8.0.0",
+        "p521 0.14.1",
+        "pbkdf2 0.13.0",
+        "redb 5.0.1",
+        "rust-embed 8.14.0",
+        "rust-embed-utils 8.14.0",
+        "salsa20 0.11.0",
+        "same-file 1.0.6",
+        "scrypt 0.12.0",
+        "secrecy 0.10.3",
+        "thiserror 1.0.69",
+        "turboshake 0.7.1",
+        "type-map 0.5.1",
+        "unic-langid 0.9.6",
+        "unic-langid-impl 0.9.6",
+        "walkdir 2.5.1",
+        "x-wing 0.1.1"
+      ]
+    },
+    {
+      "index": "apple-aarch64-apple-ios.json",
+      "manifest": "apps/bluefin-apple/rust/Cargo.toml",
+      "lock_sha256": "dbfc5b51be66e272b3895b7fe0494ad2dbb094456f7942aef2955225fe16c38a",
+      "default_candidates": 345,
+      "added": [
+        "age 0.13.0",
+        "age-core 0.13.0",
+        "bech32 0.12.0",
+        "cookie-factory 0.3.3",
+        "fluent 0.17.0",
+        "fluent-bundle 0.16.0",
+        "fluent-langneg 0.13.1",
+        "fluent-syntax 0.12.0",
+        "futures 0.3.34",
+        "futures-executor 0.3.34",
+        "hpke 0.15.3",
+        "i18n-embed 0.16.0",
+        "intl-memoizer 0.5.3",
+        "intl_pluralrules 7.0.2",
+        "io_tee 0.1.1",
+        "nom 8.0.0",
+        "p521 0.14.1",
+        "pbkdf2 0.13.0",
+        "redb 5.0.1",
+        "rust-embed 8.14.0",
+        "rust-embed-utils 8.14.0",
+        "salsa20 0.11.0",
+        "same-file 1.0.6",
+        "scrypt 0.12.0",
+        "secrecy 0.10.3",
+        "thiserror 1.0.69",
+        "turboshake 0.7.1",
+        "type-map 0.5.1",
+        "unic-langid 0.9.6",
+        "unic-langid-impl 0.9.6",
+        "walkdir 2.5.1",
+        "x-wing 0.1.1"
+      ]
+    },
+    {
+      "index": "apple-aarch64-apple-tvos-sim.json",
+      "manifest": "apps/bluefin-apple/rust/Cargo.toml",
+      "lock_sha256": "dbfc5b51be66e272b3895b7fe0494ad2dbb094456f7942aef2955225fe16c38a",
+      "default_candidates": 345,
+      "added": [
+        "age 0.13.0",
+        "age-core 0.13.0",
+        "bech32 0.12.0",
+        "cookie-factory 0.3.3",
+        "fluent 0.17.0",
+        "fluent-bundle 0.16.0",
+        "fluent-langneg 0.13.1",
+        "fluent-syntax 0.12.0",
+        "futures 0.3.34",
+        "futures-executor 0.3.34",
+        "hpke 0.15.3",
+        "i18n-embed 0.16.0",
+        "intl-memoizer 0.5.3",
+        "intl_pluralrules 7.0.2",
+        "io_tee 0.1.1",
+        "nom 8.0.0",
+        "p521 0.14.1",
+        "pbkdf2 0.13.0",
+        "redb 5.0.1",
+        "rust-embed 8.14.0",
+        "rust-embed-utils 8.14.0",
+        "salsa20 0.11.0",
+        "same-file 1.0.6",
+        "scrypt 0.12.0",
+        "secrecy 0.10.3",
+        "thiserror 1.0.69",
+        "turboshake 0.7.1",
+        "type-map 0.5.1",
+        "unic-langid 0.9.6",
+        "unic-langid-impl 0.9.6",
+        "walkdir 2.5.1",
+        "x-wing 0.1.1"
+      ]
+    },
+    {
+      "index": "apple-aarch64-apple-tvos.json",
+      "manifest": "apps/bluefin-apple/rust/Cargo.toml",
+      "lock_sha256": "dbfc5b51be66e272b3895b7fe0494ad2dbb094456f7942aef2955225fe16c38a",
+      "default_candidates": 345,
+      "added": [
+        "age 0.13.0",
+        "age-core 0.13.0",
+        "bech32 0.12.0",
+        "cookie-factory 0.3.3",
+        "fluent 0.17.0",
+        "fluent-bundle 0.16.0",
+        "fluent-langneg 0.13.1",
+        "fluent-syntax 0.12.0",
+        "futures 0.3.34",
+        "futures-executor 0.3.34",
+        "hpke 0.15.3",
+        "i18n-embed 0.16.0",
+        "intl-memoizer 0.5.3",
+        "intl_pluralrules 7.0.2",
+        "io_tee 0.1.1",
+        "nom 8.0.0",
+        "p521 0.14.1",
+        "pbkdf2 0.13.0",
+        "redb 5.0.1",
+        "rust-embed 8.14.0",
+        "rust-embed-utils 8.14.0",
+        "salsa20 0.11.0",
+        "same-file 1.0.6",
+        "scrypt 0.12.0",
+        "secrecy 0.10.3",
+        "thiserror 1.0.69",
+        "turboshake 0.7.1",
+        "type-map 0.5.1",
+        "unic-langid 0.9.6",
+        "unic-langid-impl 0.9.6",
+        "walkdir 2.5.1",
+        "x-wing 0.1.1"
+      ]
+    },
+    {
+      "index": "apple-aarch64-apple-visionos-sim.json",
+      "manifest": "apps/bluefin-apple/rust/Cargo.toml",
+      "lock_sha256": "dbfc5b51be66e272b3895b7fe0494ad2dbb094456f7942aef2955225fe16c38a",
+      "default_candidates": 345,
+      "added": [
+        "age 0.13.0",
+        "age-core 0.13.0",
+        "bech32 0.12.0",
+        "cookie-factory 0.3.3",
+        "fluent 0.17.0",
+        "fluent-bundle 0.16.0",
+        "fluent-langneg 0.13.1",
+        "fluent-syntax 0.12.0",
+        "futures 0.3.34",
+        "futures-executor 0.3.34",
+        "hpke 0.15.3",
+        "i18n-embed 0.16.0",
+        "intl-memoizer 0.5.3",
+        "intl_pluralrules 7.0.2",
+        "io_tee 0.1.1",
+        "nom 8.0.0",
+        "p521 0.14.1",
+        "pbkdf2 0.13.0",
+        "redb 5.0.1",
+        "rust-embed 8.14.0",
+        "rust-embed-utils 8.14.0",
+        "salsa20 0.11.0",
+        "same-file 1.0.6",
+        "scrypt 0.12.0",
+        "secrecy 0.10.3",
+        "thiserror 1.0.69",
+        "turboshake 0.7.1",
+        "type-map 0.5.1",
+        "unic-langid 0.9.6",
+        "unic-langid-impl 0.9.6",
+        "walkdir 2.5.1",
+        "x-wing 0.1.1"
+      ]
+    },
+    {
+      "index": "apple-aarch64-apple-visionos.json",
+      "manifest": "apps/bluefin-apple/rust/Cargo.toml",
+      "lock_sha256": "dbfc5b51be66e272b3895b7fe0494ad2dbb094456f7942aef2955225fe16c38a",
+      "default_candidates": 345,
+      "added": [
+        "age 0.13.0",
+        "age-core 0.13.0",
+        "bech32 0.12.0",
+        "cookie-factory 0.3.3",
+        "fluent 0.17.0",
+        "fluent-bundle 0.16.0",
+        "fluent-langneg 0.13.1",
+        "fluent-syntax 0.12.0",
+        "futures 0.3.34",
+        "futures-executor 0.3.34",
+        "hpke 0.15.3",
+        "i18n-embed 0.16.0",
+        "intl-memoizer 0.5.3",
+        "intl_pluralrules 7.0.2",
+        "io_tee 0.1.1",
+        "nom 8.0.0",
+        "p521 0.14.1",
+        "pbkdf2 0.13.0",
+        "redb 5.0.1",
+        "rust-embed 8.14.0",
+        "rust-embed-utils 8.14.0",
+        "salsa20 0.11.0",
+        "same-file 1.0.6",
+        "scrypt 0.12.0",
+        "secrecy 0.10.3",
+        "thiserror 1.0.69",
+        "turboshake 0.7.1",
+        "type-map 0.5.1",
+        "unic-langid 0.9.6",
+        "unic-langid-impl 0.9.6",
+        "walkdir 2.5.1",
+        "x-wing 0.1.1"
+      ]
+    },
+    {
+      "index": "apple-x86_64-apple-ios-macabi.json",
+      "manifest": "apps/bluefin-apple/rust/Cargo.toml",
+      "lock_sha256": "dbfc5b51be66e272b3895b7fe0494ad2dbb094456f7942aef2955225fe16c38a",
+      "default_candidates": 346,
+      "added": [
+        "age 0.13.0",
+        "age-core 0.13.0",
+        "bech32 0.12.0",
+        "cookie-factory 0.3.3",
+        "fluent 0.17.0",
+        "fluent-bundle 0.16.0",
+        "fluent-langneg 0.13.1",
+        "fluent-syntax 0.12.0",
+        "futures 0.3.34",
+        "futures-executor 0.3.34",
+        "hpke 0.15.3",
+        "i18n-embed 0.16.0",
+        "intl-memoizer 0.5.3",
+        "intl_pluralrules 7.0.2",
+        "io_tee 0.1.1",
+        "nom 8.0.0",
+        "p521 0.14.1",
+        "pbkdf2 0.13.0",
+        "redb 5.0.1",
+        "rust-embed 8.14.0",
+        "rust-embed-utils 8.14.0",
+        "salsa20 0.11.0",
+        "same-file 1.0.6",
+        "scrypt 0.12.0",
+        "secrecy 0.10.3",
+        "thiserror 1.0.69",
+        "turboshake 0.7.1",
+        "type-map 0.5.1",
+        "unic-langid 0.9.6",
+        "unic-langid-impl 0.9.6",
+        "walkdir 2.5.1",
+        "x-wing 0.1.1"
+      ]
+    }
+  ],
+  "packages": [
+    {
+      "package": "age",
+      "version": "0.13.0",
+      "license": "MIT OR Apache-2.0",
+      "source": "95f35d5e320f07d2c0119da5394661991ec1044b79501ba52df3605b3da22b28",
+      "texts": [
+        {
+          "origin": "https://github.com/str4d/rage/blob/be76859e15521b697a69a22db6dd6253027a9fc0/LICENSE-APACHE",
+          "sha256": "3708458dee7f359ac6c9c5558023ed481be87e5372c43ebd7f2ca7ad23c12026"
+        },
+        {
+          "origin": "https://github.com/str4d/rage/blob/be76859e15521b697a69a22db6dd6253027a9fc0/LICENSE-MIT",
+          "sha256": "fe56c030c2d8c3404a37fe711cebb27ebea13d0aacf7e3524db4198335ad8cd1"
+        }
+      ]
+    },
+    {
+      "package": "age-core",
+      "version": "0.13.0",
+      "license": "MIT OR Apache-2.0",
+      "source": "4fec8d9af92971545a2b51441bc3d88350efc5ef4b66ab09217fb6837f44c577",
+      "texts": [
+        {
+          "origin": "https://github.com/str4d/rage/blob/be76859e15521b697a69a22db6dd6253027a9fc0/LICENSE-APACHE",
+          "sha256": "3708458dee7f359ac6c9c5558023ed481be87e5372c43ebd7f2ca7ad23c12026"
+        },
+        {
+          "origin": "https://github.com/str4d/rage/blob/be76859e15521b697a69a22db6dd6253027a9fc0/LICENSE-MIT",
+          "sha256": "fe56c030c2d8c3404a37fe711cebb27ebea13d0aacf7e3524db4198335ad8cd1"
+        }
+      ]
+    },
+    {
+      "package": "bech32",
+      "version": "0.12.0",
+      "license": "MIT",
+      "source": "efbd3e1070bbdf4cd88a75264e18e8a26f7cb5c6949eadf0ceb85fb159cf08f8",
+      "texts": [
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "9877c7b48cde1462f4e8688263aa96f3f1bd9717250718d3d2d9ebb031414fb9"
+        }
+      ]
+    },
+    {
+      "package": "bluefin-desktop-native",
+      "version": "0.1.0",
+      "license": "GPL-3.0-only",
+      "source": "apps/bluefin-gpui/desktop/native",
+      "texts": [
+        {
+          "origin": "Bluefin LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        }
+      ]
+    },
+    {
+      "package": "bluefin-native-remote",
+      "version": "0.1.0",
+      "license": "GPL-3.0-only",
+      "source": "apps/bluefin-apple/native-remote",
+      "texts": [
+        {
+          "origin": "Bluefin LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        }
+      ]
+    },
+    {
+      "package": "bluefin-remote-mac-capture",
+      "version": "0.1.0",
+      "license": "GPL-3.0-only",
+      "source": "apps/bluefin-apple/tools/mac-capture",
+      "texts": [
+        {
+          "origin": "Bluefin LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        }
+      ]
+    },
+    {
+      "package": "cookie-factory",
+      "version": "0.3.3",
+      "license": "MIT",
+      "source": "9885fa71e26b8ab7855e2ec7cae6e9b380edff76cd052e07c683a0319d51b3a2",
+      "texts": [
+        {
+          "origin": "https://github.com/rust-bakery/cookie-factory/blob/d36b805dbd7dd65f2df947235c5bcc573afe2c76/LICENSES/MIT.txt",
+          "sha256": "d09216dc1ea5f273997667935a8d6514d80f00b89fb6954ecc3a43e0a6e360de"
+        }
+      ]
+    },
+    {
+      "package": "fluent",
+      "version": "0.17.0",
+      "license": "Apache-2.0 OR MIT",
+      "source": "8137a6d5a2c50d6b0ebfcb9aaa91a28154e0a70605f112d30cb0cd4a78670477",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "5db2b182453ff32ed40f7da63589c9667a3f8bd8b16b1471b152caae56f77e45"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "49c0b000c03731d9e3970dc059ad4ca345d773681f4a612b0024435b663e0220"
+        }
+      ]
+    },
+    {
+      "package": "fluent-bundle",
+      "version": "0.16.0",
+      "license": "Apache-2.0 OR MIT",
+      "source": "01203cb8918f5711e73891b347816d932046f95f54207710bda99beaeb423bf4",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "5db2b182453ff32ed40f7da63589c9667a3f8bd8b16b1471b152caae56f77e45"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "49c0b000c03731d9e3970dc059ad4ca345d773681f4a612b0024435b663e0220"
+        }
+      ]
+    },
+    {
+      "package": "fluent-langneg",
+      "version": "0.13.1",
+      "license": "Apache-2.0 OR MIT",
+      "source": "7eebbe59450baee8282d71676f3bfed5689aeab00b27545e83e5f14b1195e8b0",
+      "texts": [
+        {
+          "origin": "https://github.com/projectfluent/fluent-langneg-rs/blob/7fdc590466ea63ca2367ac10fb1b881fe561f1a8/LICENSE-APACHE",
+          "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"
+        },
+        {
+          "origin": "https://github.com/projectfluent/fluent-langneg-rs/blob/7fdc590466ea63ca2367ac10fb1b881fe561f1a8/LICENSE-MIT",
+          "sha256": "016fcc02048817d628b04b140c54db290fd9d29a5e8a55b77871194e810716ac"
+        }
+      ]
+    },
+    {
+      "package": "fluent-syntax",
+      "version": "0.12.0",
+      "license": "Apache-2.0 OR MIT",
+      "source": "54f0d287c53ffd184d04d8677f590f4ac5379785529e5e08b1c8083acdd5c198",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "5db2b182453ff32ed40f7da63589c9667a3f8bd8b16b1471b152caae56f77e45"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "49c0b000c03731d9e3970dc059ad4ca345d773681f4a612b0024435b663e0220"
+        }
+      ]
+    },
+    {
+      "package": "futures",
+      "version": "0.3.34",
+      "license": "MIT OR Apache-2.0",
+      "source": "9a31d2a3fbaaeb2af2368bbdd904aa8e812d3c04a1ee10d3171f52d556e5d0a3",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd"
+        }
+      ]
+    },
+    {
+      "package": "futures-executor",
+      "version": "0.3.34",
+      "license": "MIT OR Apache-2.0",
+      "source": "031b47cf1a3c6cc8bc2fc76cd437f521619387907d469316e7c0bc278f1f5432",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd"
+        }
+      ]
+    },
+    {
+      "package": "hpke",
+      "version": "0.15.3",
+      "license": "MIT/Apache-2.0",
+      "source": "3b4701beb608543585b5bfe6bb8e8b3cad9ed9164146917f438d40bd02878b38",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "a84d077b0e89c9322485227b8ab5b3c7b7733add58d53124212013865d30b025"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "0967d697f9129783cb9393d02db2840182e24adf100f34f74f13d4c30f482be9"
+        }
+      ]
+    },
+    {
+      "package": "i18n-embed",
+      "version": "0.16.0",
+      "license": "MIT",
+      "source": "a217bbb075dcaefb292efa78897fc0678245ca67f265d12c351e42268fcb0305",
+      "texts": [
+        {
+          "origin": "LICENSE.txt",
+          "sha256": "a1d2bd09632724b23c62b05e2fd0dc26c5c9d21b409594cf7da1a1aba555f802"
+        }
+      ]
+    },
+    {
+      "package": "intl-memoizer",
+      "version": "0.5.3",
+      "license": "Apache-2.0 OR MIT",
+      "source": "310da2e345f5eb861e7a07ee182262e94975051db9e4223e909ba90f392f163f",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "5db2b182453ff32ed40f7da63589c9667a3f8bd8b16b1471b152caae56f77e45"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "49c0b000c03731d9e3970dc059ad4ca345d773681f4a612b0024435b663e0220"
+        }
+      ]
+    },
+    {
+      "package": "intl_pluralrules",
+      "version": "7.0.2",
+      "license": "Apache-2.0/MIT",
+      "source": "078ea7b7c29a2b4df841a7f6ac8775ff6074020c6776d48491ce2268e068f972",
+      "texts": [
+        {
+          "origin": "https://github.com/zbraniecki/pluralrules/blob/d0715d5b7cca72e228d6e6c4de154bd30dfdd06a/intl_pluralrules/LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        },
+        {
+          "origin": "https://github.com/zbraniecki/pluralrules/blob/d0715d5b7cca72e228d6e6c4de154bd30dfdd06a/intl_pluralrules/LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ]
+    },
+    {
+      "package": "io_tee",
+      "version": "0.1.1",
+      "license": "MIT OR Apache-2.0",
+      "source": "4b3f7cef34251886990511df1c61443aa928499d598a9473929ab5a90a527304",
+      "texts": [
+        {
+          "origin": "README.md (license and contribution terms)",
+          "sha256": "9de286725450e7036d60c1afd456252280d5c444b2554fb05f66afb93af81387"
+        },
+        {
+          "origin": "Apache-2.0 standard text referenced by upstream | https://www.apache.org/licenses/LICENSE-2.0.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        }
+      ]
+    },
+    {
+      "package": "nom",
+      "version": "8.0.0",
+      "license": "MIT",
+      "source": "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405",
+      "texts": [
+        {
+          "origin": "LICENSE",
+          "sha256": "4dbda04344456f09a7a588140455413a9ac59b6b26a1ef7cdf9c800c012d87f0"
+        }
+      ]
+    },
+    {
+      "package": "p521",
+      "version": "0.14.1",
+      "license": "Apache-2.0 OR MIT",
+      "source": "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "d8c4ab431f20da8452c9a217084163822e5fd9d134e1343903c929f2859fc8fd"
+        },
+        {
+          "origin": "src/arithmetic/field.rs (source comment)",
+          "sha256": "811d179b6074b27ec2b615a04f6bf4a0397a44c89bb589ddfbe2063779328b53"
+        }
+      ]
+    },
+    {
+      "package": "pbkdf2",
+      "version": "0.13.0",
+      "license": "MIT OR Apache-2.0",
+      "source": "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "8ea5cea8ddecc46a64a004406414d25529fca7eb71cfd8c0cfe49c343bff79c5"
+        }
+      ]
+    },
+    {
+      "package": "redb",
+      "version": "5.0.1",
+      "license": "MIT OR Apache-2.0",
+      "source": "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "9dc47584f810f4a0f88197b590bf428b154dc5a7f87237c06a39720241e0461f"
+        },
+        {
+          "origin": "src/tree_store/page_store/xxh3.rs (source comment)",
+          "sha256": "0854a9c25b320c11be79fbf1a388075eb790917e31c09d41bae3ca83ac2af235"
+        }
+      ]
+    },
+    {
+      "package": "rust-embed",
+      "version": "8.14.0",
+      "license": "MIT",
+      "source": "e98f580cf7a2863aeb6827800283f52cbe6fb3f3bb7c1843783f903c16dcb8ad",
+      "texts": [
+        {
+          "origin": "LICENSE",
+          "sha256": "d517148a36db1081efe894d3534c5c3d2694d1fea434f8b0c5a5871016374495"
+        }
+      ]
+    },
+    {
+      "package": "rust-embed-utils",
+      "version": "8.14.0",
+      "license": "MIT",
+      "source": "915e33dccbe7deb2b8a342dc4c517503fe85e0230ddbae40a4fb0220493dad9b",
+      "texts": [
+        {
+          "origin": "LICENSE",
+          "sha256": "d517148a36db1081efe894d3534c5c3d2694d1fea434f8b0c5a5871016374495"
+        }
+      ]
+    },
+    {
+      "package": "rust_h264",
+      "version": "0.6.1",
+      "license": "MIT OR Apache-2.0",
+      "source": "49a852e1544c48fba7d072620420c602f195092e3774655584ef5e4e6fd056a9",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "f96425ecb67b7cceb5f0b6b4891bd2a9e9b3aeb8a45ce3a2fd80716e87357612"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "d587ec46ffb8dc009e7d278335f44c97b5b8eb8c064e8bedbd8699773fdb00cd"
+        }
+      ]
+    },
+    {
+      "package": "salsa20",
+      "version": "0.11.0",
+      "license": "MIT OR Apache-2.0",
+      "source": "2f874456e72520ff1375a06c588eaf074b0f01f9e9e1aada45bd9b7954a6e42c",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "6bfc9e0412997fc00de5379aa3b2e919449d2adee1aee3b0cb9ee0a5fd367956"
+        }
+      ]
+    },
+    {
+      "package": "same-file",
+      "version": "1.0.6",
+      "license": "Unlicense/MIT",
+      "source": "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502",
+      "texts": [
+        {
+          "origin": "COPYING",
+          "sha256": "01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "cb3c929a05e6cbc9de9ab06a4c57eeb60ca8c724bef6c138c87d3a577e27aa14"
+        },
+        {
+          "origin": "UNLICENSE",
+          "sha256": "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c"
+        }
+      ]
+    },
+    {
+      "package": "scrypt",
+      "version": "0.12.0",
+      "license": "MIT OR Apache-2.0",
+      "source": "d87af57419b594aa23fa95f09f0e06d80d84ba01c26148c43844cad6ff4485f0",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "57a4d75c1d095bb94754a478f3cd15e60ac66a5c5627d844be01a918eea5fe88"
+        }
+      ]
+    },
+    {
+      "package": "secrecy",
+      "version": "0.10.3",
+      "license": "Apache-2.0 OR MIT",
+      "source": "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "1264c45618bccf48df48b9e9beefdc704dc094ddedccf5ddef0243a031b9e114"
+        }
+      ]
+    },
+    {
+      "package": "thiserror",
+      "version": "1.0.69",
+      "license": "MIT OR Apache-2.0",
+      "source": "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ]
+    },
+    {
+      "package": "turboshake",
+      "version": "0.7.1",
+      "license": "MIT OR Apache-2.0",
+      "source": "f892c6904b0bd5a9241eac848347abcbbbd2b9f3892bad23ac3e6efab8d6f06a",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "083cb05a34eb9c78faf69aa49674ec30d1eadbdc2042473644992786e6c8249b"
+        }
+      ]
+    },
+    {
+      "package": "type-map",
+      "version": "0.5.1",
+      "license": "MIT/Apache-2.0",
+      "source": "cb30dbbd9036155e74adad6812e9898d03ec374946234fbcebd5dfc7b9187b90",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "f70ebc7cddd5befd46ce2aa9a8782deb7b59ac9fd55e8c0e10647d1ac66cecd1"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "b47fb719a40d9ef9c8e3be525c41ce129c46d613cfc96a91bddd7c19dcebf7a1"
+        }
+      ]
+    },
+    {
+      "package": "unic-langid",
+      "version": "0.9.6",
+      "license": "MIT OR Apache-2.0",
+      "source": "a28ba52c9b05311f4f6e62d5d9d46f094bd6e84cb8df7b3ef952748d752a7d05",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ]
+    },
+    {
+      "package": "unic-langid-impl",
+      "version": "0.9.6",
+      "license": "MIT OR Apache-2.0",
+      "source": "dce1bf08044d4b7a94028c93786f8566047edc11110595914de93362559bc658",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ]
+    },
+    {
+      "package": "walkdir",
+      "version": "2.5.1",
+      "license": "Unlicense/MIT",
+      "source": "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403",
+      "texts": [
+        {
+          "origin": "COPYING",
+          "sha256": "01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f"
+        },
+        {
+          "origin": "UNLICENSE",
+          "sha256": "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c"
+        }
+      ]
+    },
+    {
+      "package": "x-wing",
+      "version": "0.1.1",
+      "license": "Apache-2.0 OR MIT",
+      "source": "01576e56599d01d75c5efcd5b30fa5de29e776f5a225e43fbf8c92c7302d4c8b",
+      "texts": [
+        {
+          "origin": "LICENSE-APACHE",
+          "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+        },
+        {
+          "origin": "LICENSE-MIT",
+          "sha256": "d0fb27c23e807f1fc6f506d161984b294a1f05c9888ae31f056d1712685948ad"
+        }
+      ]
+    }
+  ]
+}

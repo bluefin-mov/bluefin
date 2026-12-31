@@ -565,7 +565,7 @@ impl Bluefin {
                 Row::Remote=>("Bluefin Remote".into(),"Choose a linked screen or open a paired Moonlight Web gateway to control your gaming PC.".into(),"Desktop play needs a paired gateway".into()),
                 Row::Receive=>("Receive a cartridge from a phone".into(),"Scan a private code. Send a cartridge or CHIP-8 game to this screen and use the phone to play.".into(),"Only send games you are allowed to transfer".into()),
                 Row::PhonePlay=>("Play with a phone".into(),"Scan this screen, choose one of seven included games on your phone and use it as your controller.".into(),"1 player  ·  No download or game file needed".into()),
-                Row::Phone=>("Run CHIP-8 on another device".into(),"Use a phone or tablet to run your .ch8 file. This screen shows the game. You can invite a second phone as the controller.".into(),"Bluefin Connect  ·  The file stays on the other device".into()),
+                Row::Phone=>("Run a game on another device".into(),"Choose an arcade game or a .ch8 file on a phone or tablet. Watch here and invite a second phone to control it.".into(),"Bluefin Connect  ·  The file stays on the other device".into()),
                 Row::Route(r)=>(r.title().into(),r.explanation().into(),r.action().into()),
                 #[cfg(not(target_os="tvos"))]
                 Row::Files if g.system.is_some()=>("Add game files".into(),g.system.unwrap().files().into(),"Choose files from this device".into()),
@@ -826,7 +826,7 @@ impl Bluefin {
         let title = match play {
             Play::Receive => "Receive a cartridge".to_string(),
             Play::Lobby => "Play with a phone".to_string(),
-            Play::Display => "CHIP-8 display".to_string(),
+            Play::Display => "Game display".to_string(),
             Play::Setup(route) => route.title().to_string(),
             _ => g.rows[g.index].title.clone(),
         };
@@ -915,7 +915,7 @@ impl Bluefin {
             if g.can_control() {
                 guide = guide.child(text(
                     if matches!(play, Play::Display) {
-                        "Use the phone keypad or move to a key here and press Select."
+                        "Use the phone controls or select a key here. In arcade games, 2, 4, 6 and 8 move and 5 is the action button."
                     } else {
                         "Menu → Invite controller. On the phone, use 2, 4, 6 and 8 to move and 5 to select."
                     }, size - 1., MINT,
@@ -1152,7 +1152,7 @@ impl Bluefin {
             ),
             Play::Display if g.image.is_none() => (
                 "Bluefin Connect".into(),
-                "Choose a .ch8 file on your phone or tablet. Keep that page open.",
+                "Choose an arcade game or .ch8 file on your phone. Keep that page open.",
             ),
             Play::Display => ("Running on the other device".into(), ""),
             Play::Chip(b) => {

@@ -30,6 +30,16 @@ class NativeRemoteVideoTest {
     private val outputs = mutableListOf<Output>()
     private fun receiver() = NativeRemoteVideo { Output(it).also(outputs::add) }
 
+    @Test fun revocationStopsTransportEvenBeforeTheFirstPictureAndOnlyOnce() {
+        var stops = 0
+        val video = NativeRemoteVideo(onRevoked = { stops++ }) { error("Retired") }
+        video.revoke()
+        assertEquals(1, stops)
+        assertFalse(video.render(0, sps, pps, idr))
+        video.close()
+        assertEquals(1, stops)
+    }
+
     @Test fun realParameterSetsAndMultiNalPicturesPreserveTimingAndCallerBytes() {
         val source = sps.copyOf()
         val sample = idr.copyOf()

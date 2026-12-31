@@ -56,6 +56,45 @@ impl Permissions {
     }
 }
 
+/// Whether a completed, previously authorized call may start a *fresh* attempt.
+/// Never reuses queued events, displayed images or wire grants.
+/// Retrying a failed authentication is a separate user action.
+pub fn retry_delay_ms(
+    attempts: u8,
+    had_picture: bool,
+    same_link: bool,
+    clean_exit: bool,
+    cancelled: bool,
+) -> Option<u32> {
+    if !had_picture || !same_link || !clean_exit || cancelled {
+        return None;
+    }
+    match attempts {
+        0 => Some(250),
+        1 => Some(500),
+        2 => Some(1000),
+        _ => None,
+    }
+}
+
+/// A stale button edge may include the only release of an active key.
+/// Silent loss is safe only for sound. Never emit a packet after revocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pending {
+    Send,
+    DiscardAudio,
+    Stop,
+}
+
+pub fn pending_packet(grant: Permissions, kind: u8, age_ms: u64) -> Pending {
+    match kind {
+        4 if grant.input() && age_ms < 100 => Pending::Send,
+        12 if grant.audio() && age_ms < 40 => Pending::Send,
+        12 if grant.audio() => Pending::DiscardAudio,
+        _ => Pending::Stop,
+    }
+}
+
 pub struct NativeView(ProtectedScreen, Permissions);
 
 impl ProtectedScreen {

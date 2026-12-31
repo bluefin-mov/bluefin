@@ -26,7 +26,7 @@ internal class NativeRemoteSurface(context: Context) : SurfaceView(context), Sur
     }
 
     // Bind on the UI thread. The call worker owns and closes the returned receiver.
-    fun bind(): NativeRemoteVideo? {
+    fun bind(onLost: () -> Unit = {}, onPicture: (Int, Int) -> Unit = { _, _ -> }, audio: (Long, ByteArray) -> Boolean = { _, _ -> false }): NativeRemoteVideo? {
         check(Looper.myLooper() == Looper.getMainLooper())
         val target = holder.surface
         if (!hasWindowFocus() || !isShown || windowVisibility != VISIBLE || !target.isValid) return null
@@ -35,8 +35,10 @@ internal class NativeRemoteSurface(context: Context) : SurfaceView(context), Sur
         lateinit var owner: VideoSurfaceOwner<NativeRemoteVideo, NativeRemoteSurface>
         lateinit var receiver: NativeRemoteVideo
         val ui = Handler(Looper.getMainLooper())
-        receiver = NativeRemoteVideo(onClosed = { ui.post { owner.close() } }) { format ->
-            SurfaceDecoder(target, format) { current === receiver && target.isValid }
+        receiver = NativeRemoteVideo(onRevoked = onLost, onClosed = { ui.post { owner.close() } }, audio = audio) { format ->
+            SurfaceDecoder(target, format, {
+                ui.post { if (current === receiver) onPicture(format.width, format.height) }
+            }) { current === receiver && target.isValid }
         }
         owner = VideoSurfaceOwner(receiver, { it.current }) { view, next ->
             view.unbind()
@@ -46,7 +48,7 @@ internal class NativeRemoteSurface(context: Context) : SurfaceView(context), Sur
         return receiver
     }
 
-    private fun unbind() {
+    fun unbind() {
         current?.revoke()
         current = null
     }
@@ -69,9 +71,11 @@ internal class NativeRemoteSurface(context: Context) : SurfaceView(context), Sur
 private class SurfaceDecoder(
     surface: Surface,
     format: NativeRemoteVideo.Format,
+    private val firstPicture: () -> Unit,
     private val active: () -> Boolean,
 ) : NativeRemoteVideo.Decoder {
     private val codec: MediaCodec
+    private var presented = false
     private var index = -1
     private val info = MediaCodec.BufferInfo()
     private val handler = Handler(Looper.getMainLooper())
@@ -130,7 +134,12 @@ private class SurfaceDecoder(
                 if (timestamp == ptsUs) rendered.countDown()
             }, handler)
             codec.releaseOutputBuffer(output, true)
-            return rendered.await(500, TimeUnit.MILLISECONDS) && active()
+            if (!rendered.await(500, TimeUnit.MILLISECONDS) || !active()) return false
+            if (!presented) {
+                presented = true
+                firstPicture()
+            }
+            return true
         }
         return false
     }

@@ -44,8 +44,18 @@ SHELL = (APP / "main.cjs", APP / "policy.cjs", APP / "preload.cjs", APP / "packa
 GRANTS = ROOMS.with_name("resource_grant.rs")
 NATIVE = ROOMS.with_name("native_avc.rs")
 NATIVE_HARNESS = HERE / "native.in"
-FILES = (ROOMS.with_name("framing.rs"), NATIVE, NATIVE_HARNESS, GRANTS, DISPLAY, *SHELL, *PLATFORM, HOST, EXTENSION, MANIFEST, PROTOCOL, CONTROL, HELD, ROOMS, BRIDGE, LINKED_BRIDGE, OWNER, UI, SETTINGS, VAULT, MEDIA, HARNESS, LINKED, LINKED_HARNESS, PASSKEY, HERE / "verify.py", PLAYBACK / "verify.py", PLAYBACK / "tools.sha256")
-COVERS = dict(device_introduction_is_bounded=4, app_command_scope=5, linked_media_authority=9, control_frame_is_exact_and_bounded=10, **{"native::exact_native_rights": 5, "native::bounded_capture_credits": 4, "native::bounded_view_only": 6, "display::exact_display": 5, "protocol::proof::control_held_transition_is_exact": 7, "protocol::proof::control_release_and_non_edges": 3}, linked_callbacks_observe_retirement=4, linked_passkey_gate_inductive=8, linked_personal_passkeys_both_required=5, linked_grant_stays_exact_and_revoked=7, linked_selection_is_exact=7, one_description_per_direction=4, other_rooms_stay_reusable=2, screen_attempt_is_terminal=3)
+APPLE = ROOT / "apps/bluefin-apple"
+BROWSER = APPLE / "native-remote"
+APPROVAL = BROWSER / "src/approval.rs"
+CALLBACK = BROWSER / "src/browser.rs"
+REFERENCES = HERE / "references.in"
+BROWSER_INPUTS = (REFERENCES, APPLE / "tools/mac-capture/src/lib.rs", APPROVAL, CALLBACK, HERE / "approval.in", BROWSER / "src/lib.rs",
+                  BROWSER / "src/bridge.rs", APPLE / "Sources/NativeRemoteSession.swift",
+                  BROWSER / "approval/grant.mjs", BROWSER / "approval/page.mjs")
+FILES = (*BROWSER_INPUTS, ROOMS.with_name("framing.rs"), NATIVE, NATIVE_HARNESS, GRANTS, DISPLAY, *SHELL, *PLATFORM, HOST, EXTENSION, MANIFEST, PROTOCOL, CONTROL, HELD, ROOMS, BRIDGE, LINKED_BRIDGE, OWNER, UI, SETTINGS, VAULT, MEDIA, HARNESS, LINKED, LINKED_HARNESS, PASSKEY, HERE / "verify.py", PLAYBACK / "verify.py", PLAYBACK / "tools.sha256")
+COVERS = dict(device_introduction_is_bounded=4, app_command_scope=5, linked_media_authority=9, control_frame_is_exact_and_bounded=10, **{"native::restart_requires_clean_end": 4, "native::pending_services_recheck_rights": 5, "native::exact_native_rights": 5, "native::bounded_capture_credits": 4, "native::bounded_view_only": 6, "display::exact_display": 5, "protocol::proof::control_held_transition_is_exact": 7, "protocol::proof::control_release_and_non_edges": 3}, linked_callbacks_observe_retirement=4, linked_passkey_gate_inductive=8, linked_personal_passkeys_both_required=5, linked_grant_stays_exact_and_revoked=7, linked_selection_is_exact=7, one_description_per_direction=4, other_rooms_stay_reusable=2, screen_attempt_is_terminal=3)
+COVERS["approval::single_browser_grant"] = 5
+COVERS["references::no_delta_after_lost_reference"] = 4
 COVERS = dict(sorted(COVERS.items()))
 PROTOCOL_FAULTS = (
     ("control_frame_is_exact_and_bounded", "[0] => Action::Pulse", "[0, ..] => Action::Pulse", "native input needs exact width kind and bounded payload"),
@@ -77,6 +87,26 @@ LINKED_FAULTS = (
      "authority always checks exact live identity certificate and revocation"),
 )
 FAULTS = (
+    ("references::no_delta_after_lost_reference", "if oversized || (!idr", "if false || (!idr",
+     "every sent frame fits and has a usable reference"),
+    ("references::no_delta_after_lost_reference", "!idr && self.need_idr.load", "false && self.need_idr.load",
+     "every sent frame fits and has a usable reference"),
+    ("approval::single_browser_grant", "presented && live && verified", "presented && verified",
+     "only live verified answers to a presented fresh request"),
+    ("approval::single_browser_grant", "verified && elapsed_ms < WINDOW_MS", "verified && elapsed_ms <= WINDOW_MS",
+     "only live verified answers to a presented fresh request"),
+    ("approval::single_browser_grant", "presented && live && verified", "presented && live",
+     "only live verified answers to a presented fresh request"),
+    ("approval::single_browser_grant", "*self = Self::Spent;\n        presented", "*self = Self::Presented;\n        presented",
+     "any first answer consumes the attempt"),
+    ("native::restart_requires_clean_end", "!same_link ||", "false ||",
+     "fresh attempts require the same live link and a clean prior picture session"),
+    ("native::restart_requires_clean_end", "!clean_exit || cancelled", "!clean_exit || false",
+     "fresh attempts require the same live link and a clean prior picture session"),
+    ("native::pending_services_recheck_rights", "grant.input() && age_ms < 100", "age_ms < 100",
+     "only live authorized input and audio may drain"),
+    ("native::pending_services_recheck_rights", "age_ms < 40", "age_ms <= 40",
+     "only live authorized input and audio may drain"),
     ("native::exact_native_rights", "Self(self.0 & peer.0)", "Self(self.0 | peer.0)",
      "neither peer can add authority"),
     ("native::exact_native_rights", "self.seen && self.allowed.input()", "self.allowed.input()",
@@ -335,18 +365,33 @@ def run(out, archive):
     require(ROOT not in out.parents and not out.exists(), "Expected a new external receipt file")
     inputs = read_inputs()
     source = production(inputs) + "\n" + inputs[LINKED_HARNESS].decode() + "\n" + inputs[CONTROL].decode()
+    browser = inputs[CALLBACK].decode()
+    for fragment in ("approval.present(elapsed(*opened), !self.ended())",
+                     "approval.finish(elapsed(opened), !self.ended(), verified)",
+                     "signature::UnparsedPublicKey::new(&signature::ED25519, &request[6..38])",
+                     "digest::digest(&digest::SHA256, &request)", "reply.send(proofs)"):
+        require(fragment in browser, "Missing live browser approval binding")
+    source += "\n" + inputs[HERE / "approval.in"].decode().replace("// PRODUCTION_APPROVAL", inputs[APPROVAL].decode())
+    bridge = inputs[BROWSER / "src/bridge.rs"].decode()
+    for fragment in ("!chain.send(unit.oversized(), unit.keyframe)", "force || enc.references.need_idr.load",
+                     "unit.into_native_packet()", "output.submit(packet)"):
+        require(fragment in bridge, "Missing ordered reference recovery binding")
+    atom, = re.findall(r"(?sm)^#\[derive\(Default\)\]\nstruct References \{.*?^\}", bridge)
+    send, = re.findall(r"(?sm)^impl References \{.*?^\}", bridge)
+    source += "\n" + inputs[REFERENCES].decode().replace("// PRODUCTION_REFERENCES", atom + "\n" + send)
     avc = inputs[NATIVE].decode()
     bound, = re.findall(r"^pub const MAX_IN_FLIGHT: u8 = .*?;$", avc, re.M)
     credit, = re.findall(r"^pub fn has_frame_credit\(.*?^\}", avc, re.M | re.S)
     grant, = re.findall(r"^#\[derive\(Default, Debug, PartialEq, Eq, Clone, Copy\)\]\nstruct Grant .*?^impl Grant \{.*?^\}", avc, re.M | re.S)
     perms, = re.findall(r"^#\[derive\(Default, Debug, PartialEq, Eq, Clone, Copy\)\]\npub struct Permissions.*?^impl Permissions \{.*?^\}", avc, re.M | re.S)
     services, = re.findall(r"^struct Session \{.*?^impl Session \{.*?^\}", avc, re.M | re.S)
+    pending = avc[avc.index("pub fn retry_delay_ms("):avc.index("pub struct NativeView(")]
     for fragment in ("state.accept(role, frame)", "Session::new(self.1)", "if ok && bytes == RENDERED",
                      "self.permits_input(role == ScreenRole::View)", "self.admit_audio(role == ScreenRole::Share",
                      "bytes == self.allowed.display()", "self.admit(role, event)", "Sample::parse(bytes)",
                      "Event::Picture(s.pts_us, s.parameters.is_some())"):
         require(fragment in avc, "Missing native screen grant binding")
-    source += "\n" + inputs[NATIVE_HARNESS].decode().replace("// PRODUCTION_NATIVE_GRANT", bound + "\n" + credit + "\n" + grant + "\n" + perms + "\n" + services)
+    source += "\n" + inputs[NATIVE_HARNESS].decode().replace("// PRODUCTION_NATIVE_GRANT", bound + "\n" + credit + "\n" + grant + "\n" + perms + "\n" + services + "\n" + pending)
     # Extract the actual constructor, rectangle and selection logic without
     # linking the platform FFI or making assumptions about monitor ordering.
     platform = inputs[PLATFORM[0]].decode()
@@ -373,7 +418,7 @@ def run(out, archive):
         (k / "protocol.rs").write_bytes(inputs[PROTOCOL] + b"\n" + inputs[HELD])
         kani = [tools["kani-driver"], "lib.rs", "--solver", "cadical", "-Z", "async-lib"]
         proof = forge.prove(k, tools["forge"], kani, ["lib.rs", "linked_screen.rs", "protocol.rs"], dict(kind="kani", harnesses=COVERS),
-                            forge.fingerprint(sources), name="bluefin-screen")
+                            forge.fingerprint(sources), name="bluefin-screen", timeout_seconds=1200)
         report["proofs"].append(proof)
         for name, before, after, reason in FAULTS:
             forge.reject(k, kani + ["--harness", name], "lib.rs", before, after,

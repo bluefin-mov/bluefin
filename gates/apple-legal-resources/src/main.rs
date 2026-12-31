@@ -264,7 +264,10 @@ fn empty_layout(root: &Path, files: &BTreeMap<PathBuf, Vec<u8>>) -> Result<Vec<P
                 "Existing build directory is not an expected empty layout",
             ));
         }
-        check_mode(directory, 0o755)?;
+        // Xcode inherits the guarded build's private umask. Only an empty
+        // pre-created layout can use 0700. We remove it with rmdir and
+        // publish a new tree with 0755 directories and 0644 files.
+        check_mode(directory, 0o755).or_else(|_| check_mode(directory, 0o700))?;
         for entry in fs::read_dir(directory)? {
             inspect(root, &entry?.path(), allowed, found)?;
         }
@@ -309,16 +312,19 @@ fn stage(root: &Path, output: &Path, selection: Option<(&str, &str)>) -> Result<
     let mut already_staged = false;
     let mut empty_output = Vec::new();
     if output.exists() {
-        let mut present = BTreeMap::new();
-        regular_files(output, output, &mut present)?;
-        if present == files {
-            already_staged = true;
-        } else if present.is_empty() {
-            empty_output = empty_layout(output, &files)?;
+        if let Ok(layout) = empty_layout(output, &files) {
+            empty_output = layout;
         } else {
-            return Err(error(
-                "Existing legal output differs; use a fresh build destination",
-            ));
+            // Populated output must still have the exact public file and
+            // directory modes. Never chmod or replace a pre-existing file.
+            let mut present = BTreeMap::new();
+            regular_files(output, output, &mut present)?;
+            if present != files {
+                return Err(error(
+                    "Existing legal output differs; use a fresh build destination",
+                ));
+            }
+            already_staged = true;
         }
     }
     let parent = output
@@ -640,6 +646,40 @@ mod tests {
         symlink("originals", source.join("first-party")).unwrap();
         assert!(stage(&source, &case.0.join("Legal"), None).is_err());
         assert!(!case.0.join("Legal").exists());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn private_xcode_skeleton_is_replaced_with_public_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let case = Case::new();
+        let source = case.source();
+        let output = case.0.join("Legal");
+        for layout in [output.clone(), case.0.join(".bluefin-legal-stage")] {
+            fs::create_dir_all(layout.join("first-party")).unwrap();
+            for dir in [&layout, &layout.join("first-party")] {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        stage(&source, &output, None).unwrap();
+        check_mode(&output, 0o755).unwrap();
+        check_mode(&output.join("first-party"), 0o755).unwrap();
+        check_mode(&output.join("first-party/LICENSE"), 0o644).unwrap();
+        stage(&source, &output, None).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn private_layout_never_reclaims_content_or_writable_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let case = Case::new();
+        let source = case.source();
+        let output = case.0.join("Legal");
+        fs::create_dir(&output).unwrap();
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(stage(&source, &output, None).is_err());
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(output.join("custom"), b"keep").unwrap();
+        assert!(stage(&source, &output, None).is_err());
+        assert_eq!(fs::read(output.join("custom")).unwrap(), b"keep");
     }
     #[cfg(unix)]
     #[test]
