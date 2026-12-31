@@ -39,9 +39,10 @@ function pickGame(paused){
 }
 // Held snapshots combine independent sources. Releasing one finger never
 // releases another finger or a physical controller holding the same button.
+// Keyboard entries retain their source so a focused button and a key can overlap.
 class ClassicController {
-  constructor(){this.contacts=new Map();this.keyboard=new Set();this.physical=0;this.motion=0;this.sequence=0;this.enabled=true}
-  get value(){if(!this.enabled)return 0;let v=this.physical|this.motion;for(const x of this.contacts.values())v|=x;for(const x of this.keyboard)v|=x;return v & 7199}
+  constructor(){this.contacts=new Map();this.keyboard=new Map();this.physical=0;this.motion=0;this.sequence=0;this.enabled=true}
+  get value(){if(!this.enabled)return 0;let v=this.physical|this.motion;for(const x of this.contacts.values())v|=x;for(const x of this.keyboard.values())v|=x;return v & 7199}
   clear(){this.contacts.clear();this.keyboard.clear();this.physical=0;this.motion=0}
   packet(){this.sequence=(this.sequence+1)&65535;return new Uint8Array([7,this.sequence>>8,this.sequence&255,this.value>>8,this.value&255])}
 }
@@ -368,8 +369,8 @@ function controllerControls(){
     })
     for(const type of ['pointerup','pointercancel','lostpointercapture'])b.addEventListener(type,event=>{classic.contacts.delete(event.pointerId);updateClassic()})
     b.addEventListener('contextmenu',event=>event.preventDefault())
-    b.onkeydown=event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();if(!classic.enabled)return;classic.keyboard.add(bit);updateClassic()}}
-    b.onkeyup=event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();classic.keyboard.delete(bit);updateClassic()}}
+    b.onkeydown=event=>{if(event.altKey||event.ctrlKey||event.metaKey||event.isComposing)return;if(event.key==='Enter'||event.key===' '){event.preventDefault();if(!classic.enabled)return;classic.keyboard.set('button:'+(event.code||event.key),bit);updateClassic()}}
+    b.onkeyup=event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();classic.keyboard.delete('button:'+(event.code||event.key));updateClassic()}}
     ;(bit<=8?dpad:bit===16||bit===4096?actions:system).append(b)
   }
   const tip=document.createElement('p');tip.className='controller-tip';tip.textContent='Hold directions and buttons together. A paired controller also works. Keyboard: arrows, X, Z, Enter and Space.'
@@ -391,14 +392,15 @@ function controllerControls(){
   restore();syncPhysical([])
 }
 window.addEventListener('keydown',event=>{
-  if(mode!==7||event.target?.matches('input,summary,button'))return
+  if(mode!==7||event.altKey||event.ctrlKey||event.metaKey||event.isComposing||
+    event.target?.closest?.('input,textarea,select,summary,button,[contenteditable]'))return
   const bit=keyboardClassic[event.key.length===1?event.key.toLowerCase():event.key]
-  if(bit){event.preventDefault();if(classic.enabled){classic.keyboard.add(bit);updateClassic()}}
+  if(bit){event.preventDefault();if(classic.enabled){classic.keyboard.set(event.code||event.key,bit);updateClassic()}}
 })
 window.addEventListener('keyup',event=>{
-  if(mode!==7)return
-  const bit=keyboardClassic[event.key.length===1?event.key.toLowerCase():event.key]
-  if(bit){event.preventDefault();classic.keyboard.delete(bit);updateClassic()}
+  const source=event.code||event.key
+  if(mode!==7||!classic.keyboard.has(source))return
+  event.preventDefault();classic.keyboard.delete(source);updateClassic()
 })
 window.addEventListener('gamepaddisconnected',event=>{if(event.gamepad?.index===selectedPad){selectedPad=null;availablePads=[];classic.physical=0;updateClassic()}})
 window.addEventListener('gamepadconnected',()=>{if(mode===7)pollClassic(performance.now())})
@@ -763,6 +765,7 @@ function controls(kind) {
   $('main').classList.add('play')
   canvas.hidden = kind !== 2
   if (kind === 3) {
+    if (game) { startGame(game); return }
     $('h1').textContent = 'Play from this phone'
     status.textContent = 'Choose a game to run here. The other screen gets pixels and can press game keys. Keep this page open. Only use files you have permission to play.'
     choose.hidden = false
