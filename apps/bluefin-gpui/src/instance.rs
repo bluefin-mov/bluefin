@@ -1200,8 +1200,7 @@ pub struct Library {
     pub(super) recording: Option<bool>,
     pub error: String,
     pub ancestors: Vec<Tile>,
-    queue: VecDeque<Uuid>,
-    requested_art: std::cell::RefCell<Vec<Uuid>>,
+    requested_art: std::cell::RefCell<Vec<(Uuid, Uuid)>>,
     waiting: Vec<(Uuid, Job<image::RgbaImage>)>,
     images: HashMap<Uuid, Arc<RenderImage>>,
     failed_art: HashSet<Uuid>,
@@ -1220,6 +1219,8 @@ struct FeatureArt {
     logo_job: Option<Job<image::RgbaImage>>,
     logo: Option<Arc<RenderImage>>,
 }
+const COVER_SLOTS: usize = 3;
+
 impl Library {
     fn same_owner(&self) -> bool {
         self.session
@@ -1298,7 +1299,7 @@ impl Library {
                     )
                     .await
                 });
-                job.notify_on_completion(cx);
+                job.on_completion(cx, Self::art_ready);
                 job
             });
             let session = session.clone();
@@ -1314,7 +1315,7 @@ impl Library {
                 let variant = if episode { "still" } else { "feature" };
                 display_art(&session, id, variant, Some((1920, 1080)), fetch).await
             });
-            job.notify_on_completion(cx);
+            job.on_completion(cx, Self::art_ready);
             self.feature = FeatureArt {
                 id: Some(id),
                 pending: Some(job),
@@ -1322,6 +1323,10 @@ impl Library {
                 ..Default::default()
             };
         }
+        self.finish_feature();
+    }
+
+    fn finish_feature(&mut self) {
         if let Some(result) = self.feature.logo_job.as_ref().and_then(Job::poll) {
             self.feature.logo_job = None;
             self.feature.logo = result.ok().map(image_for);
@@ -1346,7 +1351,7 @@ impl Library {
             job.notify_on_completion(cx);
         }
         for (_, job) in &mut self.waiting {
-            job.notify_on_completion(cx);
+            job.on_completion(cx, Self::art_ready);
         }
     }
     pub(super) fn load_progress(&self) -> (u8, u8, f64) {
@@ -1409,7 +1414,6 @@ impl Library {
         self.feature = FeatureArt::default();
         self.images.clear();
         self.failed_art.clear();
-        self.queue.clear();
         self.requested_art.get_mut().clear();
         self.recency.clear();
         self.saved.clear();
@@ -1420,17 +1424,52 @@ impl Library {
     pub(super) fn seed_cover(&mut self, id: Uuid, cover: Arc<RenderImage>) {
         self.images.insert(id, cover);
     }
+    #[cfg(all(test, feature = "render-tests"))]
+    pub(super) fn deliver_test_cover(
+        view: &mut super::Bluefin,
+        id: Uuid,
+        cx: &mut gpui::Context<super::Bluefin>,
+    ) {
+        let owner = Session {
+            base: Url::parse("https://library.example/").unwrap(),
+            user: Uuid::from_u128(112),
+            token: "test-session-only".into(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(image::RgbaImage::from_pixel(180, 270, image::Rgba([32, 64, 128, 255])))).unwrap();
+        let (cancel, _) = futures_util::future::AbortHandle::new_pair();
+        view.library.waiting.push((id, Job {rx, cancel, wake: None}));
+        view.library.read_owner = Some(owner.clone());
+        view.library.session = Some(owner.clone());
+        view.library.session.as_mut().unwrap().user = Uuid::from_u128(113);
+        Self::art_ready(view, cx);
+        assert!(!view.library.images.contains_key(&id));
+        view.library.session = Some(owner);
+        Self::art_ready(view, cx);
+        assert!(view.library.images.contains_key(&id));
+        view.library.session = None;
+        view.library.read_owner = None;
+    }
+
     pub fn image(&self, tile: &Tile) -> Option<Arc<RenderImage>> {
         let id = Uuid::parse_str(&tile.id).ok()?;
-        let art = self.objects.get(&id).map(protocol::card_artwork_id).unwrap_or(id);
-        let hit = self.images.get(&art).cloned();
-        if hit.is_none() && self.objects.contains_key(&id) && !self.failed_art.contains(&art) {
+        let item = self.objects.get(&id);
+        let art = item.map(protocol::card_artwork_id).unwrap_or(id);
+        if let Some(hit) = self.images.get(&art) {
+            return Some(hit.clone());
+        }
+        // Only the next free slots can start on this paint. Retain no backlog
+        // of offscreen IDs. Whole albums share one slot even before decoding.
+        if item.is_some() && self.waiting.len() < COVER_SLOTS && !self.failed_art.contains(&art) {
             let mut visible = self.requested_art.borrow_mut();
-            if !visible.contains(&id) {
-                visible.push(id);
+            if self.waiting.len() + visible.len() < COVER_SLOTS
+                && !self.waiting.iter().any(|(key, _)| *key == art)
+                && !visible.iter().any(|(_, key)| *key == art)
+            {
+                visible.push((id, art));
             }
         }
-        hit
+        None
     }
     pub(super) fn retain_match(&mut self, item: Item, shelf: Shelf) -> Option<Tile> {
         let mut row = tile(&item, "In your library".into(), shelf, None)?;
@@ -1444,12 +1483,6 @@ impl Library {
         }
         if self.device {
             row.source = DEVICE.into();
-        }
-        let art = protocol::card_artwork_id(&item);
-        if !self.images.contains_key(&art) && !self.failed_art.contains(&art)
-            && !self.queue.contains(&item.id) && !self.waiting.iter().any(|(id, _)| *id == art)
-        {
-            self.queue.push_back(item.id);
         }
         self.objects.insert(item.id, item);
         Some(row)
@@ -1581,7 +1614,6 @@ impl Library {
             self.more = None;
             self.saved.clear();
             self.error.clear();
-            self.queue.clear();
             self.requested_art.get_mut().clear();
             // A transient cover miss must not follow the viewer across pages.
             self.failed_art.clear();
@@ -1699,7 +1731,6 @@ impl Library {
                 }
                 self.rows.clear();
                 self.objects.clear();
-                self.queue.clear();
                 self.waiting.retain(|(id, _)| {
                     result
                         .as_ref()
@@ -1784,10 +1815,6 @@ impl Library {
                             if self.images.contains_key(&art) {
                                 self.recency.retain(|k| *k != art);
                                 self.recency.push_back(art);
-                            } else if t.shelf != Shelf::Sports
-                                && !self.waiting.iter().any(|(id, _)| *id == art)
-                            {
-                                self.queue.push_back(item.id);
                             }
                             self.objects.insert(item.id, item);
                             self.rows.push(t);
@@ -1796,6 +1823,35 @@ impl Library {
                 }
             }
         }
+        self.finish_covers();
+        self.busy() || !self.waiting.is_empty()
+    }
+
+    // Pixel arrivals cannot change the geometry of a card. Re-running
+    // synchronize() here invalidates the virtual list and lays out the
+    // entire library for each cover. Only consume current-session jobs,
+    // including siblings already complete in this event-loop turn.
+    fn art_ready(view: &mut super::Bluefin, cx: &mut gpui::Context<super::Bluefin>) {
+        let mut repaint = false;
+        for library in [&mut view.library, &mut view.on_device] {
+            if !library.same_owner() {
+                continue;
+            }
+            let pending = library.feature.pending.is_some();
+            let logo = library.feature.logo_job.is_some();
+            let covers = library.waiting.len();
+            library.finish_feature();
+            library.finish_covers();
+            repaint |= pending != library.feature.pending.is_some()
+                || logo != library.feature.logo_job.is_some()
+                || covers != library.waiting.len();
+        }
+        if repaint {
+            cx.notify();
+        }
+    }
+
+    fn finish_covers(&mut self) {
         self.waiting.retain(|(id, job)| {
             let Some(response) = job.poll() else {
                 return true;
@@ -1819,7 +1875,6 @@ impl Library {
             }
             false
         });
-        self.busy() || !self.waiting.is_empty()
     }
 
     /// Called after the visible render has reserved artwork slots. Never
@@ -1834,7 +1889,7 @@ impl Library {
         let Some(session) = self.session.as_ref() else { return };
         // At most one speculative catalog read. Keep the first image slot
         // for the active page and never place warm art ahead of visible work.
-        if self.tabs.pending.is_empty() && self.waiting.len() < 3
+        if self.tabs.pending.is_empty() && self.waiting.len() < COVER_SLOTS
             && let Some(view) = self.tabs.next_view(&mut self.recent, live, super::motion::now()) {
             let mut job = run(fetch(session.clone(), view.clone(), None, VecDeque::new()));
             job.notify_on_completion(cx);
@@ -1857,14 +1912,13 @@ impl Library {
         let Some(s) = self.session.as_ref() else {
             return;
         };
-        for id in self.requested_art.get_mut().drain(..) {
-            if self.waiting.len() >= 3 {
+        for (id, requested) in self.requested_art.get_mut().drain(..) {
+            if self.waiting.len() >= COVER_SLOTS {
                 break;
             }
-            if let Some(index) = self.queue.iter().position(|next| *next == id) { self.queue.remove(index); }
             let Some(item) = self.objects.get(&id).cloned() else { continue };
             let art = protocol::card_artwork_id(&item);
-            if self.images.contains_key(&art) || self.failed_art.contains(&art) || self.waiting.iter().any(|(other, _)| *other == art) {
+            if art != requested || self.images.contains_key(&art) || self.failed_art.contains(&art) || self.waiting.iter().any(|(other, _)| *other == art) {
                 continue;
             }
             self.waiting.push((art, Self::cover_job(s.clone(), item, art)));
@@ -2202,30 +2256,52 @@ mod music_tests {
     }
 
     #[test]
-    fn retained_music_queues_covers_and_songs_share_the_album_pixels() {
+    fn retained_music_only_requests_visible_covers_and_songs_share_the_album_pixels() {
         let mut library=Library{session:Some(account()),..Default::default()};
         let album=Uuid::from_u128(91);
         let mut item=song(1); item.album_id=Some(album);
         let row=library.retain_match(item.clone(),Shelf::Music).unwrap();
-        assert_eq!(library.queue.iter().copied().collect::<Vec<_>>(),[item.id]);
+        assert!(library.requested_art.borrow().is_empty());
         library.retain_match(item,Shelf::Music).unwrap();
-        assert_eq!(library.queue.len(),1);
+        let mut sibling = song(2);
+        sibling.album_id = Some(album);
+        let second = library.retain_match(sibling, Shelf::Music).unwrap();
         assert!(library.image(&row).is_none());
-        assert_eq!(*library.requested_art.borrow(),[Uuid::from_u128(1)]);
+        assert!(library.image(&second).is_none());
+        assert!(library.image(&row).is_none());
+        assert_eq!(*library.requested_art.borrow(),[(Uuid::from_u128(1), album)]);
         let cover=image_for(image::RgbaImage::from_pixel(8,8,image::Rgba([15,60,90,255])));
         library.images.insert(album,cover.clone());
         assert!(Arc::ptr_eq(&library.image(&row).unwrap(),&cover));
         let album_row=library.retain_match(Item{id:album,kind:"MusicAlbum".into(),..Default::default()},Shelf::Music).unwrap();
         assert!(Arc::ptr_eq(&library.image(&album_row).unwrap(),&cover));
         library.images.clear(); library.requested_art.borrow_mut().clear();
-        library.queue.clear();
         assert!(library.image(&row).is_none());
-        assert_eq!(*library.requested_art.borrow(),[Uuid::from_u128(1)],"evicted covers become eligible again");
+        assert_eq!(*library.requested_art.borrow(),[(Uuid::from_u128(1), album)],"evicted covers become eligible again");
         library.failed_art.insert(album); library.requested_art.borrow_mut().clear();
         assert!(library.image(&row).is_none());
         assert!(library.requested_art.borrow().is_empty(),"failed art cannot loop on every paint");
         library.refresh();
         assert!(library.failed_art.is_empty() && library.requested_art.borrow().is_empty());
+    }
+
+    #[test]
+    fn only_free_slots_take_visible_work_and_new_paints_have_priority() {
+        let mut library = Library {session: Some(account()), ..Default::default()};
+        let rows: Vec<_> = (1..=100).map(|i| {
+            let mut track = song(i);
+            track.album_id = Some(Uuid::from_u128(200 + i));
+            library.retain_match(track, Shelf::Music).unwrap()
+        }).collect();
+        assert!(library.requested_art.borrow().is_empty());
+        for t in &rows { library.image(t); }
+        assert_eq!(library.requested_art.borrow().len(), COVER_SLOTS);
+        library.requested_art.get_mut().clear();
+        library.waiting.push((Uuid::from_u128(300), run(std::future::pending())));
+        for t in rows.iter().rev() { library.image(t); }
+        let visible = library.requested_art.borrow();
+        assert_eq!(visible.len(), COVER_SLOTS - 1);
+        assert_eq!(visible[0].0, Uuid::from_u128(99));
     }
 
     #[test]

@@ -866,20 +866,15 @@ fn virtual_titles_preserve_wrapping_sections_artwork_and_first_tap() {
         }
     }
     let offset = scroll.offset();
+    let passes = p.read(|ui| ui.data_passes);
     p.window
         .update(&mut p.app, |ui, _, cx| {
-            ui.library.seed_cover(
-                id,
-                image_for(image::RgbaImage::from_pixel(
-                    180,
-                    260,
-                    image::Rgba([32, 64, 128, 255]),
-                )),
-            );
-            cx.notify();
+            instance::Library::deliver_test_cover(ui, id, cx);
         })
         .unwrap();
     p.draw();
+    assert_eq!(p.read(|ui| ui.data_passes), passes);
+    assert!(scroll.children_count() < 24, "a thumbnail rebuilt the entire list");
     assert_eq!(scroll.max_offset(), extent);
     assert_eq!(scroll.offset(), offset);
     assert!((0..scroll.children_count()).any(|i| scroll.bounds_for_item(i) == Some(rows[108])));
