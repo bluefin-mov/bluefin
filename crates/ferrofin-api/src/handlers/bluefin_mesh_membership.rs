@@ -675,6 +675,16 @@ mod tests {
             permit(
                 &session,
                 Some(viewer::Viewer {
+                    friend_access: true,
+                    ..viewer
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            permit(
+                &session,
+                Some(viewer::Viewer {
                     storage: true,
                     ..viewer
                 })
@@ -771,6 +781,7 @@ mod tests {
                     user: Uuid::new_v4(),
                     folder: Uuid::new_v4(),
                     requests: false,
+                    friend_access: false,
                     storage: false,
                 };
                 let id = hex(&[checks.len() as u8 + 1; 32]);
