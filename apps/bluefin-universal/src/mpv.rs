@@ -51,6 +51,22 @@ impl RenderFrameInfo {
 }
 
 #[test]
+fn installed_codec_module_survives_the_last_client() {
+    let api = match Api::load() {
+        Ok(api) => api,
+        // Headless builds can omit the optional system decoder. An explicit
+        // library path in the playback suite must always resolve.
+        Err(_) if std::env::var_os("BLUEFIN_MPV_LIBRARY").is_none() => return,
+        Err(error) => panic!("{error}"),
+    };
+    let module = Arc::downgrade(&api);
+    drop(api);
+    let retained = module.upgrade().expect("codec module was unloaded");
+    let next = std::thread::spawn(Api::load).join().unwrap().unwrap();
+    assert!(Arc::ptr_eq(&retained, &next));
+}
+
+#[test]
 fn only_new_remote_pictures_renew_input() {
     let new_picture = |flags| RenderFrameInfo { flags, target_time: 0 }.fresh();
     assert!([0, 2, 3, 5, 7, 11, 13].into_iter().all(|flags| !new_picture(flags)));
@@ -118,6 +134,20 @@ impl Drop for SoftwareRenderer<'_> {
 
 impl Api {
     fn load() -> Result<Arc<Self>> {
+        // Codec workers and process-wide finalizers can outlive the last
+        // client. Pin the first working module for probes, playback and
+        // Remote alike. Decoder handles and render targets remain per client.
+        static INSTALLED: std::sync::OnceLock<Arc<Api>> = std::sync::OnceLock::new();
+        if let Some(api) = INSTALLED.get() {
+            return Ok(Arc::clone(api));
+        }
+        // Failed loads must remain retryable. If another loader wins this
+        // race its library reference is already pinned before ours drops.
+        let api = Self::open()?;
+        Ok(Arc::clone(INSTALLED.get_or_init(|| api)))
+    }
+
+    fn open() -> Result<Arc<Self>> {
         let candidates = if let Ok(path) = std::env::var("BLUEFIN_MPV_LIBRARY") {
             vec![path]
         } else {
@@ -472,23 +502,10 @@ impl Decoder {
                 retired: true,
             });
         }
-        // The system codec stack may register process-wide finalizers. Keep
-        // one library reference alive across Remote disconnects so dlclose
-        // cannot race with process exit after mpv has retired the stream.
-        static SCREEN_API: std::sync::OnceLock<Arc<Api>> = std::sync::OnceLock::new();
-        let api = if realtime && let Some(api) = SCREEN_API.get() {
-            api.clone()
-        } else {
-            let api = Api::load().map_err(|message| StartupError {
-                message,
-                retired: true,
-            })?;
-            if realtime {
-                SCREEN_API.get_or_init(|| api.clone()).clone()
-            } else {
-                api
-            }
-        };
+        let api = Api::load().map_err(|message| StartupError {
+            message,
+            retired: true,
+        })?;
         let state = Arc::new(Mutex::new(Snapshot {
             paused: start_paused,
             ..Snapshot::default()
