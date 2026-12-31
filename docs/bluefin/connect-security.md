@@ -3,9 +3,15 @@
 See [Connect, Identity and release trust](post-quantum-trust.md) for the native
 review setup, paired library migration and publisher checkpoint procedure.
 
-Baseline `e951e08b4`. This is the implementation record for the unified Connect
-brief and device-bound identity requirements. A checked item requires evidence within the scope named. An
-open item blocks a claim of full ecosystem coverage. Recheck on each release.
+**Release blocked at `d52464241`.** Forge verified the Linux, Apple and
+game timing statements for the same source revision. All 55 open criteria
+still have at least one unmet requirement, including all seven open
+release decisions. The [evidence index](connect-evidence.md) identifies
+the signed checks, code and remaining work for each decision.
+
+The implementation record starts at `e951e08b4`. A checked item requires
+evidence within the scope named. An open item blocks a claim of full
+ecosystem coverage. Recheck on each release.
 
 **Connectivity ≠ identity ≠ authorization ≠ ownership.** A route reaches a
 service. Proof of possession identifies a peer. The resource owner authorizes
@@ -77,6 +83,8 @@ checklist below remains open wherever the evidence is narrower.
   separately, and keep asymmetric work off the frame path.
 
 ## Consolidation and release acceptance
+
+[Evidence for C108–C179](connect-evidence.md#release-acceptance)
 
 - [x] Share the exact account enrollment and channel transcripts across
   Rust native and WASM. Keep roots, change signing and recovery native.
@@ -198,6 +206,8 @@ checklist below remains open wherever the evidence is narrower.
 
 ## P0 · Map and enforce the boundaries
 
+[Evidence for C187–C199](connect-evidence.md#service-boundaries)
+
 - [x] Locate the existing interfaces and distinguish first-party receivers from
   external services. See the inventory below.
 - [ ] Complete per-entry-point review across every platform, RPC, HTTP, browser
@@ -216,6 +226,8 @@ checklist below remains open wherever the evidence is narrower.
   restart, concurrent approval and withdrawal, stale replicas and clock changes.
 
 ## P1 · One kernel in mesh-connect
+
+[Evidence for C204–C229](connect-evidence.md#shared-kernel)
 
 - [ ] Extend the existing local account, installation, pinned device and
   recovery lifecycle. No second identity system, remote policy database,
@@ -247,6 +259,8 @@ checklist below remains open wherever the evidence is narrower.
 
 ## P2 · Verification, independence and product integration
 
+[Evidence for C234–C246](connect-evidence.md#verification-and-integration)
+
 - [ ] Check all invariants below with production-code proofs and bounded models.
   Run Kani and Verus, evaluate hax/Lean coverage, model messages with Tamarin
   or ProVerif and concurrent state with TLC. Record bounds and assumptions.
@@ -265,6 +279,8 @@ checklist below remains open wherever the evidence is narrower.
   Review metadata in logs, discovery, traffic patterns and relay observations.
 
 ## P3 · Compatibility and release
+
+[Evidence for C253–C263](connect-evidence.md#compatibility-and-release)
 
 - [ ] Migrate valid accounts and preserve explicit grants, pins, pending
   receipts, revocations and recovery IDs. Test interruption, rollback, backup
@@ -395,6 +411,14 @@ not authorize future folders. The local
 journal supports one active selection per sponsor and peer. Multi-library
 selection on all client surfaces remains open.
 
+For new handoffs, [migration 0076](../../crates/ferrofin-db/migrations/0076_bluefin_friend_access.sql)
+allows an explicitly approved Friend to introduce a read-only viewer of
+the same collection. The viewer cannot delegate again. Withdrawing the
+Friend grant ends the child’s access. [Migration 0077](../../crates/ferrofin-db/migrations/0077_bluefin_reviewed_shares.sql)
+preserves the reviewed roster as fixed scopes and excludes those grants
+from Friend sponsorship. The signed receiver still requires its own
+read-only binding. See [the delegation evidence](connect-evidence.md#service-boundaries).
+
 Back up the identity records and wrapping keys before the upgrade. Keep the
 copies separate, private and recoverable. Test restore before discarding any
 old backup. An old executable cannot read the new encrypted records. Restoring
@@ -454,7 +478,7 @@ against an independently trusted checkpoint before enabling restored access.
 | Discovery | Discovery and routes confer no access | Verify hybrid authenticity, no private enumeration, logs, library titles or telemetry |
 | Browser | Local AES-256-GCM custody, Connect library grant and peer channels | Qualify application-layer PQ on all paths and independently trusted code delivery |
 | HTTPS | Conventional website and compatibility origins remain separate | Enforce and measure hybrid negotiation on all first-party endpoints |
-| Libraries | Exact folder, viewer, direct sponsor and current generation on NAS | Three independent people, multiple libraries on each client, concurrent playback and withdrawal |
+| Libraries | Exact viewer, scope, current generation and live parent for delegated NAS access | Three independent people, multiple libraries on each client, concurrent playback and withdrawal |
 | Remote | Personal proof, exact device pins, signed host grants and separate input gate | Verify every host and adapter, host revocation and restricted guest OS environments |
 | Recovery | Native signed replacement history and bounded trustee model | Hardware replacement, conflicting replicas, rollback and independent checkpoints |
 | Updates | Hybrid manifests and separate signed producer evidence | Verify final binaries, publisher pins, installation, rollback and external storefront boundaries |
@@ -482,8 +506,13 @@ disabled. Keep endpoint details, account IDs and traces out of public reports.
 
 ## Verification record
 
-- `cargo test --locked -p mesh-connect --features native-account,mesh-protocols`
-  exercises the new identity, session, grant, media and transport checks.
+The [revision record](connect-evidence.md#signed-source-checks) distinguishes
+the six compiled-server tests, both browser engines, platform checks and
+timing evidence from the earlier samples below. The verifier checks the
+ignored-test inventory separately from every open checklist entry.
+
+- `cargo test --locked -p mesh-connect --features native-account,mesh-protocols,update-host --lib --test update_host -- --test-threads=1`
+  reproduces the Linux `connect` test selection.
   Use the same locked crate with `browser,mesh-protocols` and the
   `wasm32-unknown-unknown` target to check browser compilation.
 - [Forge CI](../../gates/connect/README.md) verifies the source revision,
@@ -504,11 +533,12 @@ disabled. Keep endpoint details, account IDs and traces out of public reports.
   total to 26. A third bounded model explores 956 distinct states for
   approval, staged publication, restore, expiry and two successive
   withdrawals. It assumes trusted signatures, monotonic time and an
-  independent pin. It rejects seven mutations. The candidate requires
-  39, 19 and 34 rejected variants (92 total). These checks do not model
+  independent pin. It rejects seven mutations. At `d52464241` the signed
+  steps rejected 39 Connect, 19 Remote and 52 Screen variants (110 total).
+  The [verifier](../../gates/connect/release.py) checks the count for each
+  source in each suite. These checks do not model
   the file system, OS, scheduling fairness or full protocol implementation.
-  The release verifier checks each signed step separately. These counts
-  measure specific counterexamples, not percentages of coverage. The recovery model
+  These counts measure specific counterexamples. The recovery model
   explored 5,696 distinct states with two replacement candidates, two of
   three trustees, a serialized head and delayed proofs. The first TLA+ model
   explored 7,056 distinct states across two independently revocable libraries. It checks
@@ -516,7 +546,7 @@ disabled. Keep endpoint details, account IDs and traces out of public reports.
   library preserves other live streams. It abstracts cryptography and local consent. It does
   not model the operating system, an actual distributed ledger or the full UI.
   The existing screen, playback and Remote verification suites ran separately.
-- On the development x86-64 host, the optimized `gates/connect/bench.rs` run
+- In an earlier development run on x86-64, the optimized `gates/connect/bench.rs` run
   measured 27 ns median and 28 ns p99 over 100,000 in-memory decisions including
   25,000 revoked cases. This excludes lookup, network, signature and storage.
   A separate local protected video fixture delivered 600 synthetic 720p frames
@@ -553,6 +583,8 @@ disabled. Keep endpoint details, account IDs and traces out of public reports.
 | Compatibility | `bluefin_passkeys.rs`, `desktop_passkey.rs`, mobile platform stores and browser profiles have different guarantees. Ordinary built-in key setup is documented in [the account guide](../../crates/mesh-connect/NATIVE_ACCOUNT.md). |
 
 ## Invariants and threat model
+
+[Evidence for C500–C511](connect-evidence.md#invariants)
 
 - [ ] Connectivity alone confers no resource authorization.
 - [ ] Media never authorizes Remote.
@@ -594,6 +626,8 @@ anonymity or delivery of a revocation to a partitioned owner.
     reusable without requiring an Omnidia installation.
 
 ## Device-bound account acceptance checklist
+
+[Evidence for C541–C570](connect-evidence.md#device-bound-accounts)
 
 - [ ] Give the person a persistent hybrid account ID independent of devices.
   Generate independent device and installation keys. Authenticate each session
