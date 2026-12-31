@@ -8,9 +8,34 @@ use crate::library_link::{hex, valid_id};
 use n0_future::time::{Instant, sleep};
 use sha2::{Digest, Sha256};
 use std::task::Poll;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::time::{Instant, sleep};
+
+/// A single frame whose exact extent is fixed locally by the authenticated
+/// block or update length. Never size an allocation from a peer's prefix.
+struct FrameSlot<'a>(&'a mut [u8]);
+
+impl<'a> FrameSlot<'a> {
+    fn new(bytes: &'a mut [u8]) -> Result<Self> {
+        if bytes.is_empty() || bytes.len() > crate::protocol::MAX_FRAME_BYTES {
+            return Err(Error::TooLarge);
+        }
+        Ok(Self(bytes))
+    }
+
+    async fn fill(self, io: &mut (impl AsyncRead + Unpin + ?Sized)) -> Result<()> {
+        let size = io.read_u32().await.map_err(handshake_error)? as usize;
+        if size == 0 || size > crate::protocol::MAX_FRAME_BYTES {
+            return Err(Error::TooLarge);
+        }
+        if size != self.0.len() {
+            return Err(Error::InvalidMessage);
+        }
+        io.read_exact(self.0).await.map_err(handshake_error)?;
+        Ok(())
+    }
+}
 
 const OPEN: &str = "bluefin/library-forward/1/";
 const ACCOUNT: &str = "bluefin/connect/1";
@@ -202,16 +227,36 @@ impl PqcConnection {
         if size == 0 || size > 1_048_604 {
             return Err(Error::TooLarge);
         }
-        let mut data = Vec::with_capacity(size);
-        while data.len() < size {
-            let part = self.receive_frame().await?;
-            if part.len() != (size - data.len()).min(crate::protocol::MAX_FRAME_BYTES) {
-                return Err(Error::InvalidMessage);
-            }
-            data.extend(part);
+        let mut data = vec![0; size];
+        for frame in data.chunks_mut(crate::protocol::MAX_FRAME_BYTES) {
+            self.receive_exact_frame(frame).await?;
         }
         Ok(data)
     }
+
+    pub(in super::super) async fn receive_exact_frame(&mut self, bytes: &mut [u8]) -> Result<()> {
+        let slot = FrameSlot::new(bytes)?;
+        if self.failed || !self.stream.authorized() {
+            return Err(Error::Closed);
+        }
+        // Cancellation may consume only part of a record. Only a complete,
+        // still-authorized read makes the connection reusable.
+        self.failed = true;
+        match timeout(super::super::FRAME_TIMEOUT, slot.fill(self.stream.io()))
+            .await
+            .unwrap_or(Err(Error::Timeout))
+        {
+            Ok(()) if self.stream.authorized() => {
+                self.failed = false;
+                Ok(())
+            }
+            result => {
+                self.poison();
+                result.and(Err(Error::Closed))
+            }
+        }
+    }
+
     pub fn forwarded(&self) -> bool {
         matches!(self.stream, Wire::Forwarded(..))
     }
@@ -1368,5 +1413,60 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod exact_frame_tests {
+    use super::{Error, FrameSlot};
+    use crate::protocol::MAX_FRAME_BYTES;
+
+    #[tokio::test]
+    async fn reads_only_the_reserved_frame_and_reuses_space_for_the_tail() {
+        let mut input = &[0, 0, 0, 3, 1, 2, 3, 0, 0, 0, 1, 4, 9][..];
+        let mut bytes = [0; 3];
+        FrameSlot::new(&mut bytes)
+            .unwrap()
+            .fill(&mut input)
+            .await
+            .unwrap();
+        assert_eq!(bytes, [1, 2, 3]);
+        FrameSlot::new(&mut bytes[..1])
+            .unwrap()
+            .fill(&mut input)
+            .await
+            .unwrap();
+        assert_eq!(bytes, [4, 2, 3]);
+        assert_eq!(input, [9]);
+    }
+
+    #[tokio::test]
+    async fn invalid_lengths_never_consume_the_payload() {
+        assert!(matches!(FrameSlot::new(&mut []), Err(Error::TooLarge)));
+        assert!(FrameSlot::new(&mut vec![0; MAX_FRAME_BYTES + 1]).is_err());
+        for length in [0u32, 1, 3, MAX_FRAME_BYTES as u32 + 1, u32::MAX] {
+            let mut input = length.to_be_bytes().to_vec();
+            input.extend_from_slice(&[7, 8]);
+            let mut wire = input.as_slice();
+            let mut bytes = [0; 2];
+            assert!(
+                FrameSlot::new(&mut bytes)
+                    .unwrap()
+                    .fill(&mut wire)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(wire, [7, 8]);
+            assert_eq!(bytes, [0, 0]);
+        }
+        for bytes in [&[0, 0][..], &[0, 0, 0, 2, 1][..]] {
+            assert!(
+                FrameSlot::new(&mut [0; 2])
+                    .unwrap()
+                    .fill(&mut &*bytes)
+                    .await
+                    .is_err()
+            );
+        }
     }
 }

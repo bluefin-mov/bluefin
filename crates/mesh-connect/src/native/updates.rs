@@ -334,17 +334,17 @@ impl<'a> Approval<'a> {
                 .await?;
             let mut left = self.release.bytes;
             let mut digest = Sha256::new();
+            let mut buffer = vec![0; left.min(MAX_FRAME_BYTES as u64) as usize];
             while left > 0 {
                 self.remaining()?;
-                let frame = conn.receive_frame().await?;
-                if frame.len() as u64 != left.min(MAX_FRAME_BYTES as u64) {
-                    return Err(Error::InvalidMessage);
-                }
+                let frame = &mut buffer[..left.min(MAX_FRAME_BYTES as u64) as usize];
+                conn.receive_exact_frame(frame).await?;
+                self.remaining()?;
                 temporary
-                    .write_all(&frame)
+                    .write_all(frame)
                     .await
                     .map_err(|_| Error::Network)?;
-                digest.update(&frame);
+                digest.update(&*frame);
                 left -= frame.len() as u64;
             }
             if <[u8; 32]>::from(digest.finalize()) != self.release.sha256 {
