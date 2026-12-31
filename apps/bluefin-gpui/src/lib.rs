@@ -4932,8 +4932,13 @@ fn capture_layouts() {
             for (x, y) in top.chain(left.filter(|&(_, y)| y < start)) {
                 assert!(matches_material(x, y), "{name} changed the texture at {x},{y}");
             }
-            for x in [0, image.width() - 1] {
-                let painted = (start..start + 80).filter(|&y| !matches_material(x, y)).count();
+            // Fitting the 1279×720 still into the title's 16:9 frame at 2x
+            // leaves one physical pixel per side. Home uses a full bleed crop.
+            let gutter = u32::from(name == "title-phone");
+            for x in [gutter, image.width() - 1 - gutter] {
+                let painted = (start..start + 80)
+                    .filter(|&y| !matches_material(x, y))
+                    .count();
                 assert!(painted > 70, "{name} has an inset feature at x={x}");
             }
         } else if name.starts_with("games-") && !matches!(name, "games-phone-dark" | "games-tv-dark") {
