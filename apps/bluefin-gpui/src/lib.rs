@@ -1108,6 +1108,9 @@ impl Bluefin {
                 "up" => self.selected = self.selected.saturating_sub(1),
                 "down" => self.selected = (self.selected + 1).min(self.order.len() - 1),
                 "enter" | "space" => {
+                    // Consume this press before changing focus. Otherwise the
+                    // browser's insertLineBreak activates the new page too.
+                    cx.stop_propagation();
                     self.go_to(Entry::Page(self.order[self.selected]));
                     self.changed(cx);
                     return;

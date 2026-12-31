@@ -829,6 +829,8 @@ try {
     await page.keyboard.press('Enter')
     await page.waitForTimeout(350)
     await capture('games-shelf')
+    assert.equal(await page.evaluate(() => window.bluefinPlayingGame === true), false,
+      'Selecting Games in More must open the shelf without launching the selected game')
     await page.keyboard.press('Enter')
     await page.waitForFunction(() => window.bluefinPlayingGame === true)
     await page.waitForTimeout(350)
