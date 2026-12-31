@@ -12,3 +12,6 @@ dependencyResolutionManagement {
 }
 rootProject.name = "BluefinAndroid"
 include(":app")
+
+// A separate UID keeps destructive Keystore checks out of the client.
+if (providers.gradleProperty("bluefinStrongBoxTests").orNull == "true") include(":strongbox")

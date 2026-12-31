@@ -6,6 +6,8 @@ The Gradle application can run the original synthetic demo without JNI. Live ope
 
 Generated output belongs in bounded build storage. Pass `-PbluefinBuildDir` and `-PbluefinJniDir`, and keep Gradle user/project caches outside the checkout. Do not put credentials or deployment settings into this tree.
 
+See the [physical StrongBox journal checks](strongbox/README.md) for the isolated debug fixture, Keystore failure cases and two-device replacement procedure.
+
 ## Remote on linked devices
 
 Open **More → Remote** or **Settings → Remote** and choose **Open Remote with
