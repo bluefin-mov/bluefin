@@ -57,9 +57,17 @@ export function deviceName(key) {
 export function personalRemoteAvailable() {
   return remoteAvailable() && authority()?.active === true
 }
-export function canPreview() { return typeof VideoDecoder !== 'undefined' }
+// Some browsers expose WebCodecs without a VP8 decoder. Negotiate controls
+// only before the host offers any capture, including a desktop stream.
+export async function canPreview() {
+  if (!canViewScreen()) return false
+  try {
+    const result = await VideoDecoder.isConfigSupported({codec:'vp8', optimizeForLatency:true})
+    return result.supported === true
+  } catch { return false }
+}
 function canViewScreen() {
-  return canPreview() && (canGenerateTrack() || typeof HTMLCanvasElement !== 'undefined')
+  return typeof VideoDecoder !== 'undefined' && (canGenerateTrack() || typeof HTMLCanvasElement !== 'undefined')
 }
 function canGenerateTrack() {
   return typeof processors.MediaStreamTrackGenerator === 'function' &&
@@ -496,20 +504,37 @@ const styles = [
   '#bf-remote.app-host[open]{position:fixed;inset:auto 12px 12px auto;margin:0;max-height:70dvh;z-index:2147483647}',
   '#bf-remote.app-host section{padding:12px 16px;gap:7px;font-size:14px}',
   '#bf-remote.app-host header,#bf-remote.app-host footer{padding:8px 16px;font-size:14px}',
+  '#bf-remote.app-view figure{margin:0;min-width:0;display:grid;gap:4px;font-size:14px;color:#c3d2e4}',
+  '#bf-remote.app-view header{flex-wrap:nowrap}#bf-remote.app-view strong{min-width:0}',
   '#bf-remote .app-buttons{display:grid;grid-template-columns:1fr 1fr;gap:10px}',
+  '#bf-remote .app-buttons button:disabled{background:#10283e;color:#9bafc3;cursor:default}',
+  '#bf-remote .app-buttons button:enabled:last-child{background:#b8dbff;color:#092643}',
   '#bf-remote .device-name{display:flex;gap:8px;align-items:center;justify-content:flex-end}',
   '#bf-remote .device-name input{flex:1;font:inherit}#bf-remote .device-name button{background:transparent;border:none;padding:4px 6px;color:#b6d7ff}',
-  '#bf-remote .app-buttons button:last-child{grid-column:1/-1;background:#b8dbff;color:#092643}',
+  '#bf-remote .app-buttons button:last-child{grid-column:1/-1}',
   '#bf-remote .feed{display:block;width:100%;max-height:45dvh;object-fit:contain;border-radius:12px;background:#061220}',
   '#bf-remote::backdrop{background:#02111fd9}',
   '#bf-remote header,#bf-remote footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 20px;background:#112c45;flex-wrap:wrap}',
-  '#bf-remote strong{font-size:18px}#bf-remote section{padding:20px;display:grid;gap:14px}',
+  '#bf-remote strong{font-size:18px;overflow-wrap:anywhere}#bf-remote section{padding:20px;display:grid;gap:14px}',
   '#bf-remote p{margin:0;color:#c3d2e4;overflow-wrap:anywhere}',
   '#bf-remote button,#bf-remote input:not([type=checkbox]){border:1px solid #496481;border-radius:12px;padding:11px 15px;color:inherit;background:#163754;font:inherit;min-width:0}',
   '#bf-remote input:not([type=checkbox]){font:14px monospace;user-select:text;-webkit-user-select:text}',
   '#bf-remote button{font-weight:600;cursor:pointer}#bf-remote button:hover{background:#245074}',
   '#bf-remote button.primary{background:#bacdff;color:#071828;border-color:transparent}#bf-remote button.primary:hover{background:#d9e4ff}',
   '#bf-remote a{color:#bdd4ff}#bf-remote :focus-visible{outline:3px solid #7de9ec;outline-offset:2px}',
+  '@media(max-height:680px){',
+  '#bf-remote.app-view header,#bf-remote.app-view footer{padding:6px 12px;font-size:14px}',
+  '#bf-remote.app-view section{padding:8px 12px;gap:6px}',
+  '#bf-remote.app-view .app-buttons{gap:6px}',
+  '#bf-remote.app-view .app-buttons button,#bf-remote.app-view header button{min-height:44px;padding:7px 10px}',
+  '#bf-remote.app-view .feed{max-height:clamp(8rem,94dvh - 22rem,45dvh)}',
+  '}',
+  '@media(min-width:540px) and (max-height:480px){',
+  '#bf-remote.app-view{width:min(52rem,94vw)}',
+  '#bf-remote.app-view section:has(figure){grid-template-columns:1fr 1fr;align-items:center;column-gap:14px}',
+  '#bf-remote.app-view figure{grid-column:1;grid-row:1/3}',
+  '#bf-remote.app-view .feed{max-height:45dvh}',
+  '}',
   '#bf-remote.wide[open]{display:flex;flex-direction:column;width:100vw;max-width:100vw;height:100dvh;max-height:100dvh;box-sizing:border-box;border:0;border-radius:0}',
   '#bf-remote.wide section{display:flex;flex:1;min-height:0;padding:0;background:#000}',
   '#bf-remote.wide header,#bf-remote.wide footer{padding:6px 16px;font-size:14px}',
@@ -559,7 +584,7 @@ export function openRemote(start, hosted, review, mode, key) {
 
   let done = false, sending = false, viewing = false, linked = false
   let picture = false, expires = 0
-  let appControl = false
+  let appControl = false, appPreview = false, acceptsVideo = false
   /** @type {HTMLButtonElement[]} */
   const appActions = []
   /** @type {HTMLButtonElement | undefined} */
@@ -633,7 +658,7 @@ export function openRemote(start, hosted, review, mode, key) {
     footer.replaceChildren(status)
     cancel?.()
     // Removing a gateway frame destroys its browsing context and input handlers.
-    dialog.classList.remove('wide', 'app-host')
+    dialog.classList.remove('wide', 'app-host', 'app-view')
     close.textContent = 'Close'
     reset(message)
     title.textContent = 'Remote desktop'
@@ -924,8 +949,10 @@ export function openRemote(start, hosted, review, mode, key) {
     if (!Number.isSafeInteger(chunk.timestamp) || chunk.byteLength > 2097142) return unavailable()
     const frame = new Uint8Array(10 + chunk.byteLength)
     if (channels) flightAudio++
-    else if (app) flightPreview++
-    else sent.push(performance.now())
+    else if (app) {
+      flightPreview++
+      awaitPreview()
+    } else sent.push(performance.now())
     frame[0] = channels ? 3 : app ? 9 : 2
     frame[1] = channels || +(chunk.type === 'key')
     new DataView(frame.buffer).setBigInt64(2, BigInt(chunk.timestamp))
@@ -936,31 +963,67 @@ export function openRemote(start, hosted, review, mode, key) {
   // desktop helper, microphone, HTML player or gateway to implement this flow.
   /** @type {(() => void) | undefined} */
   let retirePreview
+  /** @type {HTMLElement | undefined} */
+  let previewNote
+  let previewFailed = false
+  let previewTimer = 0
+  // A missing first picture or a stalled decoder must not hang the controls.
+  // No timer is needed while showing an idle, acknowledged picture.
+  function awaitPreview() {
+    if (!previewTimer) previewTimer = window.setTimeout(previewUnavailable, 15000)
+  }
+  function previewReceived() {
+    clearTimeout(previewTimer)
+    previewTimer = 0
+  }
+  function previewUnavailable() {
+    if (done || !previewNote?.isConnected) return
+    previewFailed = true
+    stopPreview()
+    previewNote.textContent = 'Bluefin preview unavailable'
+  }
   function stopPreview() {
+    previewReceived()
     const retire = retirePreview
     retirePreview = undefined
     retire?.()
+    // Retire unsent preview pixels on the switch to desktop. Keep control
+    // messages in order and account separately for receipts already in flight.
+    for (let i = queue.length - 1; i >= 0; --i) {
+      const frame = queue[i]
+      if (frame?.[0] !== 9) continue
+      queue.splice(i, 1)
+      backlog -= frame.byteLength
+      flightPreview--
+    }
   }
-  function startPreview() {
+  function previewSurface() {
     const canvas = document.querySelector('body > canvas')
     if (!canApplyRemoteCommand() || !(canvas instanceof HTMLCanvasElement) ||
         typeof canvas.captureStream !== 'function' || typeof VideoEncoder === 'undefined' ||
         !processors.MediaStreamTrackProcessor || !canvas.width || !canvas.height ||
         canvas.width > 4096 || canvas.height > 4096 || canvas.width * canvas.height > 4096 * 2304) return
+    return canvas
+  }
+  function startPreview() {
+    const canvas = previewSurface()
+    if (!canvas) return previewUnavailable()
     try {
-      const stream = canvas.captureStream(60)
-      const track = stream.getVideoTracks()[0]
-      if (!track) { stream.getTracks().forEach(t => t.stop()); return }
+      // Capture changed paints. The encoder and receipt windows below
+      // already bound work when the receiver cannot keep up.
+      const stream = canvas.captureStream()
       retirePreview = () => stream.getTracks().forEach(t => t.stop())
-      status.textContent = 'Showing Bluefin only • Desktop and audio are off'
-      void encodeVideo(track, canvas).catch(stopPreview)
-    } catch { stopPreview() }
+      const track = stream.getVideoTracks()[0]
+      if (!track) return previewUnavailable()
+      awaitPreview()
+      void encodeVideo(track, canvas).catch(previewUnavailable)
+    } catch { previewUnavailable() }
   }
   /** @param {MediaStreamTrack} screen @param {HTMLCanvasElement} [surface] */
   async function encodeVideo(screen, surface) {
     const input = new processors.MediaStreamTrackProcessor({track:screen, maxBufferSize:1}).readable.getReader()
     let live = true, encoding = 0
-    const fail = surface ? stopPreview : unavailable
+    const fail = surface ? previewUnavailable : unavailable
     let width = 0, height = 0, refresh = 0
     let hardware = false, fallback = false
     function createEncoder() {
@@ -968,7 +1031,7 @@ export function openRemote(start, hosted, review, mode, key) {
         output: chunk => {
           if (!live || done) return
           encoding--
-          if (surface && (!surface.isConnected || !canApplyRemoteCommand())) return stopPreview()
+          if (surface && (!surface.isConnected || !canApplyRemoteCommand())) return previewUnavailable()
           packet(chunk, 0, !!surface)
         },
         error: () => {
@@ -1021,9 +1084,15 @@ export function openRemote(start, hosted, review, mode, key) {
       try {
         if (!live || done) return
         if (!personalRemoteAvailable() || !(frame instanceof VideoFrame)) return fail()
-        if (surface && (!surface.isConnected || !canApplyRemoteCommand())) return stopPreview()
-        const nextWidth = frame.displayWidth, nextHeight = frame.displayHeight
-        if (nextWidth > 4096 || nextHeight > 4096 || nextWidth * nextHeight > 4096 * 2304) return fail()
+        if (surface && (!surface.isConnected || !canApplyRemoteCommand())) return previewUnavailable()
+        const {displayWidth, displayHeight} = frame
+        if (displayWidth > 4096 || displayHeight > 4096 || displayWidth * displayHeight > 4096 * 2304) return fail()
+        // The preview lives in a 32rem dialog. Let WebCodecs scale it at
+        // encode time, without a second canvas or a readback of GPUI pixels.
+        // Desktop sharing keeps the original resolution for precise input.
+        const scale = surface ? Math.min(1, 1024 / Math.max(displayWidth, displayHeight)) : 1
+        const nextWidth = Math.max(1, Math.round(displayWidth * scale))
+        const nextHeight = Math.max(1, Math.round(displayHeight * scale))
         if (width !== nextWidth || height !== nextHeight) {
           /** @type {VideoEncoderConfig} */
           const config = {codec:'vp8', width:nextWidth, height:nextHeight, latencyMode:'realtime',
@@ -1105,11 +1174,11 @@ export function openRemote(start, hosted, review, mode, key) {
   let audioChannels = 0
   /** @type {VideoDecoder | undefined} */
   let previewDecoder
-  let previewFailed = false
   /** @param {Uint8Array} frame @param {number} timestamp */
   function paintPreview(frame, timestamp) {
-    if (video || !viewing || !linked || !canPreview() || document.hidden) return false
-    if (previewFailed) { enqueue(Uint8Array.of(5, 9)); return true }
+    if (video || !viewing || !linked || !appPreview || document.hidden) return false
+    // Consume any already-in-flight frames without returning more credit.
+    if (previewFailed) return true
     try {
       if (!previewDecoder) {
         if (!frame[1]) return false
@@ -1121,20 +1190,25 @@ export function openRemote(start, hosted, review, mode, key) {
         const preview = new VideoDecoder({
           output: picture => {
             try {
-              if (done || video || document.hidden || !personalRemoteAvailable()) return
+              if (done || video || previewFailed || document.hidden || !personalRemoteAvailable()) return
               if (canvas.width !== picture.displayWidth || canvas.height !== picture.displayHeight) {
                 canvas.width = picture.displayWidth
                 canvas.height = picture.displayHeight
               }
               ctx.drawImage(picture, 0, 0)
-              if (!canvas.isConnected) body.prepend(canvas)
+              if (!canvas.isConnected) {
+                previewReceived()
+                previewNote?.before(canvas)
+                if (previewNote) previewNote.textContent = 'Live Bluefin preview'
+              }
               enqueue(Uint8Array.of(5, 9))
-            } finally { picture.close() }
+            } catch { previewUnavailable() } finally { picture.close() }
           },
-          error: () => { previewFailed = true; stopPreview() },
+          error: previewUnavailable,
         })
         retirePreview = () => {
           if (preview.state !== 'closed') preview.close()
+          canvas.width = canvas.height = 0
           canvas.remove()
           previewDecoder = undefined
         }
@@ -1143,17 +1217,18 @@ export function openRemote(start, hosted, review, mode, key) {
       }
       if (previewDecoder.decodeQueueSize >= 4) return false
       previewDecoder.decode(new EncodedVideoChunk({type:frame[1] ? 'key' : 'delta', timestamp, data:frame.subarray(10)}))
-    } catch { previewFailed = true; stopPreview() }
+    } catch { previewUnavailable() }
     return true
   }
   /** @param {number} flags */
   function receiveScreen(flags) {
-    if (!canViewScreen() || video || document.hidden || flags > 3) return false
+    if (!acceptsVideo || !canViewScreen() || video || document.hidden || flags > 3) return false
     stopPreview()
     controlOffered = !!(flags & 1)
     audioOffered = !!(flags & 2)
     deadline(30000, 'Screen connection timed out.')
     reset('Waiting for the first protected frame…')
+    dialog.classList.remove('app-view')
     dialog.classList.add('wide')
     function firstPicture() {
       if (done) return
@@ -1223,7 +1298,16 @@ export function openRemote(start, hosted, review, mode, key) {
     if (!personalRemoteAvailable()) return false
     if (viewing && frame[0] === 10) {
       if (video || document.hidden || frame.length !== 2) return false
-      if (frame[1] === 2) return true
+      if (frame[1] === 2) {
+        if (appPreview || !acceptsVideo) return false
+        appPreview = true
+        const feed = element('figure', '', body)
+        previewNote = element('figcaption', 'Starting Bluefin preview…', feed)
+        previewNote.setAttribute('aria-live', 'polite')
+        body.prepend(feed)
+        awaitPreview()
+        return true
+      }
       if (frame[1] !== 1 || appControl) return false
       appControl = true
       for (const action of appActions) action.disabled = false
@@ -1252,7 +1336,17 @@ export function openRemote(start, hosted, review, mode, key) {
         }
         return true
       }
-      if (frame[1] === 9 && flightPreview > 0) { flightPreview--; videoReady(); return true }
+      if (frame[1] === 9 && flightPreview > 0) {
+        flightPreview--
+        previewReceived()
+        if (retirePreview && flightPreview) awaitPreview()
+        if (retirePreview && previewNote && !appPreview) {
+          appPreview = true
+          previewNote.textContent = 'Bluefin preview on'
+        }
+        videoReady()
+        return true
+      }
       if (frame[1] === 3 && flightAudio > 0) { flightAudio--; return true }
       return false
     }
@@ -1361,8 +1455,10 @@ export function openRemote(start, hosted, review, mode, key) {
       title.textContent = (sending ? 'Share with ' : 'View ') + label
       wake = notify
       permit = allow
-      reset(viewing ? 'Connected. Waiting for permission from the other device.' : 'Choose what to allow for this connection.')
+      acceptsVideo = data === 'preview'
+      reset(viewing ? 'Choose “Allow Bluefin controls” on the other device.' : 'Choose what to allow for this connection.')
       if (viewing) {
+        dialog.classList.add('app-view')
         const buttons = element('div', '', body)
         buttons.className = 'app-buttons'
         appButtons.forEach((name, i) => appActions.push(button(name, e => {
@@ -1372,7 +1468,7 @@ export function openRemote(start, hosted, review, mode, key) {
         }, buttons)))
         for (const action of appActions) action.disabled = true
         if (preferences()) renameDevice()
-        if (!canViewScreen()) element('p', 'This browser supports Bluefin controls only.', body)
+        if (!acceptsVideo) element('p', 'This browser supports Bluefin controls only.', body)
       }
       if (sending) {
         dialog.classList.add('app-host')
@@ -1380,6 +1476,7 @@ export function openRemote(start, hosted, review, mode, key) {
         const controls = button('Allow Bluefin controls', e => {
           if (!e.isTrusted || done || controls.disabled || !canApplyRemoteCommand()) return
           controls.disabled = true
+          controls.textContent = 'Bluefin controls on'
           enqueue(Uint8Array.of(10, 1))
           status.textContent = 'Bluefin navigation and playback controls allowed'
         })
@@ -1387,9 +1484,13 @@ export function openRemote(start, hosted, review, mode, key) {
           const preview = button('Show Bluefin preview', e => {
             if (!e.isTrusted || done || preview.disabled || !canApplyRemoteCommand()) return
             preview.disabled = true
+            previewNote = preview
+            if (!previewSurface()) return previewUnavailable()
+            preview.textContent = 'Starting Bluefin preview…'
             enqueue(Uint8Array.of(10, 2))
             startPreview()
           })
+          element('p', 'Preview shares what’s visible in Bluefin. Desktop and audio stay off.', body)
           if (hostSession?.includes(key)) {
             button('Share approved display and allow input', e => {
               if (!e.isTrusted || done || !canApplyRemoteCommand()) return
@@ -1398,6 +1499,10 @@ export function openRemote(start, hosted, review, mode, key) {
               dialog.classList.remove('app-host')
             })
           }
+        }
+        if (!acceptsVideo) {
+          element('p', 'The other device supports Bluefin controls only.', body)
+          return
         }
         if (!canShareScreen()) return
         element('p', 'Share the whole desktop only if you need other apps.', body)

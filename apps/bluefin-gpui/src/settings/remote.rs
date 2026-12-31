@@ -36,8 +36,8 @@ extern "C" {
     fn platform() -> u8;
     #[wasm_bindgen(js_name = rememberDevice)]
     fn identified(key: &str, platform: u8);
-    #[wasm_bindgen(js_name = canPreview)]
-    fn can_preview() -> bool;
+    #[wasm_bindgen(catch, js_name = canPreview)]
+    async fn can_preview() -> Result<bool, JsValue>;
     #[wasm_bindgen(catch, js_name = remoteProof)]
     async fn remote_proof(context: &[u8]) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = openRemote)]
@@ -264,6 +264,9 @@ fn start(request: Request, callback: Function) -> JsValue {
                 meeting = Some(link);
                 (channel, preview)
             } else {
+                // Probe the local decoder before starting the peer's handshake deadline.
+                let preview = can_preview().await.unwrap_or(false);
+                if !route.current() || !personal() { return; }
                 let Some(link) = route.open().await else { return };
                 let link = meeting.insert(link);
                 if !route.current() { return; }
@@ -272,7 +275,7 @@ fn start(request: Request, callback: Function) -> JsValue {
                     return;
                 };
                 if !route.current() || !personal() { return; }
-                let intent = if can_preview() { ScreenIntent::Preview } else { ScreenIntent::Controls };
+                let intent = if preview { ScreenIntent::Preview } else { ScreenIntent::Controls };
                 let Some((peer, Some((intent, channel)))) = channel.introduce(platform(), Some(intent)).await else { return };
                 if !route.current() || !personal() { return; }
                 identified(&key, peer);

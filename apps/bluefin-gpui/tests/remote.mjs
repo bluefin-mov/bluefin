@@ -41,7 +41,7 @@ async function fixture(native = false) {
       return openRemote(mode === 'gateway' ? null : event => {
         window.eventLink = event
         window.wakes = 0
-        window.readyLink = () => event('ready', '', () => { window.wakes++ }, () => !window.retired)
+        window.readyLink = (intent = 'preview') => event('ready', intent, () => { window.wakes++ }, () => !window.retired)
         calls.push(mode)
         return () => { window.stopped++ }
       }, hosted, review, mode, 'a1b2c3d4'.repeat(16))
@@ -130,7 +130,188 @@ async function exchange(from, to, allowVideo = true) {
   }
   for (const page of [from, to]) assert.equal(await page.evaluate(() => !!window.peer), false)
 }
+async function controlsOnly() {
+  const client = await fixture(), host = await fixture()
+  const supported = await client.evaluate(async () => (await import('/remote.js')).canPreview())
+  if (engine === 'chromium') assert.equal(supported, true)
+  const intent = await client.evaluate(async () => {
+    const {canPreview} = await import('/remote.js')
+    window.VideoDecoder = class {
+      static async isConfigSupported({codec}) { return {supported:codec !== 'vp8'} }
+    }
+    openPanel()
+    const intent = await canPreview() ? 'preview' : ''
+    readyLink(intent)
+    return intent
+  })
+  assert.equal(intent, '')
+  await host.evaluate(intent => { openPanel(false, '', null, 'share'); readyLink(intent) }, intent)
+  await client.getByText('This browser supports Bluefin controls only.').waitFor()
+  await host.getByText('The other device supports Bluefin controls only.').waitFor()
+  assert.equal(await host.getByRole('button', {name:/preview|screen/i}).count(), 0)
+  assert(await client.getByRole('button', {name:'Music'}).isDisabled())
+  assert.deepEqual(await client.evaluate(() => [eventLink('media', Uint8Array.of(10,2)),
+    eventLink('media', Uint8Array.of(1,0)), picks]), [false,false,0])
+  await click(host, 'Allow Bluefin controls')
+  assert(await drain(host, client))
+  await click(client, 'Music')
+  assert.deepEqual(await client.evaluate(() => [...eventLink('poll','')]), [6,4])
+  assert.deepEqual(await host.evaluate(() => [picks, !!window.surface]), [0,false])
+  for (const page of [client, host]) {
+    await click(page, 'Disconnect')
+    await page.close()
+  }
+}
+
+async function preparePreview(host, width, height) {
+  await host.evaluate(([width, height]) => {
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    document.body.append(canvas)
+    const capture = canvas.captureStream.bind(canvas)
+    canvas.captureStream = (...args) => {
+      window.previewArgs = args
+      return window.previewStream = capture(...args)
+    }
+    window.redraw = color => {
+      const ctx = canvas.getContext('2d')
+      ctx.fillStyle = color
+      ctx.fillRect(0, 0, canvas.width, canvas.height)
+    }
+    redraw('#1dddaa')
+    openPanel(false, '', null, 'share')
+    readyLink('preview')
+  }, [width,height])
+}
+
+async function appPreview() {
+  // An app preview is a separate grant. Exercise real capture, VP8 scaling
+  // and drawing between a desktop-sized host and a touch viewer.
+  const appHost = await fixture(), phone = await fixture()
+  await appHost.setViewportSize({width:1440, height:900})
+  await preparePreview(appHost, 1920, 1080)
+  await phone.evaluate(() => {
+    window.bluefinPreferences = {getItem:k => k.includes('.alias.') ? 'Studio PC' : null}
+    openPanel()
+    readyLink('preview')
+  })
+  const movies = phone.getByRole('button', {name:'Movies'})
+  assert(await movies.isDisabled())
+  await phone.getByText(/Choose “Allow Bluefin controls”/).waitFor()
+  for (const name of ['Allow Bluefin controls', 'Show Bluefin preview']) {
+    await appHost.getByRole('button', {name}).evaluate(el => el.click())
+  }
+  assert.equal(await appHost.evaluate(() => window.previewArgs), undefined)
+  assert.deepEqual(await appHost.evaluate(() => [wakes, !!window.previewStream, picks]), [0,false,0])
+  await click(appHost, 'Show Bluefin preview')
+  assert.deepEqual(await appHost.evaluate(() => window.previewArgs), [])
+  await appHost.evaluate(() => redraw('#1dddaa'))
+  await appHost.waitForFunction(() => wakes >= 2)
+  assert(await drain(appHost, phone))
+  await phone.getByText('Live Bluefin preview', {exact:true}).waitFor()
+  assert.deepEqual(await phone.evaluate(() => {
+    const canvas = window.feed = document.querySelector('canvas.feed')
+    const pixel = canvas.getContext('2d').getImageData(20,20,1,1).data
+    return [canvas.width, canvas.height, pixel[1] > 185 && pixel[0] < 60, picks]
+  }), [1024,576,true,0])
+  for (const [width,height] of [[320,568],[568,320],[844,390],[390,760]]) {
+    await phone.setViewportSize({width,height})
+    assert(await phone.locator('#bf-remote').evaluate(panel => {
+      const feed = panel.querySelector('canvas.feed').getBoundingClientRect()
+      const keys = panel.querySelector('.app-buttons').getBoundingClientRect()
+      return panel.scrollWidth <= panel.clientWidth && panel.scrollHeight <= panel.clientHeight &&
+        feed.width > 0 && feed.height > 0 && (feed.bottom <= keys.top || feed.right <= keys.left)
+    }), 'Preview and controls must fit at ' + width + 'x' + height)
+  }
+  assert(await movies.isDisabled())
+  assert(await drain(phone, appHost))
+  await appHost.getByText('Bluefin preview on', {exact:true}).waitFor()
+  await click(appHost, 'Allow Bluefin controls')
+  assert(await drain(appHost, phone))
+  await movies.tap()
+  assert.deepEqual(await phone.evaluate(() => [...eventLink('poll','')]), [6,2])
+  await appHost.evaluate(() => eventLink('applied', 2))
+  assert(await drain(appHost, phone))
+  await phone.getByText('Sent to Bluefin • Movies', {exact:true}).waitFor()
+  assert.equal(await appHost.evaluate(() => picks), 0)
+  // A queued app frame must not delay or survive a switch to the desktop.
+  await appHost.evaluate(() => { window.previous = wakes; redraw('#bb4400') })
+  await appHost.waitForFunction(() => wakes > previous)
+  await click(appHost, 'Choose a screen')
+  assert.deepEqual(await appHost.evaluate(() => [previewStream.active, picks, [...eventLink('poll','')]]),
+    [false,1,[1,0]])
+  assert(await phone.evaluate(() => eventLink('media', Uint8Array.of(1,0))))
+  assert.deepEqual(await phone.evaluate(() => [feed.isConnected, feed.width, feed.height]), [false,0,0])
+  await exchange(appHost, phone)
+  await phone.getByText('View only • Bluefin Connect', {exact:true}).waitFor()
+  for (const page of [appHost, phone]) {
+    await page.evaluate(() => window.dispatchEvent(new Event('bluefin-lock')))
+    assert.equal(await page.evaluate(() => stopped), 1)
+    await page.close()
+  }
+}
+
+async function previewRecovery() {
+  // No canvas and no decoder output are both recoverable. Neither permits
+  // a desktop picker, an implicit control grant or more preview traffic.
+  const missing = await fixture()
+  await missing.evaluate(() => { openPanel(false, '', null, 'share'); readyLink('preview') })
+  await click(missing, 'Show Bluefin preview')
+  await missing.getByText('Bluefin preview unavailable').waitFor()
+  assert.deepEqual(await missing.evaluate(() => [wakes, picks, stopped]), [0,0,0])
+  await click(missing, 'Allow Bluefin controls')
+  assert.deepEqual(await missing.evaluate(() => [...eventLink('poll','')]), [10,1])
+  await click(missing, 'Disconnect')
+  await missing.close()
+
+  const silent = await fixture(), stalled = await fixture()
+  await silent.clock.install()
+  await stalled.clock.install()
+  await preparePreview(silent, 320, 180)
+  await stalled.evaluate(() => { openPanel(); readyLink('preview') })
+  await click(silent, 'Show Bluefin preview')
+  await silent.evaluate(() => redraw('#1dddaa'))
+  await silent.waitForFunction(() => wakes >= 2)
+  const [grant, late] = await silent.evaluate(() => [[...eventLink('poll','')], [...eventLink('poll','')]])
+  assert.deepEqual(grant, [10,2])
+  assert.equal(late[0], 9)
+  const deliver = bytes => stalled.evaluate(b => eventLink('media', new Uint8Array(b)), bytes)
+  assert.equal(await deliver(late), false)
+  assert(await deliver(grant))
+  await silent.clock.fastForward(16000)
+  await stalled.clock.fastForward(16000)
+  assert.deepEqual(await silent.evaluate(() => [previewStream.active, picks, stopped, [...eventLink('poll','')]]),
+    [false,0,0,[]])
+  await stalled.getByText('Bluefin preview unavailable').waitFor()
+  assert(await deliver(late))
+  assert.deepEqual(await stalled.evaluate(() => [wakes, picks, stopped]), [0,0,0])
+  await click(silent, 'Allow Bluefin controls')
+  assert(await drain(silent, stalled))
+  await click(stalled, 'Home')
+  assert.deepEqual(await stalled.evaluate(() => [...eventLink('poll','')]), [6,1])
+  await click(stalled, 'Disconnect')
+  await silent.evaluate(() => eventLink('ended',''))
+  await silent.close()
+  // A fresh request cannot inherit the previous grants. A decoder failure
+  // must not keep replenishing the host's capture window with unseen frames.
+  await stalled.evaluate(() => {
+    window.VideoDecoder = class { constructor() { throw Error('Unavailable') } }
+    openPanel()
+    readyLink('preview')
+  })
+  assert(await stalled.getByRole('button', {name:'Home'}).isDisabled())
+  assert(await deliver(grant))
+  assert(await deliver(late))
+  await stalled.getByText('Bluefin preview unavailable').waitFor()
+  assert(await deliver(late))
+  assert.deepEqual(await stalled.evaluate(() => [wakes, picks, stopped, [...eventLink('poll','')]]), [0,0,1,[]])
+  await click(stalled, 'Disconnect')
+  await stalled.close()
+}
+
 try {
+  await controlsOnly()
   const receiver = await fixture()
   assert.deepEqual(await receiver.evaluate(async () => {
     const {canReceiveRequest,canApplyRemoteCommand} = await import('/remote.js')
@@ -265,6 +446,9 @@ try {
   await click(viewer, 'Return to Bluefin')
 
   if (engine === 'chromium') {
+    await appPreview()
+    await previewRecovery()
+
     for (const withSound of [false, true]) {
       const sender = await fixture()
       await pair(sender)

@@ -1,6 +1,6 @@
 // The Wasm caller in src/settings/remote.rs owns the cancel and wake functions.
 // This file is type-checked only. No generated JavaScript enters the player.
-import type { openRemote } from '../../remote.js'
+import type { canPreview, openRemote } from '../../remote.js'
 
 type Start = NonNullable<Parameters<typeof openRemote>[0]>
 type EventArgs = Parameters<Parameters<Start>[0]>
@@ -9,6 +9,7 @@ type Accept<T extends true> = T
 type Reject<T extends false> = T
 
 export type BridgeContract = [
+  Accept<ReturnType<typeof canPreview> extends Promise<boolean> ? true : false>,
   Accept<['applied', number] extends EventArgs ? true : false>,
   Accept<['declined', number] extends EventArgs ? true : false>,
   Reject<['declined', string] extends EventArgs ? true : false>,

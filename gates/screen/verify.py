@@ -288,7 +288,10 @@ def production(inputs):
             and "let (peer, None) = channel.introduce(platform(), Some(ScreenIntent::Identify))" in ui
             and "if let Some((intent, channel)) = request" in target,
             "Discovery must never deliver a session to the UI")
-    require("document.querySelector('body > canvas')" in media and "canvas.captureStream(60)" in media
+    require("document.querySelector('body > canvas')" in media
+            and "const stream = canvas.captureStream()" in media
+            and "flightPreview + encoding >= 3" in media
+            and "backlog > 131072" in media
             and "if (data === 'preview') {" in media
             and "if (!e.isTrusted || done || preview.disabled || !canApplyRemoteCommand()) return" in media
             and "enqueue(Uint8Array.of(10, 2))\n            startPreview()" in media
