@@ -72,9 +72,50 @@ pub(crate) struct Api {
     pub render_create: unsafe extern "C" fn(*mut Handle, Handle, *mut Param) -> c_int,
     render_info: unsafe extern "C" fn(Handle, Param) -> c_int,
     pub render_update: unsafe extern "C" fn(Handle) -> u64,
+    set_update_callback: unsafe extern "C" fn(
+        Handle, Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void,
+    ),
     pub render: unsafe extern "C" fn(Handle, *mut Param) -> c_int,
     pub render_free: unsafe extern "C" fn(Handle),
 }
+// The update callback may run inside mpv with its internal locks held.
+// Only signal the owning worker. A wake before park is retained, and a
+// burst of updates needs just one render of the latest available image.
+unsafe extern "C" fn signal_render(opaque: *mut c_void) {
+    // SAFETY: SoftwareRenderer retains this allocation until unregister
+    // and context destruction have completed, including during unwinding.
+    unsafe { (&*opaque.cast::<std::thread::Thread>()).unpark() };
+}
+
+struct SoftwareRenderer<'a> {
+    api: &'a Api,
+    context: Handle,
+    worker: Box<std::thread::Thread>,
+}
+
+impl<'a> SoftwareRenderer<'a> {
+    /// The caller transfers exclusive ownership of a live software context.
+    unsafe fn take(api: &'a Api, context: Handle) -> Self {
+        let owner = Self { api, context, worker: Box::new(std::thread::current()) };
+        let opaque = std::ptr::from_ref(&*owner.worker).cast_mut().cast();
+        // SAFETY: The box is stable even if this owner moves. Register only
+        // after initialization because registration itself can signal work.
+        unsafe { (api.set_update_callback)(context, Some(signal_render), opaque) };
+        owner
+    }
+}
+
+impl Drop for SoftwareRenderer<'_> {
+    fn drop(&mut self) {
+        // SAFETY: This worker owns the context until its thread joins. The
+        // client cannot terminate the core while this destructor runs.
+        unsafe {
+            (self.api.set_update_callback)(self.context, None, std::ptr::null_mut());
+            (self.api.render_free)(self.context);
+        }
+    }
+}
+
 impl Api {
     fn load() -> Result<Arc<Self>> {
         let candidates = if let Ok(path) = std::env::var("BLUEFIN_MPV_LIBRARY") {
@@ -115,6 +156,7 @@ impl Api {
                     render_create: sym!("mpv_render_context_create"),
                     render_info: sym!("mpv_render_context_get_info"),
                     render_update: sym!("mpv_render_context_update"),
+                    set_update_callback: sym!("mpv_render_context_set_update_callback"),
                     render: sym!("mpv_render_context_render"),
                     render_free: sym!("mpv_render_context_free"),
                     _library: library,
@@ -626,7 +668,10 @@ impl Decoder {
             let render_state = shared.clone();
             let renderer = (!render.is_null()).then(|| {
                 std::thread::spawn(move || {
-                    let render = render_address as Handle;
+                    // SAFETY: only this thread uses the newly created software
+                    // context and the core is retained until we join.
+                    let owner = unsafe { SoftwareRenderer::take(&renderer_api, render_address as Handle) };
+                    let render = owner.context;
                     // u32 allocation guarantees the required four-byte pixel alignment.
                     let mut buffer = Vec::<u32>::new();
                     let mut size = [0i32, 0i32];
@@ -703,10 +748,10 @@ impl Decoder {
                                 }
                             }
                         }
-                        std::thread::sleep(Duration::from_millis(if realtime { 4 } else { 16 }));
+                        // Frame arrivals wake immediately. Size changes and
+                        // shutdown may happen without a decoder notification.
+                        std::thread::park_timeout(Duration::from_millis(20));
                     }
-                    // SAFETY: no render call remains; free before destroying mpv core.
-                    unsafe { (renderer_api.render_free)(render) };
                 })
             });
             let load = if end.load(Ordering::Acquire) {

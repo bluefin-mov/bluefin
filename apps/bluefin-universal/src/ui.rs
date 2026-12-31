@@ -2412,8 +2412,10 @@ impl Bluefin {
                     self.video = None;
                     self.video_session = Some(plan.play_session.clone());
                 }
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(16));
+                if plan.item.kind != "Audio" && !status.paused && !status.finished && !status.revoked {
+                    // The native event loop schedules the next presentation.
+                    ui.ctx().request_repaint();
+                }
                 if let Some(d) = service.diagnostics() {
                     ui.collapsing("Playback details", |ui| {
                         ui.small(format!(
