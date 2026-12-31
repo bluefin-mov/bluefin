@@ -15,6 +15,23 @@ prove = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(prove)
 
 
+class PackagedProofInputs(unittest.TestCase):
+    def test_screen_sources_are_shipped_byte_for_byte(self):
+        # Catch drift between admission proofs and the release file list
+        # before building the client or running the solvers.
+        root = DRIVER.parents[1]
+        suite = runpy.run_path(str(DRIVER.parent / 'screen' / 'verify.py'))
+        pack = runpy.run_path(str(root / 'apps/bluefin-gpui/site/source.py'))
+        included = set(pack['inputs']())
+        for path, data in suite['read_inputs']().items():
+            name = path.relative_to(root).as_posix()
+            if name.startswith('gates/'):
+                continue
+            with self.subTest(source=name):
+                self.assertTrue(name in included, f'Missing packaged source {name}')
+                self.assertEqual(pack['contents'](name), data)
+
+
 class ProofBatch(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

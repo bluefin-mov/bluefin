@@ -14,6 +14,17 @@ CRATES = ["crates/" + name for name in
 INPUTS = [
     "LICENSE", "Cargo.toml", *CRATES, CLIENT, "tools/connect-update-host.mjs",
     "vendor/iroh-server-1.7.0", "vendor/rustls-provider-rustcrypto-pq",
+    # The linked-screen proofs cover native capture and browser approval.
+    # Include their production inputs explicitly, keeping local build and
+    # signing directories outside the public source archive.
+    "apps/bluefin-apple/Sources/NativeRemoteSession.swift",
+    "apps/bluefin-apple/tools/mac-capture/src/lib.rs",
+    "apps/bluefin-apple/native-remote/approval/grant.mjs",
+    "apps/bluefin-apple/native-remote/approval/page.mjs",
+    "apps/bluefin-apple/native-remote/src/approval.rs",
+    "apps/bluefin-apple/native-remote/src/bridge.rs",
+    "apps/bluefin-apple/native-remote/src/browser.rs",
+    "apps/bluefin-apple/native-remote/src/lib.rs",
     "apps/bluefin-apple/iroh-modern/Cargo.toml", "apps/bluefin-apple/iroh-modern/src",
     "apps/bluefin-apple/iroh-modern/vendor", "apps/bluefin-universal/src",
     "apps/bluefin-universal/Cargo.toml", "apps/bluefin-universal/assets",
