@@ -374,8 +374,14 @@ def run(out, archive):
     source += "\n" + inputs[HERE / "approval.in"].decode().replace("// PRODUCTION_APPROVAL", inputs[APPROVAL].decode())
     bridge = inputs[BROWSER / "src/bridge.rs"].decode()
     for fragment in ("!chain.send(unit.oversized(), unit.keyframe)", "force || enc.references.need_idr.load",
-                     "unit.into_native_packet()", "output.submit(packet)"):
+                     "if !c.reserve_encoding()", "c.cancel_encoding()", "if output.discard_encoding()",
+                     "unit.into_native_packet()", "output.complete_encoding(packet)"):
         require(fragment in bridge, "Missing ordered reference recovery binding")
+    admission = inputs[BROWSER / "src/lib.rs"].decode()
+    for fragment in ("q.encoding.push_back(Instant::now())", "q.encoding.pop_back()",
+                     "q.encoding.pop_front().is_some()", "let Some(admitted) = q.encoding.pop_front()",
+                     "q.submitted.push_back(admitted)"):
+        require(fragment in admission, "Missing ordered hardware credit transfer")
     atom, = re.findall(r"(?sm)^#\[derive\(Default\)\]\nstruct References \{.*?^\}", bridge)
     send, = re.findall(r"(?sm)^impl References \{.*?^\}", bridge)
     source += "\n" + inputs[REFERENCES].decode().replace("// PRODUCTION_REFERENCES", atom + "\n" + send)

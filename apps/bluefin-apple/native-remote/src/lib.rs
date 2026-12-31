@@ -289,10 +289,19 @@ impl Call {
         q.encoding.push_back(Instant::now());
         true
     }
+    // The serial capture producer cancels the newest reservation when
+    // VideoToolbox refuses an input before accepting ownership.
     fn cancel_encoding(&self) {
         if let Ok(mut q) = self.state.lock() {
             q.encoding.pop_back();
         }
+    }
+    // Ordered delivery retires the oldest reservation even when the encoded
+    // picture cannot be sent. It will never have a renderer acknowledgement.
+    fn discard_encoding(&self) -> bool {
+        self.state.lock().is_ok_and(|mut q| {
+            self.connected() && q.fps != 0 && q.encoding.pop_front().is_some()
+        })
     }
     fn complete_encoding(&self, frame: Vec<u8>) -> bool {
         if Sample::parse(&frame).is_none() {

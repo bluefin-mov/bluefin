@@ -434,7 +434,11 @@ mod capture {
                 if let Ok(unit) = &result
                     && !chain.send(unit.oversized(), unit.keyframe)
                 {
-                    return true;
+                    if output.discard_encoding() {
+                        return true;
+                    }
+                    output.revoke();
+                    return false;
                 }
                 if result
                     .and_then(|unit| unit.into_native_packet())
@@ -639,6 +643,32 @@ mod tests {
         assert_eq!(after.direct_addresses, before.direct_addresses);
         runtime.block_on(inbox.close());
         assert!(inbox.peer_route().is_err());
+    }
+
+    #[test]
+    fn lost_reference_and_queued_delta_return_both_hardware_credits() {
+        let call = host();
+        let chain = References::default();
+        assert!(call.reserve_encoding());
+        assert!(call.reserve_encoding());
+        let second = call.state.lock().unwrap().encoding[1];
+        assert!(!chain.send(true, true));
+        assert!(call.discard_encoding());
+        assert_eq!(call.state.lock().unwrap().encoding.front(), Some(&second));
+        assert!(!chain.send(false, false));
+        assert!(call.discard_encoding());
+        assert!(!call.discard_encoding());
+        {
+            let q = call.state.lock().unwrap();
+            assert!(q.encoding.is_empty() && q.submitted.is_empty() && q.data.is_empty());
+        }
+        assert!(chain.need_idr.load(Ordering::Acquire));
+        assert!(call.reserve_encoding());
+        assert!(call.reserve_encoding());
+        assert!(!call.reserve_encoding());
+        assert!(chain.send(false, true));
+        call.revoke();
+        assert!(!call.discard_encoding());
     }
 
     #[test]
