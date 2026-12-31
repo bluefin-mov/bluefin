@@ -1098,7 +1098,7 @@ fn coast_event(
 #[derive(Default)]
 struct VelocityTracker {
     samples: VecDeque<(Instant, Point<Pixels>)>,
-    #[cfg(target_family = "wasm")]
+    #[cfg(any(target_family = "wasm", test))]
     presentation_delay: Option<Duration>,
 }
 
@@ -1113,7 +1113,7 @@ impl VelocityTracker {
     // A frame can straddle two input samples or follow the last sample by
     // part of a touch interval. Interpolate the former. For the latter only
     // extend a consistent direction, never past one short step or a stop.
-    #[cfg(target_family = "wasm")]
+    #[cfg(any(target_family = "wasm", test))]
     fn position_at(&mut self, frame: Instant) -> Option<Point<Pixels>> {
         let mut samples = self.samples.iter().rev().copied();
         let (time, last) = samples.next()?;
@@ -1127,15 +1127,37 @@ impl VelocityTracker {
                 .min(Duration::from_millis(24))
         });
         let frame = frame.checked_sub(*delay).unwrap_or(frame);
+        if frame < time {
+            // Browser delivery can batch several samples newer than the display
+            // timestamp. Find the pair surrounding that timestamp, rather than
+            // snapping to the penultimate sample (which may also be newer).
+            let (mut previous_time, mut previous_position) = *self.samples.front()?;
+            if frame <= previous_time {
+                return Some(previous_position);
+            }
+            for &(next_time, next_position) in self.samples.iter().skip(1) {
+                if frame <= next_time {
+                    let span = next_time
+                        .saturating_duration_since(previous_time)
+                        .as_secs_f32();
+                    if span <= 0. {
+                        return Some(next_position);
+                    }
+                    let fraction =
+                        frame.saturating_duration_since(previous_time).as_secs_f32() / span;
+                    return Some(previous_position + (next_position - previous_position) * fraction);
+                }
+                previous_time = next_time;
+                previous_position = next_position;
+            }
+            return Some(last);
+        }
         let Some((previous, raw)) = samples.next() else { return Some(last) };
         let dt = time.saturating_duration_since(previous).as_secs_f32();
         if !(0.002..=0.040).contains(&dt) {
             return Some(last);
         }
         let step = last - raw;
-        if frame < time {
-            return Some(raw + step * (frame.saturating_duration_since(previous).as_secs_f32() / dt));
-        }
         let delay = frame.duration_since(time).as_secs_f32();
         if delay > 0.040 || step == Point::default() {
             return Some(last);
@@ -1251,6 +1273,60 @@ fn quadratic_velocity_at_newest(times: &[f64], values: &[f64]) -> Option<f64> {
 mod tests {
     use super::*;
     use crate::point;
+
+    #[test]
+    fn frame_sampling_interpolates_across_batched_input_history() {
+        let now = Instant::now();
+        let mut tracker = VelocityTracker::default();
+        for millis in [0, 4, 8, 12, 16] {
+            tracker.push(
+                now + Duration::from_millis(millis),
+                point(px(0.), px(millis as f32)),
+            );
+        }
+        // The frame precedes both newest samples. It must use the bracket
+        // around 6 ms, rather than jumping forward to the 12 ms sample.
+        assert_eq!(
+            tracker.position_at(now + Duration::from_millis(6)),
+            Some(point(px(0.), px(6.)))
+        );
+        assert_eq!(
+            tracker.position_at(now + Duration::from_millis(10)),
+            Some(point(px(0.), px(10.)))
+        );
+        assert_eq!(
+            tracker.position_at(now + Duration::from_millis(14)),
+            Some(point(px(0.), px(14.)))
+        );
+    }
+
+    #[test]
+    fn frame_sampling_preserves_sub_two_millisecond_input() {
+        let now = Instant::now();
+        let mut tracker = VelocityTracker::default();
+        tracker.presentation_delay = Some(Duration::ZERO);
+        for micros in [0, 1000, 2000, 3000] {
+            tracker.push(
+                now + Duration::from_micros(micros),
+                point(px(micros as f32 / 1000.), px(0.)),
+            );
+        }
+        assert_eq!(
+            tracker.position_at(now + Duration::from_micros(2500)),
+            Some(point(px(2.5), px(0.)))
+        );
+    }
+
+    #[test]
+    fn frame_sampling_clamps_to_oldest_available_input() {
+        let now = Instant::now();
+        let mut tracker = VelocityTracker::default();
+        tracker.presentation_delay = Some(Duration::ZERO);
+        tracker.push(now + Duration::from_millis(4), point(px(0.), px(4.)));
+        tracker.push(now + Duration::from_millis(8), point(px(0.), px(8.)));
+        tracker.push(now + Duration::from_millis(12), point(px(0.), px(12.)));
+        assert_eq!(tracker.position_at(now), Some(point(px(0.), px(4.))));
+    }
 
     #[test]
     fn ongoing_scroll_locks_to_dominant_axis() {
