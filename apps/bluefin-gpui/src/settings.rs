@@ -2,6 +2,8 @@
 //! authoritative. Login details never enter the navigation preferences.
 mod discovery;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod browser_review;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod desktop;
 #[cfg(target_family = "wasm")]
 mod remote;
@@ -85,6 +87,8 @@ enum Field {
 enum Op {
     Back,
     Pair,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    Browser(browser_review::Action),
     Issue,
     ToggleQr,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -252,6 +256,8 @@ pub(super) enum Change {
 }
 #[derive(Default)]
 pub struct Settings {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    browser_review: Option<browser_review::Panel>,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     desktop: desktop::Panel,
     pub(super) market_page: Option<usize>,
@@ -503,6 +509,12 @@ const TYPES: [(&str, &str); 6] = [
     ("Mixed", ""),
 ];
 impl Settings {
+    fn reviewing_browser(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        return self.browser_review.is_some();
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        false
+    }
     pub(super) fn page_loading(&self) -> bool {
         self.job.is_some()
     }
@@ -540,6 +552,8 @@ impl Settings {
     }
 
     pub fn leave(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        self.dismiss_browser_review();
         // Drop a pending settings read so it cannot reopen a dismissed page.
         if self.server.loading {
             self.job = None;
@@ -612,6 +626,7 @@ impl Settings {
     }
     pub fn title(&self) -> &'static str {
         match self.page {
+            Page::Pair if self.reviewing_browser() => "Browser membership",
             Page::Pair => "bluefin Connect",
             Page::Plex => "Plex",
             Page::Sources => "Sources",
@@ -672,6 +687,10 @@ impl Settings {
         }
     }
     fn rows(&self, connected: bool, tv: bool, glass: bool, rooms: RoomMode) -> Vec<Row> {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if let Some(review) = &self.browser_review {
+            return review.rows(&self.pairing.view);
+        }
         let mut rows = Vec::new();
         if self.page != Page::Overview {
             rows.push(Row::action(
@@ -1055,6 +1074,9 @@ impl Settings {
                 for (id, label) in &v.libraries {
                     rows.push(Row::action(label, "Open library", Op::Linked(id.clone())));
                 }
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                browser_review::linked_devices(&self.pairing, &mut rows);
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 for label in &v.peers {
                     rows.push(Row::text(label, "Linked"));
                 }
@@ -1415,6 +1437,10 @@ impl Bluefin {
     pub fn pairing_tick(&mut self, _w: &Window, cx: &mut Context<Self>) {
         let visible = self.shelf == Shelf::Settings && self.settings.page == Page::Pair;
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if !visible || !_w.is_window_active() || !_w.visibility().is_visible() {
+            self.settings.dismiss_browser_review();
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         if std::mem::take(&mut self.settings.copy_private_link) && visible {
             let now = chrono::Utc::now().timestamp_millis() as u64;
             if let Some(link) = self
@@ -1752,6 +1778,10 @@ impl Bluefin {
         }
     }
     fn settings_op(&mut self, op: Op) {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if self.settings.reviewing_browser() && !matches!(op, Op::Back | Op::Browser(_)) {
+            return;
+        }
         if self.settings.job.is_some() && !matches!(op, Op::Pair | Op::Back | Op::Sources) {
             return;
         }
@@ -1763,6 +1793,14 @@ impl Bluefin {
         let s = self.library.session.clone();
         let model = &mut self.settings;
         match op {
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            Op::Browser(action) => self.browser_action(action),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            Op::Back if model.reviewing_browser() => {
+                model.dismiss_browser_review();
+                self.selected = 0;
+                self.reset_scroll();
+            }
             Op::Server => {
                 model.server = server::Panel::new(s.as_ref(), model.admin);
                 model.page = Page::Server;
@@ -2399,7 +2437,11 @@ impl Bluefin {
                     .overflow_y_scroll()
                     .track_scroll(scroll)
             });
-        if self.settings.page == Page::Pair {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if let Some(review) = &self.settings.browser_review {
+            page = page.child(review.summary(&self.settings.pairing.view));
+        }
+        if self.settings.page == Page::Pair && !self.settings.reviewing_browser() {
             let pairing = &self.settings.pairing;
             let comparison = |label: &'static str, code: String| {
                 div()
@@ -2557,6 +2599,7 @@ impl Bluefin {
                 && !self.in_menu
                 && (self.television
                     || field
+                    || self.settings.reviewing_browser()
                     || !matches!(self.settings.page, Page::Overview | Page::Pair));
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
             let copy_code = matches!(&row.op, Some(Op::CopyCode));
@@ -2587,7 +2630,14 @@ impl Bluefin {
             };
             let back = matches!(row.op, Some(Op::Back));
             let mut cell = div()
-                .id(("setting", i))
+                .id((
+                    if self.settings.reviewing_browser() {
+                        "browser-review"
+                    } else {
+                        "setting"
+                    },
+                    i,
+                ))
                 .relative()
                 .flex()
                 .flex_none()
@@ -2711,6 +2761,12 @@ impl Bluefin {
                     .cursor_pointer()
                     .when(!primary && !active, |d| d.hover(|s| s.bg(rgba(0xffffff16))))
                     .on_click(cx.listener(move |this, _, w, cx| {
+                        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                        if matches!(op, Op::Browser(_))
+                            && (!w.is_window_active() || !w.visibility().is_visible())
+                        {
+                            return;
+                        }
                         w.focus(&this.focus, cx);
                         this.selected = i;
                         this.settings_op(op.clone());
@@ -2737,6 +2793,15 @@ impl Bluefin {
             } else {
                 page.child(cell)
             };
+        }
+        if self.settings.page == Page::Pair && self.settings.reviewing_browser() {
+            return div()
+                .id("browser-membership")
+                .w_full()
+                .flex()
+                .flex_none()
+                .justify_center()
+                .child(page.w_full().max_w(px(540.)));
         }
         if self.settings.page == Page::Pair && !self.settings.pairing.view.pending {
             let split = stage.width >= 734.;

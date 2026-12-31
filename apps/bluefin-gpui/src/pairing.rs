@@ -75,6 +75,12 @@ pub fn handoff() -> bool {
 }
 
 impl Pairing {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub fn dismiss_browser_review(&mut self) {
+        self.owner.dismiss_browser_review();
+        self.refresh = true;
+    }
+
     #[cfg(not(test))]
     pub fn open(&mut self) {
         #[cfg(target_family = "wasm")]

@@ -413,7 +413,7 @@ impl View {
         if let Some((peer, decision)) = snapshot.browser_review {
             ui.group(|ui| {
                 ui.label(format!("Browser approval for {}", desktop_device_links::label(&peer)));
-                if let Some(id) = decision {
+                if let Some(id) = decision.decision() {
                     ui.label("Approve this linked browser only if you requested it. Libraries require separate permission. Remote and administration stay off.");
                     if ui.add_enabled(ready, egui::Button::new("Approve this browser")).clicked() {
                         self.send(Command::DecideBrowser(Some(id)));

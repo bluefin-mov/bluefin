@@ -26,11 +26,12 @@ use tokio::sync::{mpsc, watch};
 
 #[path = "desktop_browser_consent.rs"]
 mod browser_consent;
-pub use browser_consent::provision as provision_browser_approver;
+pub use browser_consent::{BrowserReview, provision as provision_browser_approver};
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
-    pub browser_review: Option<(Peer, Option<[u8; 32]>)>,
+    pub browser_review: Option<(Peer, BrowserReview)>,
+    pub browser_receipt: Option<(Peer, [u8; 32])>,
     pub loaded: bool,
     pub busy: bool,
     pub peers: Vec<Peer>,
@@ -46,7 +47,7 @@ pub struct Snapshot {
 }
 pub enum Command {
     ReviewBrowser(Peer),
-    DecideBrowser(Option<[u8;32]>),
+    DecideBrowser(Option<[u8; 32]>),
     Sharing([u8; 32], Option<Peer>, bool),
     Issue {
         lifetime_seconds: u64,
@@ -70,6 +71,7 @@ struct Shared {
     snapshot: Mutex<Snapshot>,
     busy: AtomicBool,
     cancel_audio: Arc<AtomicBool>,
+    cancel_review: AtomicBool,
     #[cfg(all(target_os = "linux", feature = "vega-device-links"))]
     closed: AtomicBool,
 }
@@ -96,6 +98,7 @@ impl Controller {
             snapshot: Mutex::new(Snapshot::default()),
             busy: AtomicBool::new(true),
             cancel_audio: Arc::new(AtomicBool::new(false)),
+            cancel_review: AtomicBool::new(false),
             #[cfg(all(target_os = "linux", feature = "vega-device-links"))]
             closed: AtomicBool::new(false),
         });
@@ -126,7 +129,20 @@ impl Controller {
     pub fn cancel_audio(&self) {
         self.shared.cancel_audio.store(true, Ordering::Release);
     }
+    /// A window can disappear before the queued start reaches the owner.
+    /// Dismissal must survive a busy controller, including background polling.
+    pub fn dismiss_browser_review(&self) {
+        self.shared.cancel_review.store(true, Ordering::Release);
+        if self.snapshot().browser_review.is_some() {
+            // Wake the idle owner now. If busy, it checks the flag before
+            // publishing its next snapshot.
+            let _ = self.send(Command::DecideBrowser(None));
+        }
+    }
     pub fn snapshot(&self) -> Snapshot {
+        // Read busy before the published snapshot. An operation can publish
+        // between those reads, but a pre-decision snapshot must never look final.
+        let busy = self.shared.busy.load(Ordering::Acquire);
         let mut result = self
             .shared
             .snapshot
@@ -136,10 +152,15 @@ impl Controller {
                 error: "Device state is unavailable.".into(),
                 ..Default::default()
             });
-        result.busy = self.shared.busy.load(Ordering::Acquire);
+        result.busy = busy || self.shared.busy.load(Ordering::Acquire);
         result
     }
     pub fn send(&self, command: Command) -> Result<()> {
+        if matches!(command, Command::DecideBrowser(Some(_)))
+            && self.shared.cancel_review.load(Ordering::Acquire)
+        {
+            return Err("The browser review has closed.".into());
+        }
         if self
             .shared
             .busy
@@ -147,6 +168,9 @@ impl Controller {
             .is_err()
         {
             return Err("Another device operation is still finishing.".into());
+        }
+        if matches!(command, Command::ReviewBrowser(_)) {
+            self.shared.cancel_review.store(false, Ordering::Release);
         }
         if self.commands.try_send(command).is_err() {
             self.shared.busy.store(false, Ordering::Release);
@@ -246,6 +270,7 @@ struct DirectoryPublication {
 }
 struct Owner {
     review: Option<browser_consent::Review>,
+    browser_receipt: Option<(Peer, [u8; 32])>,
     vault: Vault,
     staged_audio: bool,
     host: Option<DeviceLinkHost>,
@@ -273,6 +298,7 @@ impl Owner {
         let auto_resume = vault.profile.pending.is_some();
         Ok(Self {
             review: None,
+            browser_receipt: None,
             vault,
             staged_audio,
             host: None,
@@ -287,7 +313,8 @@ impl Owner {
     }
     fn snapshot(&self) -> Result<Snapshot> {
         let mut result = Snapshot {
-            browser_review: self.review.as_ref().map(|r|(r.peer, *r.pending.borrow())),
+            browser_review: self.review.as_ref().map(|r| (r.peer, *r.pending.borrow())),
+            browser_receipt: self.browser_receipt,
             loaded: true,
             short_code: self.short_code.clone(),
             peers: self.vault.profile.peers.clone(),
@@ -829,7 +856,8 @@ impl Owner {
         }
         match command {
             Command::ReviewBrowser(peer) => {
-                self.review = Some(browser_consent::Review::start(&self.vault,peer)?);
+                self.browser_receipt = None;
+                self.review = Some(browser_consent::Review::start(&self.vault, peer)?);
                 Ok(())
             }
             Command::DecideBrowser(answer) => {
@@ -838,7 +866,10 @@ impl Owner {
                     review.finish(None).await?;
                     return Err("The device link changed.".into());
                 }
-                review.finish(answer).await
+                let peer = review.peer;
+                review.finish(answer).await?;
+                self.browser_receipt = answer.map(|id| (peer, id));
+                Ok(())
             }
             Command::Protocols(command) => {
                 let result = match policy() {
@@ -1013,6 +1044,11 @@ async fn run(
                 match owner.reconcile().await {Ok(()) if owner.auto_resume=>owner.advance().await,other=>other}
             },
         };
+        if shared.cancel_review.swap(false, Ordering::AcqRel)
+            && let Some(review) = owner.review.take()
+        {
+            let _ = review.finish(None).await;
+        }
         let result = if shared.cancel_audio.load(Ordering::Acquire) {
             match owner.resources.cancel_preparation().await {
                 Ok(()) => {
@@ -1161,6 +1197,7 @@ mod tests {
         );
         let mut owner = Owner {
             review: None,
+            browser_receipt: None,
             staged_audio: false,
             vault: Vault::open_at(fixture.0.clone()).unwrap(),
             host: None,

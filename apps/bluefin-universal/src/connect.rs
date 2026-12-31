@@ -32,6 +32,8 @@ pub use crate::web_device_links::{ConnectScreen, check_connection, completed_che
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use mesh_connect::device_link::Peer as LinkedPeer;
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::desktop_device_links::BrowserReview;
 
 #[derive(Default)]
 pub struct Devices {
@@ -43,6 +45,10 @@ pub fn invitation_seconds(seconds: u64) -> Option<u64> {
 }
 pub const DEFAULT_INVITE_SECONDS: u64 = mesh_connect::DEFAULT_CONNECT_WINDOW_SECONDS;
 pub enum Action {
+    #[cfg(not(target_arch = "wasm32"))]
+    ReviewBrowser(LinkedPeer),
+    #[cfg(not(target_arch = "wasm32"))]
+    ApproveBrowser(LinkedPeer, [u8; 32]),
     #[cfg(not(target_arch = "wasm32"))]
     DesktopSharing([u8; 32], Option<mesh_connect::device_link::Peer>, bool),
     Status,
@@ -96,6 +102,12 @@ pub struct Device {
 
 #[derive(Default)]
 pub struct View {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub linked_peers: Vec<LinkedPeer>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub browser_review: Option<(LinkedPeer, BrowserReview)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub browser_receipt: Option<(LinkedPeer, [u8; 32])>,
     #[cfg(not(target_arch = "wasm32"))]
     pub share_scope: Option<[u8; 32]>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -280,6 +292,18 @@ fn library_list(value: &Value) -> Vec<(String, String)> {
 }
 
 impl Devices {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn with_owner(owner: crate::desktop_device_links::Controller) -> Self {
+        Self { owner: Some(owner) }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn dismiss_browser_review(&self) {
+        if let Some(owner) = &self.owner {
+            owner.dismiss_browser_review();
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn update(&mut self, action: Action) -> Result<View> {
         use crate::desktop_device_links::{Command, Controller, label};
@@ -292,6 +316,26 @@ impl Devices {
             .ok_or("Device storage is unavailable.")?;
         match action {
             Action::Status => (),
+            Action::ReviewBrowser(peer) => {
+                let state = owner.snapshot();
+                if state.browser_review.is_some()
+                    || state.pending.is_some()
+                    || state.invitation.is_some()
+                    || state.waiting_for_receipt
+                    || !state.peers.contains(&peer)
+                {
+                    return Err("Check the linked device and finish pairing first.".into());
+                }
+                owner.send(Command::ReviewBrowser(peer))?;
+            }
+            Action::ApproveBrowser(peer, decision) => {
+                if !owner.snapshot().browser_review.is_some_and(|(current, review)| {
+                    current == peer && review.decision() == Some(decision)
+                }) {
+                    return Err("The browser request changed. Start a new review.".into());
+                }
+                owner.send(Command::DecideBrowser(Some(decision)))?;
+            }
             Action::DesktopSharing(scope, target, enabled) => {
                 owner.send(Command::Sharing(scope, target, enabled))?
             }
@@ -320,6 +364,9 @@ impl Devices {
             }),
             busy: state.busy,
             peers: state.peers.iter().map(label).collect(),
+            linked_peers: state.peers,
+            browser_review: state.browser_review,
+            browser_receipt: state.browser_receipt,
             issuing: state.invitation.is_some() || state.waiting_for_receipt,
             short: state
                 .invitation

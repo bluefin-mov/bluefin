@@ -106,12 +106,34 @@ fn reopen(root: &Path, admin: &DeviceIdentity) -> Result<(Ledger, Anchor)> {
     Ok((ledger, settled))
 }
 
+/// Public context from the independently pinned ledger. Only a verified
+/// request on this live channel can supply a decision.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BrowserReview {
+    Starting,
+    Waiting,
+    Requested {
+        account: [u8; 32],
+        sequence: u64,
+        decision: [u8; 32],
+    },
+}
+
+impl BrowserReview {
+    pub fn decision(self) -> Option<[u8; 32]> {
+        match self {
+            Self::Requested { decision, .. } => Some(decision),
+            _ => None,
+        }
+    }
+}
+
 pub(super) struct Review {
     pub peer: Peer,
     #[cfg(test)]
     address: oneshot::Receiver<mesh_connect::ServerAddress>,
     decision: oneshot::Sender<[u8; 32]>,
-    pub pending: watch::Receiver<Option<[u8; 32]>>,
+    pub pending: watch::Receiver<BrowserReview>,
     pub task: tokio::task::JoinHandle<Result<()>>,
 }
 
@@ -126,27 +148,28 @@ impl Review {
         #[cfg(test)]
         let (ready, address) = oneshot::channel();
         let (decision, mut reply) = oneshot::channel();
-        let (display, pending) = watch::channel(None);
+        let (display, pending) = watch::channel(BrowserReview::Starting);
         let task = tokio::spawn(async move {
             let admin = identity.clone();
             let root = directory.clone();
             let (mut ledger, anchor) =
-                tokio::task::spawn_blocking(move || -> Result<_> { reopen(&root, &admin) })
+                tokio::task::spawn_blocking(move || reopen(&root, &admin).map_err(|_| REQUIRED))
                     .await
                     .map_err(|_| REQUIRED)??;
             let endpoint =
                 PqcEndpoint::server(&identity, "0.0.0.0:0".parse().unwrap(), relays, SERVICE)
                     .await
                     .map_err(failure)?;
+            display.send_replace(BrowserReview::Waiting);
             #[cfg(test)]
             let _ = ready.send(endpoint.server_address().map_err(failure)?);
             let exchange = async {
                 let receive = async {
-                    let mut channel = endpoint.accept().await.map_err(failure)?;
+                    let mut channel = endpoint.accept().await.map_err(|_| CLOSED)?;
                     let pending =
                         Pending::receive(&ledger, peer, anchor.server.clone(), &mut channel)
                             .await
-                            .map_err(failure)?;
+                            .map_err(|_| CLOSED)?;
                     Ok::<_, String>((channel, pending))
                 };
                 let (mut channel, pending) = tokio::select! {
@@ -155,7 +178,11 @@ impl Review {
                     result = receive => result?,
                 };
                 display
-                    .send(Some(pending.decision_id()))
+                    .send(BrowserReview::Requested {
+                        account: anchor.tip.account,
+                        sequence: anchor.tip.sequence,
+                        decision: pending.decision_id(),
+                    })
                     .map_err(|_| CLOSED)?;
                 let answer = reply.await.map_err(|_| CLOSED)?;
                 if answer != pending.decision_id() {
@@ -194,7 +221,7 @@ impl Review {
                         },
                     )
                     .await
-                    .map_err(failure)?;
+                    .map_err(|_| CLOSED)?;
                 channel.close().await;
                 Ok(())
             };
@@ -214,7 +241,7 @@ impl Review {
 
     pub(super) async fn finish(self, answer: Option<[u8; 32]>) -> Result<()> {
         if let Some(id) = answer {
-            if *self.pending.borrow() != Some(id) {
+            if self.pending.borrow().decision() != Some(id) {
                 drop(self.decision);
                 let _ = self.task.await;
                 return Err(CLOSED.into());
@@ -305,20 +332,31 @@ fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connect::{Action as DeviceAction, Devices, View};
     use mesh_connect::{
         account::authority::{Account, Action, Request, Role, Root},
         device_link_journal::Profile,
         membership::consent::BrowserJoin,
     };
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn native_review_requires_provisioning_and_seals_a_reopenable_checkpoint() {
-        struct Work(PathBuf);
-        impl Drop for Work {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
+    struct Work(PathBuf);
+    impl Drop for Work {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    struct Fixture {
+        vault: Vault,
+        work: Work,
+        pair: DeviceIdentity,
+        paired: Peer,
+        admin: DeviceIdentity,
+        server: mesh_connect::ServerAddress,
+        tip: Checkpoint,
+    }
+
+    async fn provisioned() -> Fixture {
         let work =
             Work(std::env::temp_dir().join(format!("browser-review-{}", uuid::Uuid::new_v4())));
         let key = || DeviceIdentity::generate().unwrap();
@@ -333,6 +371,10 @@ mod tests {
         next.remember(paired).unwrap();
         vault.commit(next).unwrap();
         assert!(load(&work.0).is_err());
+        let mut unprovisioned = Review::start(&vault, paired).unwrap();
+        assert_eq!(unprovisioned.task.await.unwrap().unwrap_err(), REQUIRED);
+        assert!(unprovisioned.pending.changed().await.is_err());
+        assert!(!work.0.join("membership.redb").exists());
         let admin = DeviceIdentity::from_seed(vault.profile.seed).unwrap();
         let (root, _) = Root::create().unwrap();
         let public = root.public().unwrap();
@@ -358,6 +400,29 @@ mod tests {
             direct_addresses: vec!["127.0.0.1:443".parse().unwrap()],
         };
         install(&vault, &server, tip, member, public, [Ok(change)]).unwrap();
+        Fixture {
+            vault,
+            work,
+            pair,
+            paired,
+            admin,
+            server,
+            tip,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_review_requires_provisioning_and_seals_a_reopenable_checkpoint() {
+        let Fixture {
+            vault,
+            work,
+            pair,
+            paired,
+            admin,
+            server,
+            tip,
+        } = provisioned().await;
+        let key = || DeviceIdentity::generate().unwrap();
         let mut review = Review::start(&vault, paired).unwrap();
         let mut address = (&mut review.address).await.unwrap();
         let port = address.direct_addresses[0].port();
@@ -372,9 +437,12 @@ mod tests {
             pending.finish(&mut profile, &mut channel).await.unwrap();
         };
         let consent = async {
-            review.pending.changed().await.unwrap();
-            let decision = *review.pending.borrow();
-            assert!(decision.is_some());
+            let decision = review
+                .pending
+                .wait_for(|s| s.decision().is_some())
+                .await
+                .unwrap()
+                .decision();
             assert!(load(&work.0).unwrap().tip == tip);
             review.finish(decision).await.unwrap();
         };
@@ -443,5 +511,204 @@ mod tests {
                 .open(Record::MembershipDelivery(2), &blob)
                 .is_ok()
         );
+    }
+
+    async fn wait_for(devices: &mut Devices, ready: impl Fn(&View) -> bool) -> View {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let view = devices.update(DeviceAction::Status).unwrap();
+                if !view.busy && ready(&view) {
+                    return view;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("desktop owner did not publish the expected review state")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn desktop_browser_review_cancels_and_retries_on_the_paired_route() {
+        let Fixture {
+            vault,
+            work,
+            pair,
+            paired,
+            admin,
+            server,
+            tip,
+        } = provisioned().await;
+        drop(vault);
+        let controller = Controller::start_with_directory(Some(work.0.clone())).unwrap();
+        let shared = controller.shared.clone();
+        let mut devices = Devices::with_owner(controller);
+        let view = wait_for(&mut devices, |v| v.linked_peers.contains(&paired)).await;
+        assert!(view.browser_review.is_none() && view.browser_receipt.is_none());
+        let other = Peer {
+            certificate_sha256: [9; 32],
+            ..paired
+        };
+        assert!(devices.update(DeviceAction::ReviewBrowser(other)).is_err());
+
+        // Leaving the screen can race the queued start, before any snapshot.
+        devices.update(DeviceAction::ReviewBrowser(paired)).unwrap();
+        devices.dismiss_browser_review();
+        wait_for(&mut devices, |v| v.browser_review.is_none()).await;
+        assert!(load(&work.0).unwrap().tip == tip);
+
+        let client = PqcEndpoint::client(&pair).await.unwrap();
+        let mut profile = Profile::new(*pair.export_seed());
+        let desktop = Peer {
+            endpoint_id: admin.listener_endpoint_id().unwrap(),
+            certificate_sha256: admin.certificate_sha256(),
+        };
+        profile.remember(desktop).unwrap();
+        // Pin the shared installation's loopback route before opening consent.
+        wait_for(&mut devices, |_| {
+            shared.snapshot.lock().unwrap().protocols.status.is_some()
+        })
+        .await;
+        let port = shared
+            .snapshot
+            .lock()
+            .unwrap()
+            .protocols
+            .status
+            .as_ref()
+            .unwrap()
+            .gossip_address
+            .direct_addresses[0]
+            .port();
+        profile
+            .remember_route(desktop, vec![], vec![([127, 0, 0, 1], port).into()])
+            .unwrap();
+        let installation = DeviceIdentity::generate().unwrap();
+        let mut previous = [0; 32];
+        #[derive(Clone, Copy, PartialEq)]
+        enum Step {
+            Cancel,
+            Approve,
+            ChangedCheckpoint,
+            Retry,
+        }
+        use Step::*;
+        for (revision, step) in [
+            (1, Cancel),
+            (1, Approve),
+            (2, ChangedCheckpoint),
+            (2, Retry),
+        ] {
+            let receipt = matches!(step, Approve | Retry);
+            devices.update(DeviceAction::ReviewBrowser(paired)).unwrap();
+            wait_for(&mut devices, |v| {
+                v.browser_review == Some((paired, BrowserReview::Waiting))
+            })
+            .await;
+            let address = profile.peer_routes[0].address(SERVICE).unwrap();
+            let mut channel = client.connect_server(&address).await.unwrap();
+            let pending = BrowserJoin::prepare(&mut profile, &installation, &mut channel)
+                .await
+                .unwrap();
+            let journal = zeroize::Zeroizing::new(serde_json::to_vec(&profile).unwrap());
+            profile = serde_json::from_slice(&journal).unwrap();
+            profile.validate().unwrap();
+            let browser = pending.finish(&mut profile, &mut channel);
+            let desktop = async {
+                let view = wait_for(&mut devices, |v| {
+                    v.browser_review
+                        .is_some_and(|(_, s)| s.decision().is_some())
+                })
+                .await;
+                let Some((
+                    peer,
+                    BrowserReview::Requested {
+                        decision,
+                        account,
+                        sequence,
+                    },
+                )) = view.browser_review
+                else {
+                    panic!("missing authenticated request");
+                };
+                assert!(peer == paired && account == tip.account);
+                assert_eq!(sequence, revision);
+                let prior = load(&work.0).unwrap();
+                assert_eq!(prior.tip.sequence, sequence);
+                assert!(view.browser_receipt.is_none());
+                assert!(
+                    devices
+                        .update(DeviceAction::ApproveBrowser(other, decision))
+                        .is_err()
+                );
+                assert!(
+                    devices
+                        .update(DeviceAction::ApproveBrowser(paired, previous))
+                        .is_err()
+                );
+                previous = decision;
+                if step == Cancel {
+                    devices.dismiss_browser_review();
+                    assert!(
+                        devices
+                            .update(DeviceAction::ApproveBrowser(peer, decision))
+                            .is_err()
+                    );
+                } else {
+                    if step == ChangedCheckpoint {
+                        // A previously valid independent pin cannot authorize
+                        // even a redelivery after the selected head changed.
+                        save(
+                            &work.0,
+                            &Anchor {
+                                server: prior.server.clone(),
+                                tip,
+                                pending: None,
+                            },
+                            true,
+                        )
+                        .unwrap();
+                    }
+                    devices
+                        .update(DeviceAction::ApproveBrowser(peer, decision))
+                        .unwrap();
+                }
+                let view = wait_for(&mut devices, |v| v.browser_review.is_none()).await;
+                assert!(view.browser_receipt == receipt.then_some((peer, decision)));
+                if step == ChangedCheckpoint {
+                    assert_eq!(view.message, REQUIRED);
+                    assert!(load(&work.0).unwrap().tip == tip);
+                    save(&work.0, &prior, true).unwrap();
+                }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::join!(browser, desktop)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.is_ok(), receipt);
+            assert_eq!(
+                profile.browser_account(&server.identity()),
+                (step != Cancel).then_some(tip.account)
+            );
+            assert_eq!(
+                load(&work.0).unwrap().tip.sequence,
+                if step == Cancel { 1 } else { 2 }
+            );
+        }
+        client.close().await;
+        drop(devices);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&shared) > 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (ledger, settled) = reopen(&work.0, &admin).unwrap();
+        ledger
+            .history(2)
+            .unwrap()
+            .verify_extension(tip, settled.tip)
+            .unwrap();
     }
 }

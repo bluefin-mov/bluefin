@@ -100,6 +100,11 @@ impl Bluefin {
         .detach();
     }
     fn suspend_desktop(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.dismiss_browser_review() {
+            self.selected = 0;
+            self.settings.note = "Browser review closed when Bluefin left the foreground.".into();
+            cx.notify();
+        }
         if self.settings.desktop.session.is_some() {
             self.end_desktop(w, "Disconnected when Bluefin left the foreground.");
             cx.notify();
@@ -119,6 +124,10 @@ impl Bluefin {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.settings.reviewing_browser() && !foreground(w.is_window_active(), w.visibility()) {
+            self.suspend_desktop(w, cx);
+            return true;
+        }
         let d = &self.settings.desktop;
         let Some(s) = &d.session else { return false };
         if !foreground(w.is_window_active(), w.visibility()) {

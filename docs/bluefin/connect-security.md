@@ -123,6 +123,10 @@ checklist below remains open wherever the evidence is narrower.
   transcript. Seal the signed change and independent checkpoint before
   confirmation. Recover interruptions immediately before and after commit.
   This test drives the native handler with disposable keys.
+  On a provisioned desktop, open Settings, choose the linked device and
+  select **Review browser**. Approval applies to the displayed request.
+  Closing the review before approval cancels it. Browser membership alone
+  gives no library, Remote or administrator permissions.
 - [x] Exercise native personal screen admission using independent member
   and installation proofs under one head, a watched per-computer policy
   and the existing signed host choices. Test view-only denial of input and
@@ -161,8 +165,8 @@ checklist below remains open wherever the evidence is narrower.
   this restricted profile. Keep temporary and personal profiles separate.
 - [ ] Qualify end-to-end approval on a physical trusted device, automatic
   library return after an actual disconnection, and browser revocation at
-  every issuer. The browser can request signed membership. Native review
-  delivery and automatic use on all services are open. Browser storage can be cleared and
+  every issuer. The browser can request signed membership. Physical review and
+  automatic use on all services are open. Browser storage can be cleared and
   same-origin scripts can use the key. Site data loss requires linking again.
 
 - [x] Enforce the same NAS admission and streaming checks through migration
