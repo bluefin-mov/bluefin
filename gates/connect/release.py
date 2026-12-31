@@ -165,6 +165,23 @@ def require_qualification(checklist, blockers):
             "Connect qualification remains open")
 
 
+def require_product(checklist, blockers, product, android_hardware):
+    # The two packaging tools specify their own products. There is no generic
+    # exclusion list. All shared checks and signed workflows remain mandatory.
+    require(product in ("full", "web", "apple"), "Unknown release product")
+    require_qualification(checklist, blockers)
+    if product == "full":
+        rows = [line for line in android_hardware.splitlines() if line.lstrip().startswith("- ")]
+        require(len(rows) >= 2 and all(line.startswith("- [x] ") for line in rows),
+                "Android hardware qualification remains open")
+
+
+def require_product_files(blockers, product="full"):
+    docs = ROOT / "docs/bluefin"
+    require_product((docs / "connect-security.md").read_text(), blockers, product,
+                    (docs / "connect-android-hardware.md").read_text())
+
+
 def require_release_environment():
     required = (
         "BLUEFIN_FORGE_CHECKOUT", "BLUEFIN_FORGE_RECEIPTS",
@@ -216,10 +233,12 @@ def check(commit):
 
 if __name__ == "__main__":
     try:
-        require(len(sys.argv) == 2, "Expected the release commit")
+        require(len(sys.argv) in (2, 3), "Expected the release commit and optional product")
+        product = sys.argv[2] if len(sys.argv) == 3 else "full"
         evidence, blockers = check(sys.argv[1])
         print("Verified Bluefin Connect source evidence", evidence)
-        require_qualification((ROOT / "docs/bluefin/connect-security.md").read_text(), blockers)
+        require_product_files(blockers, product)
+        print("Verified release product", product)
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
         # Never echo the signed logs, command lines or credentials.
         sys.exit("Release refused. " + (str(error) if type(error) is ValueError else type(error).__name__))

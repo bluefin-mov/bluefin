@@ -369,7 +369,7 @@ if __name__ == "__main__":
     if args.site and not args.preflight and (args.signing_input or args.signature):
         root = ROOT
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-        subprocess.run([sys.executable, "-I", "-B", root / "gates/connect/release.py", commit],
+        subprocess.run([sys.executable, "-I", "-B", root / "gates/connect/release.py", commit, "web"],
                        cwd=root, check=True, stdout=sys.stderr)
     trust = (args.verifier, args.installed, args.publisher_pin, args.signature, args.state)
     if args.inventory and not (args.site or args.preflight or args.signing_input or args.record or any(v is not None for v in trust)):

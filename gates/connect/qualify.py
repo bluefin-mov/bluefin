@@ -97,8 +97,7 @@ def qualify(commit, artifact):
     require(review["base"] == os.environ["BLUEFIN_PRODUCTION_BASE"], "Wrong production baseline")
     kind = review["category"]
     if kind == "rollout":
-        release.require_qualification(
-            (release.ROOT / "docs/bluefin/connect-security.md").read_text(), blockers)
+        release.require_product_files(blockers)
     paths = changes(review["base"], commit, kind)
     for name in confirm(review, commit, artifact, digests, paths):
         # Digests come from the reviewed manifest, never from these files.

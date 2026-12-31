@@ -142,9 +142,9 @@ checklist below remains open wherever the evidence is narrower.
 - [x] Implement Android StrongBox rotation under the journal lock. Check
   the logical revision and contents, file and directory sync ordering,
   version binding, interruption and failed writes with three JVM tests.
-- [ ] Qualify that rotation on a physical Android installation, including
-  Keystore failure and device replacement. Qualify Windows and Linux
-  device protection and installed Apple products.
+  The [Android hardware checks](connect-android-hardware.md) cover physical
+  rotation and device replacement separately from web and Apple packages.
+- [ ] Qualify Windows and Linux device protection and installed Apple products.
   Exercise ledger limits, compaction, policy rotation, active revocation,
   multi-library clients and physical replacement against retained backups.
 
@@ -641,8 +641,8 @@ anonymity or delivery of a revocation to a partitioned owner.
   external account. Permit duplicate display names. Explain that loss of
   every trusted recovery method can mean permanent loss of access.
 - [ ] Gate key use with local authentication where available. Qualify Apple
-  Face ID, Touch ID, Keychain and Secure Enclave, Android BiometricPrompt,
-  Keystore and StrongBox, Windows Hello and TPM, Linux local auth and TPM,
+  Face ID, Touch ID, Keychain and Secure Enclave, [Android local
+  authentication](connect-android-hardware.md), Windows Hello and TPM, Linux local auth and TPM,
   private TV storage and NAS vaults. Use protected wrapping keys when needed.
 - [ ] Use QR, short codes, discovery and nearby routes only to initiate pairing.
   Confirm the exact device on a trusted device. Resume saved approvals after

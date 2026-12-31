@@ -93,7 +93,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[3]
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    subprocess.run([sys.executable, "-I", "-B", root / "gates/connect/release.py", commit],
+    subprocess.run([sys.executable, "-I", "-B", root / "gates/connect/release.py", commit, "apple"],
                    cwd=root, check=True, stdout=sys.stderr)
     device = args.device_file.read_text().strip() if args.device_file is not None else None
     print(json.dumps(prepare(args.app, args.bundle_id, args.build, args.destination, device)))

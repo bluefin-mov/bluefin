@@ -134,6 +134,23 @@ class ReleaseEvidence(unittest.TestCase):
             with self.subTest(document=document, blockers=blockers), self.assertRaises(ValueError):
                 release.require_qualification(document, blockers)
 
+    def test_delivery_products_keep_shared_checks_and_scope_hardware(self):
+        complete = "## Consolidation and release acceptance\n- [x] Common\n"
+        physical = "- [ ] StrongBox\n- [ ] BiometricPrompt\n"
+        for product in ("web", "apple"):
+            release.require_product(complete, 0, product, physical)
+        for product in ("web", "apple", "full"):
+            for document, blockers in [(complete + "## Other\n- [ ] Shared\n", 0),
+                                       (complete.replace("[x]", "[ ]"), 0), (complete, 1)]:
+                with self.assertRaises(ValueError):
+                    release.require_product(document, blockers, product, physical)
+        for hardware in ("", physical, "- [x] Partial", physical.replace("[ ]", "[x]", 1)):
+            with self.assertRaises(ValueError):
+                release.require_product(complete, 0, "full", hardware)
+        release.require_product(complete, 0, "full", physical.replace("[ ]", "[x]"))
+        with self.assertRaises(ValueError):
+            release.require_product(complete, 0, "other", physical)
+
     def test_qualification_cannot_relabel_sensitive_or_mixed_changes(self):
         import qualify
         layout = "apps/bluefin-gpui/src/player_layout.rs"

@@ -136,6 +136,13 @@ Checklist review still requires actual evidence for each entry.
 Missing evidence must block publication. A successful status on GitHub
 alone is insufficient. Never grant untrusted pull requests these mounts.
 
+The default command and the rollout verifier include the
+[Android hardware checklist](../../docs/bluefin/connect-android-hardware.md).
+Web signing selects `web` and Apple package preparation selects `apple`.
+They use the full shared security checklist and the same signed workflows,
+including Android host tests. Neither package contains the Android app.
+A package check cannot qualify a combined rollout or Android key custody.
+
 Both releases and manual web signing or Apple package preparation require
 the three signed runs. The local web preflight and inventory listing remain
 available without release access. Evidence covers the tested source and
