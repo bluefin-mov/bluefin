@@ -61,6 +61,8 @@ test('folder picker accepts nested local CHIP-8 files and filters unsupported or
   assert.equal(input.multiple,true)
   const games=await result
   assert.equal(games.length,1)
+  assert.equal(games.skipped,4)
+  assert.equal(games.truncated,undefined)
   assert.equal(games[0][0],'Local')
   assert.equal(games[0][1].length,2)
 })
@@ -69,11 +71,18 @@ test('file selection supports empty, cancellation, unreadable and changed byte l
   await assert.rejects(picker([],false,true).result,/Cancelled/)
   const unreadable={...file('bad.ch8'),arrayBuffer:async()=>{throw Error('unavailable')}}
   const resized={...file('resized.ch8'),arrayBuffer:async()=>new Uint8Array(3585).buffer}
-  assert.equal((await picker([unreadable,resized]).result).length,0)
+  const rejected=await picker([unreadable,resized]).result
+  assert.equal(rejected.length,0)
+  assert.equal(rejected.skipped,2)
+  assert(!JSON.stringify({...rejected}).includes('ch8'))
 })
 test('folder cap counts supported files and enforces the 5000 game bound',async()=>{
   const files=[file('ignored.png'),...Array.from({length:5001},(_,i)=>file(i+'.ch8'))]
-  assert.equal((await picker(files,true).result).length,5000)
+  const batch=await picker(files,true).result
+  assert.equal(batch.length,5000)
+  assert.equal(batch.skipped,1)
+  assert.equal(batch.truncated,true)
+  assert.equal((await picker(files.slice(0,-1),true).result).truncated,undefined)
 })
 function moonlight(raw,agree=true) {
   const c=harness(),calls=[]
@@ -136,7 +145,10 @@ test('a single selection never reads more than 64 MiB of cartridges', async () =
   let reads=0
   const files=Array.from({length:40}, (_,i)=>({...file(i+'.nes',2097152),
     arrayBuffer:async()=>{reads++;return new Uint8Array(2097152).buffer}}))
-  assert.equal((await picker(files).result).length,32)
+  const games=await picker(files).result
+  assert.equal(games.length,32)
+  assert.equal(games.skipped,8)
+  assert.equal(games.overBudget,true)
   assert.equal(reads,32)
 })
 test('export never opens links in the level or requires a network request', () => {

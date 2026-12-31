@@ -102,7 +102,20 @@ On a keyboard, X sends A and Enter sends Start for cartridges. Choose **All emul
 
 ## My games
 
+**My games → Find free games** is available on native desktop, the public website and desktop NAS browsers. Choose a title to review the download instructions. Back cancels without opening a site. Confirm to open the creator’s page in your browser. Bluefin returns focus to **Add game files**. Save the ROM on your device, extract it if needed, then select the file in Bluefin.
+
+| Creator page | File to choose | Download terms |
+| --- | --- | --- |
+| [Spacegulls by Morphcat Games](https://morphcatgames.itch.io/spacegulls) | NES `.nes` | [Free with optional payment](https://morphcatgames.itch.io/spacegulls/purchase) |
+| [Tobu Tobu Girl by Tangram Games](https://tangramgames.itch.io/tobutobugirl) | Game Boy `.gb` inside the package | [Free with optional payment](https://tangramgames.itch.io/tobutobugirl/purchase). The [project](https://github.com/SimonLarsen/tobutobugirl#license) lists MIT for code and CC BY 4.0 for assets. |
+| [Space Tonbow GG by Steelfinger Studios](https://steelfinger-studios.itch.io/space-tonbow-gg) | Game Gear `.gg` | [Free with optional payment](https://steelfinger-studios.itch.io/space-tonbow-gg/purchase) |
+| [CHIP-8 Archive](https://johnearnest.github.io/chip8Archive/?sort=platform) | Pick a title under **chip8** and choose **Download Rom** for a classic `.ch8` file. | [CC0 dedication](https://github.com/JohnEarnest/chip8Archive#licensing) for rights held by contributors |
+
+These links open external pages only after you confirm. Bluefin never syncs those pages or adds a download automatically. Each creator sets their terms. Check them before sharing a file. Compatibility depends on the cartridge and emulator profile.
+
 Use **My games → Add game files** or **Add a folder** where offered. Desktop scans nested game and Steam libraries up to 12 levels deep, 200,000 inspected entries and 5,000 games. It skips symbolic links and imports no executables. Select a Steam library or steamapps folder to find manifests. You can also select a mounted NAS share or the output folder of your own library manager. Configure acquisition and verify rights at the source. Bluefin has no built-in archive scraper, indexer or automatic download queue.
+
+After a selection, Bluefin reports how many games it added, already had or skipped. It highlights the first new game, or the first match if all the recognized files were duplicates. Select the highlighted game to play. You can cancel a file or folder selection and retry without interrupting future automatic source checks.
 
 Web, NAS and packaged browser clients with a file picker accept .ch8, .sc8, .sch8, supported .nes, .gb, .gbc, .sms, .gg, .sg, .sg1000 and .pce cartridges, and .bluefin-level mazes. Cartridge memory imports share a 64 MiB budget. Desktop browsers also recognize Steam appmanifest files. Confirm the title and Steam ID before launch. The library displays up to 48 personal games per page. On native desktop, add a folder and choose **Remember this source** to reload it when Games opens. Up to 32 folders can be remembered.
 

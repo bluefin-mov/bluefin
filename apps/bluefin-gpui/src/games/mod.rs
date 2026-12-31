@@ -8,6 +8,8 @@ mod controller;
 mod delivery;
 mod extras;
 mod guide;
+#[cfg(not(target_os = "tvos"))]
+mod homebrew;
 mod maker;
 #[cfg(not(target_family = "wasm"))]
 mod network;
@@ -1173,6 +1175,10 @@ impl Bluefin {
                 self.scroll.set_offset(Default::default());
             }
             Row::Source => self.add_game_source(cx),
+            #[cfg(not(target_os = "tvos"))]
+            Row::Discover => self.game_group(Group::Homebrew, cx),
+            #[cfg(not(target_os = "tvos"))]
+            Row::Library => self.game_group(Group::Library, cx),
             Row::RememberLink => {
                 if self.games.bookmarks.remember() {
                     self.games.notice =
@@ -1239,11 +1245,9 @@ impl Bluefin {
             }
             Row::Page(start) => self.show_import(start),
             #[cfg(not(target_os = "tvos"))]
-            Row::Files => self.add_games(cx),
-            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            Row::Folder => self.add_game_folder(cx),
-            #[cfg(target_family = "wasm")]
-            Row::Folder => self.add_web_folder(cx),
+            Row::Files => self.add_games(false, cx),
+            #[cfg(not(target_os = "tvos"))]
+            Row::Folder => self.add_games(true, cx),
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Row::Remember => self.remember_game_folder(cx),
         }
@@ -1298,6 +1302,11 @@ impl Bluefin {
                 return;
             }
             if back || key == "left" || (key == "up" && self.selected == 0) {
+                #[cfg(not(target_os = "tvos"))]
+                if g.group == Group::Homebrew {
+                    self.game_group(Group::Library, cx);
+                    return;
+                }
                 if g.group == Group::Emulators && g.system.is_some() {
                     self.all_systems(cx);
                     return;
@@ -1336,7 +1345,13 @@ impl Bluefin {
             if back {
                 g.leave()
             } else if select {
-                route.open(g, cx)
+                route.open(g, cx);
+                #[cfg(not(target_os = "tvos"))]
+                if matches!(route, shelf::Route::Homebrew(_)) {
+                    // Keep the next file gesture within one key press on return.
+                    self.selected = 0;
+                    self.scroll.set_offset(Default::default());
+                }
             }
         } else if back && matches!(g.play, Some(Play::Receive | Play::Lobby)) {
             g.leave()

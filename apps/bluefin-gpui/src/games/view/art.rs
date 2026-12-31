@@ -69,6 +69,8 @@ pub(super) fn system(system: System, size: f32) -> gpui::Div {
 
 pub(super) fn for_entry(entry: Row, games: &Games) -> Option<System> {
     match entry {
+        #[cfg(not(target_os = "tvos"))]
+        Row::Route(shelf::Route::Homebrew(pick)) => Some(pick.system),
         Row::Choose(s) | Row::Example(s) => Some(s),
         Row::Game(i) if i >= CLASSICS && i < PARTIES => Some(System::Chip),
         Row::Game(i) if i >= BUILTINS => match games.personal.get(i - BUILTINS)? {

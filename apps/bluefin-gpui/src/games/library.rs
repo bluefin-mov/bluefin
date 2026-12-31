@@ -117,7 +117,7 @@ impl Bluefin {
         self.games.library.started = true;
         let generation = self.games.library.generation;
         cx.spawn(async move |this, cx| {
-            let (folders, mut games) = cx.background_executor().spawn(async {
+            let (folders, games) = cx.background_executor().spawn(async {
                 let folders = file().and_then(|p| load(&p)).unwrap_or_default();
                 let mut games=import::Scan::default();
                 for folder in &folders {
@@ -141,8 +141,11 @@ impl Bluefin {
                 if g.active() {
                     g.library.started=false;
                 } else {
-                    for (name, game) in games.games.drain(..) { g.add(name, game); }
-                    if g.library.remembered {g.notice=games.message(g.personal.len());}
+                    // A newly selected folder may differ from the saved list.
+                    // Restore the scanned titles regardless of that selection.
+                    if !folders.is_empty() {
+                        games.apply(g);
+                    }
                     if g.library.remembered && g.personal.is_empty() {
                         g.notice = "Remembered folder is unavailable or has no supported games. You can forget it below.".into();
                     }

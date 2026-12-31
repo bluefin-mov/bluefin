@@ -314,6 +314,13 @@ pub(super) fn same(existing: &Personal, game: &Personal) -> bool {
         _ => false,
     }
 }
+pub(super) enum Addition {
+    New,
+    Existing(usize),
+    Invalid,
+    LibraryFull,
+    MemoryFull,
+}
 impl Games {
     pub(super) fn parse_bytes(kind: &str, bytes: Vec<u8>) -> Option<Personal> {
         let game = match kind {
@@ -352,7 +359,7 @@ impl Games {
         self.add(name, game);
         self.personal.len() > before
     }
-    pub(super) fn add(&mut self, name: String, game: Personal) {
+    pub(super) fn add(&mut self, name: String, game: Personal) -> Addition {
         let title: String = name
             .chars()
             .filter(|c| {
@@ -360,12 +367,15 @@ impl Games {
             })
             .take(72)
             .collect();
-        if title.trim().is_empty() || self.personal.len() >= PERSONAL_LIMIT {
-            return;
+        if title.trim().is_empty() {
+            return Addition::Invalid;
         }
         if let Some(index) = self.personal.iter().position(|p| same(p, &game)) {
             self.sources.pin(index);
-            return;
+            return Addition::Existing(index);
+        }
+        if self.personal.len() >= PERSONAL_LIMIT {
+            return Addition::LibraryFull;
         }
         let hint = match &game {
             Personal::Level(_) => {
@@ -391,7 +401,7 @@ impl Games {
                     + bytes.len()
                     > 64 * 1024 * 1024
                 {
-                    return;
+                    return Addition::MemoryFull;
                 }
                 "Console game · Runs here for this session"
             }
@@ -422,7 +432,7 @@ impl Games {
                     &hint,
                 ));
                 self.personal.push(game);
-                return;
+                return Addition::New;
             }
         };
         self.rows.push(tile(
@@ -431,6 +441,7 @@ impl Games {
             hint,
         ));
         self.personal.push(game);
+        Addition::New
     }
 }
 
@@ -506,33 +517,112 @@ pub(super) fn load_nes(path: &std::path::Path) -> Option<Vec<u8>> {
         .ok()?;
     (bytes.len() <= MAX_NES as usize && super::nes::supported(&bytes)).then_some(bytes)
 }
-#[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+#[cfg(not(target_os = "tvos"))]
 #[derive(Default)]
 pub(super) struct Scan {
     pub(super) games: Vec<(String, Personal)>,
     pub(super) truncated: bool,
     pub(super) skipped: usize,
+    #[cfg(not(target_family = "wasm"))]
     pub(super) inspected: usize,
+    #[cfg(not(target_family = "wasm"))]
+    folder: Option<std::path::PathBuf>,
+    memory_full: bool,
 }
-#[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+
+#[cfg(not(target_os = "tvos"))]
 impl Scan {
-    pub(super) fn message(&self, added: usize) -> String {
-        let mut message = if added == 0 {
-            "No new supported games found. Choose your ROM, mounted library or Steam folder.".into()
-        } else {
-            format!("Added {added} games from this folder and its subfolders")
+    #[cfg(not(target_family = "wasm"))]
+    fn files(paths: Vec<std::path::PathBuf>) -> Self {
+        let truncated = paths.len() > PERSONAL_LIMIT;
+        let inspected = paths.len().min(PERSONAL_LIMIT);
+        let games: Vec<_> = paths.into_iter().take(inspected).filter_map(read).collect();
+        Self {
+            inspected,
+            truncated,
+            skipped: inspected - games.len(),
+            games,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn browser(value: wasm_bindgen::JsValue) -> Self {
+        let property = |key: &str| js_sys::Reflect::get(&value, &key.into()).ok();
+        let source = js_sys::Array::from(&value);
+        let mut scan = Self {
+            truncated: source.length() > PERSONAL_LIMIT as u32
+                || property("truncated").and_then(|n| n.as_bool()) == Some(true),
+            skipped: property("skipped").and_then(|n| n.as_f64()).unwrap_or(0.) as usize,
+            memory_full: property("overBudget").and_then(|n| n.as_bool()) == Some(true),
+            ..Self::default()
         };
+        for entry in source.iter().take(PERSONAL_LIMIT) {
+            if let Some(game) = browser_game(entry) {
+                scan.games.push(game);
+            } else {
+                scan.skipped += 1;
+            }
+        }
+        scan
+    }
+
+    /// Prefer the first new game. Re-selecting an existing game should still
+    /// take the user straight to its page, without launching an external app.
+    pub(super) fn apply(self, games: &mut Games) -> Option<usize> {
+        let before = games.personal.len();
+        let mut first_existing = None;
+        let mut duplicates = 0;
+        let mut skipped = self.skipped;
+        let mut memory_full = self.memory_full;
+        let mut library_full = false;
+        for (name, game) in self.games {
+            match games.add(name, game) {
+                Addition::New => {}
+                Addition::Existing(index) => {
+                    duplicates += 1;
+                    first_existing.get_or_insert(index);
+                }
+                Addition::Invalid => skipped += 1,
+                Addition::MemoryFull => {
+                    skipped += 1;
+                    memory_full = true;
+                }
+                Addition::LibraryFull => {
+                    skipped += 1;
+                    library_full = true;
+                }
+            }
+        }
+        let added = games.personal.len() - before;
+        let mut result = Vec::new();
+        if added > 0 {
+            result.push(format!("Added {added} for this session"));
+        }
+        if duplicates > 0 {
+            result.push(format!("{duplicates} already in My games"));
+        }
+        if skipped > 0 {
+            result.push(format!("Skipped {skipped}"));
+        }
+        if library_full {
+            result.push("Library limit reached (5,000 games)".into());
+        }
+        if memory_full {
+            result.push("Cartridge limit reached (64 MiB)".into());
+        }
         if self.truncated {
-            message
-                .push_str(". Scan limit reached. Add a smaller subfolder for the remaining games.")
+            result.push("Scan limit reached. Choose a smaller selection.".into());
         }
-        if self.skipped > 0 {
-            message.push_str(&format!(
-                ". Skipped {} unreadable or unsupported entries",
-                self.skipped
-            ))
+        if added == 0 && duplicates == 0 && !library_full && !memory_full {
+            result.push("Choose a supported game file. Extract compressed ROMs first.".into());
         }
-        message
+        games.notice = result.join("  ·  ");
+        if added > 0 {
+            Some(before)
+        } else {
+            first_existing
+        }
     }
 }
 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
@@ -624,155 +714,75 @@ pub(super) fn read_folder(folder: std::path::PathBuf) -> Vec<(String, Personal)>
     scan_folder(folder).games
 }
 
+#[cfg(not(target_os = "tvos"))]
 impl Bluefin {
-    /// Scan the selected folder and bounded subfolders, without launching files.
-    #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-    pub(super) fn add_game_folder(&mut self, cx: &mut Context<Self>) {
-        let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Add game folder".into()),
-        });
-        let Some(ticket) = self.games.access.begin(true) else {
+    fn finish_game_pick(&mut self, ticket: resources::Ticket, selection: Option<Scan>) {
+        // A dismissed picker must release its own slot so folder restore and
+        // automatic source checks can resume. Never consume a newer request.
+        if !self.games.access.complete(ticket, true)
+            || self.shelf != Shelf::Games
+            || self.games.active()
+        {
             return;
-        };
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = dialog.await else {
-                return;
-            };
-            let Some(folder) = paths.into_iter().next() else {
-                return;
-            };
-            let candidate = folder.clone();
-            let mut added = cx
-                .background_executor()
-                .spawn(async move { scan_folder(folder) })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if !app.games.access.complete(ticket, true) {
-                    return;
-                }
-                let g = &mut app.games;
-                g.library.candidate = Some(candidate);
-                g.library.refresh_candidate();
-                let before = g.personal.len();
-                for (name, game) in added.games.drain(..) {
-                    g.add(name, game);
-                }
-                let count = g.personal.len() - before;
-                g.notice = added.message(count);
-                if g.personal.len() >= PERSONAL_LIMIT {
-                    g.notice.push_str(
-                        ". Library limit reached. Restart Bluefin to choose another collection.",
-                    );
-                }
-                if count > 0 && app.shelf == Shelf::Games && !g.active() {
-                    app.show_import(before);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        }
+        let Some(scan) = selection else { return };
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(folder) = &scan.folder {
+            self.games.library.candidate = Some(folder.clone());
+            self.games.library.refresh_candidate();
+        }
+        if let Some(first) = scan.apply(&mut self.games) {
+            self.show_import(first);
+        }
     }
-    #[cfg(target_family = "wasm")]
-    pub(super) fn add_web_folder(&mut self, cx: &mut Context<Self>) {
+
+    pub(super) fn add_games(&mut self, folder: bool, cx: &mut Context<Self>) {
         let Some(ticket) = self.games.access.begin(true) else {
             return;
         };
-        cx.spawn(async move |this, cx| {
-            let Ok(value) = pick_chip_folder().await else {
-                return;
-            };
-            let source = js_sys::Array::from(&value);
-            let capped = source.length() >= PERSONAL_LIMIT as u32;
-            let games: Vec<_> = source
-                .iter()
-                .take(PERSONAL_LIMIT)
-                .filter_map(browser_game)
-                .collect();
-            let _ = this.update(cx, |app, cx| {
-                if !app.games.access.complete(ticket, true) {
-                    return;
-                }
-                let g = &mut app.games;
-                let before = g.personal.len();
-                for (name, game) in games {
-                    g.add(name, game)
-                }
-                let count = g.personal.len() - before;
-                g.notice = if count > 0 {
-                    format!("Added {count} games from this folder for this session")
+        #[cfg(not(target_family = "wasm"))]
+        let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: !folder,
+            directories: folder,
+            multiple: !folder,
+            prompt: Some(
+                if folder {
+                    "Add game folder"
                 } else {
-                    "No new supported games found in this folder".into()
-                };
-                if capped || g.personal.len() >= PERSONAL_LIMIT {
-                    g.notice
-                        .push_str(". Limit 5,000 games. Choose a smaller folder for more.");
+                    "Add games"
                 }
-                if count > 0 && app.shelf == Shelf::Games && !g.active() {
-                    app.show_import(before);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-    #[cfg(not(target_os = "tvos"))]
-    pub(super) fn add_games(&mut self, cx: &mut Context<Self>) {
-        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-        let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Add games".into()),
+                .into(),
+            ),
         });
-        let Some(ticket) = self.games.access.begin(true) else {
-            return;
-        };
         cx.spawn(async move |this, cx| {
-            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            let added = {
-                let Ok(Ok(Some(paths))) = dialog.await else {
-                    return;
-                };
-                cx.background_executor()
-                    .spawn(async move {
-                        paths
-                            .into_iter()
-                            .take(PERSONAL_LIMIT)
-                            .filter_map(read)
-                            .collect::<Vec<_>>()
-                    })
-                    .await
+            #[cfg(not(target_family = "wasm"))]
+            let selection = match dialog.await {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            if folder {
+                                let path = paths.into_iter().next()?;
+                                let mut scan = scan_folder(path.clone());
+                                scan.folder = Some(path);
+                                Some(scan)
+                            } else {
+                                Some(Scan::files(paths))
+                            }
+                        })
+                        .await
+                }
+                _ => None,
             };
             #[cfg(target_family = "wasm")]
-            let added = {
-                let Ok(value) = pick_chips().await else {
-                    return;
-                };
-                js_sys::Array::from(&value)
-                    .iter()
-                    .take(PERSONAL_LIMIT)
-                    .filter_map(browser_game)
-                    .collect::<Vec<_>>()
-            };
+            let selection = if folder {
+                pick_chip_folder().await
+            } else {
+                pick_chips().await
+            }
+            .ok()
+            .map(Scan::browser);
             let _ = this.update(cx, |app, cx| {
-                if !app.games.access.complete(ticket,true) {return;}
-                let g = &mut app.games;
-                let before = g.personal.len();
-                for (name, game) in added {
-                    g.add(name, game)
-                }
-                let count = g.personal.len() - before;
-                g.notice = if count == 0 {
-                    if cfg!(target_family="wasm") {"No new games. Choose a .bluefin-level, .ch8, .sc8, .sch8, .nes, .gb, .gbc, .sms, .gg, .sg, .sg1000 or .pce file. Cartridge limit 64 MiB per session."}else{"No new games. Choose a level, supported ROM or game shortcut."}.into()
-                } else {
-                    format!("Added {count} for this session")
-                };
-                if count > 0 && app.shelf == Shelf::Games && !g.active() {
-                    app.show_import(before);
-                }
+                app.finish_game_pick(ticket, selection);
                 cx.notify();
             });
         })
@@ -946,8 +956,9 @@ fn library_reports_limits_and_deduplicates_repeated_imports() {
         skipped: 2,
         ..Scan::default()
     };
-    assert!(report.message(5).contains("Scan limit reached"));
-    assert!(report.message(5).contains("Skipped 2"));
+    assert_eq!(report.apply(&mut g), None);
+    assert!(g.notice.contains("Scan limit reached"));
+    assert!(g.notice.contains("Skipped 2"));
     let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir_all(&root).unwrap();
     let mut nested = root.clone();
@@ -976,7 +987,7 @@ fn copied_cartridges_merge_but_different_bytes_and_systems_stay_distinct() {
     let mut games = Games::default();
     for p in [a.clone(), b, c] {
         let (title, game) = read(p).unwrap();
-        games.add(title, game)
+        games.add(title, game);
     }
     assert_eq!(games.personal.len(), 2);
     std::fs::remove_dir_all(root).unwrap();

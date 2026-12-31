@@ -40,32 +40,52 @@ function chooseChips(folder) {
     input.oncancel = () => reject(new Error('Cancelled'))
     input.onchange = async () => {
       const games = []
-      let cartridgeBytes = 0
+      let cartridgeBytes = 0, inspected = 0, accepted = 0
       const files = input.files ?? []
-      for (let i = 0; i < Math.min(files.length, 200000) && games.length < 5000; i++) {
-        const file = files[i]
+      while (inspected < Math.min(files.length, 200000) && games.length < 5000) {
+        const file = files[inspected++]
         const steam = desktop && /^appmanifest_[0-9]+\.acf$/i.test(file.name)
         const [type, profileLimit] = gameProfile(file.name) || ['', 0]
         if ((!steam && !type) || /[\/\\]/.test(file.name) || file.size < 2) continue
         const limit = steam ? 65536 : profileLimit
-        if (file.size > limit || (cartridgeKind(type) && cartridgeBytes + file.size > 64 * 1024 * 1024)) continue
+        if (file.size > limit) continue
+        if (cartridgeKind(type) && cartridgeBytes + file.size > 64 * 1024 * 1024) {
+          games.overBudget = true
+          continue
+        }
         const relative = folder ? file.webkitRelativePath || file.name : file.name
         const parts = relative.split('/')
         if (parts.length > 14 || parts.some(p => p === '..' || p === '.' || !p) || relative.includes('\\') || relative.length > 4096) continue
         try {
           if (steam) {
             const game = steamGame(file.name, await file.text())
-            if (game) games.push(game)
+            if (game) {
+              games.push(game)
+              accepted++
+            }
             continue
           }
-          if(type==='source'){if(nativeGames())continue;const selected=await importGameSource(await file.text(),64*1024*1024-cartridgeBytes);games.sourceAddress=selected.sourceAddress;cartridgeBytes+=selected.reduce((n,g)=>n+g[1].byteLength,0);games.push(...selected.slice(0,5000-games.length));continue}
+          if (type === 'source') {
+            if (nativeGames()) continue
+            const selected = await importGameSource(await file.text(), 64 * 1024 * 1024 - cartridgeBytes)
+            games.sourceAddress = selected.sourceAddress
+            cartridgeBytes += selected.reduce((n, g) => n + g[1].byteLength, 0)
+            if (selected.length > 5000 - games.length) games.truncated = true
+            games.push(...selected.slice(0, 5000 - games.length))
+            accepted++
+            continue
+          }
           const bytes = new Uint8Array(await file.arrayBuffer())
           if (bytes.length !== file.size) continue
           if (cartridgeKind(type)) cartridgeBytes += bytes.length
           const name = file.name.slice(0, file.name.lastIndexOf('.'))
           games.push(type === 'chip' ? [name, bytes] : [name, bytes, type])
+          accepted++
         } catch {}
       }
+      // Only counts cross the bridge for entries we could not import.
+      games.skipped = inspected - accepted
+      if (inspected < files.length) games.truncated = true
       resolve(games)
     }
     input.click()

@@ -102,8 +102,8 @@ fn clean_answer(value: &str) -> String {
         .to_owned()
 }
 // The display retains only the newest picture. When multiple distinct
-// pictures arrive before a draw, halve the upload budget for one second,
-// then try full rate again. Input, pause and disconnect never wait for it.
+// pictures arrive before a draw, limit uploads for one second, then try
+// display pacing again. Input, pause and disconnect never wait for it.
 #[derive(Default)]
 struct FrameBudget {
     overwritten: bool,
@@ -119,13 +119,14 @@ impl FrameBudget {
             self.reduced_until_ms = now + 1000.;
         }
         self.overwritten = false;
-        // Allow a little clock jitter around 60 and 30 Hz display ticks.
-        self.next_ms = now
-            + if now < self.reduced_until_ms {
-                32.
-            } else {
-                16.
-            };
+        // poll_game already runs on display callbacks. A second timer here
+        // would drop healthy updates on fast displays, then mistake those
+        // drops for congestion and trigger our own backoff.
+        self.next_ms = if now < self.reduced_until_ms {
+            (now + 32.).min(self.reduced_until_ms)
+        } else {
+            now
+        };
     }
 }
 
@@ -1330,6 +1331,21 @@ mod tests {
         source.pause(true);
         source.pause(false);
         assert_eq!(source.inner.lock().unwrap().status(0).0, [3, 0, 0, 0]);
+    }
+
+    #[test]
+    fn display_accepts_each_changed_picture_at_the_host_cadence() {
+        for hz in [24, 50, 60, 90, 120, 144, 165, 166, 240, 360] {
+            let source = connected(Service::Display);
+            for tick in 0..2 * hz {
+                let at = 1000. * f64::from(tick) / f64::from(hz);
+                let pixel = (tick % 2 + 1) as u8;
+                picture(&source, pixel);
+                assert!(source.pending(at), "lost tick {tick} at {hz} Hz");
+                assert_eq!(source.screen(at), Some(Some([pixel; 256])));
+                assert!(!source.pending(at));
+            }
+        }
     }
 
     #[test]

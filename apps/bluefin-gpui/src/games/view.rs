@@ -240,6 +240,7 @@ impl Bluefin {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let g = &self.games;
+        let rows = g.shelf();
         let wide = width > 660.;
         let tv = cfg!(target_os = "tvos") || android_tv();
         let touch = !tv && search_input::touch_first();
@@ -284,7 +285,7 @@ impl Bluefin {
         }
         let mut tabs = div().flex().flex_wrap().gap_1().mt_1();
         for (id, (group, label)) in Group::TABS.into_iter().enumerate() {
-            let active = group == g.group;
+            let active = group == g.group.tab();
             tabs = tabs.child(
                 div()
                     .id(("game-group", id))
@@ -321,7 +322,7 @@ impl Bluefin {
                 (Row::PhonePlay, "Play with phone"),
                 (Row::Receive, "Receive game"),
             ] {
-                if let Some(index) = g.shelf().iter().position(|r| *r == row) {
+                if let Some(index) = rows.iter().position(|r| *r == row) {
                     tabs = tabs.child(
                         div()
                             .id(("phone-game", index))
@@ -344,10 +345,20 @@ impl Bluefin {
             }
         }
         header = header.child(tabs);
+        #[cfg(not(target_os = "tvos"))]
+        if g.group == Group::Homebrew {
+            header = header
+                .child(text("Free homebrew", 22., ink).font_weight(FontWeight::BOLD))
+                .child(text(
+                    "Choose a game to review its download page. Check the creator’s terms. Compatibility varies.",
+                    15.,
+                    secondary,
+                ));
+        }
         // Keep the feature inside the single header. Directional navigation
         // scrolls to shelf index + 1 on every client.
         if wide {
-            if let Some(entry) = g.shelf().get(self.selected).copied() {
+            if let Some(entry) = rows.get(self.selected).copied() {
                 let feature = match entry {
                     Row::Game(i) => {
                         Some((g.rows[i].title.clone(), g.rows[i].description.clone(), i))
@@ -459,7 +470,12 @@ impl Bluefin {
                 secondary,
             ))
         }
-        if !g.notice.is_empty() {
+        // A successful import scrolls the header off small screens. Keep the
+        // result next to the game the user can now select.
+        let notice_on_row = !g.notice.is_empty()
+            && g.group == Group::Library
+            && matches!(rows.get(self.selected), Some(Row::Game(id)) if *id >= BUILTINS);
+        if !g.notice.is_empty() && !notice_on_row {
             header = header.child(text(g.notice.clone(), 15., secondary))
         }
         let mut page = div()
@@ -477,7 +493,7 @@ impl Bluefin {
             // affects the last item and can leave a newly focused game behind a tab.
             .when_some(insets, |d, (a, b)| d.pt(a).mb(b))
             .child(header);
-        for (i, entry) in g.shelf().into_iter().enumerate() {
+        for (i, entry) in rows.into_iter().enumerate() {
             let selected = !cfg!(target_os = "tvos") && !self.in_menu && self.selected == i;
             let mut row = div()
                 .id(("game", i))
@@ -566,7 +582,15 @@ impl Bluefin {
                 Row::Receive=>("Receive a cartridge from a phone".into(),"Scan a private code. Send a cartridge or CHIP-8 game to this screen and use the phone to play.".into(),"Only send games you are allowed to transfer".into()),
                 Row::PhonePlay=>("Play with a phone".into(),"Scan this screen, choose one of seven included games on your phone and use it as your controller.".into(),"1 player  ·  No download or game file needed".into()),
                 Row::Phone=>("Run a game on another device".into(),"Choose an arcade game or a .ch8 file on a phone or tablet. Watch here and invite a second phone to control it.".into(),"Bluefin Connect  ·  The file stays on the other device".into()),
+                #[cfg(not(target_os="tvos"))]
+                Row::Discover=>("Find free games".into(),"Get homebrew ROMs from their creators, then add the files here.".into(),"NES  ·  Game Boy  ·  Game Gear  ·  CHIP-8".into()),
+                #[cfg(not(target_os="tvos"))]
+                Row::Library=>("Back to My games".into(),"View your games and manage sources.".into(),String::new()),
+                #[cfg(not(target_os="tvos"))]
+                Row::Route(shelf::Route::Homebrew(pick))=>(pick.title.into(),pick.summary.into(),pick.system.files().into()),
                 Row::Route(r)=>(r.title().into(),r.explanation().into(),r.action().into()),
+                #[cfg(not(target_os="tvos"))]
+                Row::Files if g.group == Group::Homebrew=>("Add game files".into(),"Choose the .nes, .gb, .gg or .ch8 file from your downloads. Extract any ZIP first.".into(),"Files stay on this device".into()),
                 #[cfg(not(target_os="tvos"))]
                 Row::Files if g.system.is_some()=>("Add game files".into(),g.system.unwrap().files().into(),"Choose files from this device".into()),
                 #[cfg(not(target_os="tvos"))]
@@ -599,6 +623,9 @@ impl Bluefin {
                     )
                     .font_weight(FontWeight::SEMIBOLD),
                 )
+            }
+            if notice_on_row && self.selected == i {
+                copy = copy.child(text(g.notice.clone(), 14., secondary));
             }
             page = page.child(row.child(copy));
         }
@@ -1061,6 +1088,15 @@ impl Bluefin {
         if let Play::Setup(r) = play {
             #[allow(unused_mut)]
             let mut label = r.title().to_owned();
+            #[cfg(not(target_os = "tvos"))]
+            let destination = match r {
+                shelf::Route::Homebrew(pick) => url::Url::parse(pick.page)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_owned)),
+                _ => None,
+            };
+            #[cfg(target_os = "tvos")]
+            let destination: Option<String> = None;
             #[cfg(target_family = "wasm")]
             if let shelf::Route::LocalSteam(id) = r {
                 label = format!("{}  ·  Steam app {id}", g.rows[g.index].title)
@@ -1081,6 +1117,7 @@ impl Bluefin {
                         .child(
                             text(r.explanation(), if tv { 22. } else { 17. }, MUTED).text_center(),
                         )
+                        .when_some(destination, |d, host| d.child(text(host, 14., MINT)))
                         .child(action("activate-service", r.action(), true, "enter", cx))
                         .child(action("cancel-service", "Back", false, "escape", cx)),
                 ),

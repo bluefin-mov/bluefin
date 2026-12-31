@@ -11,6 +11,8 @@ pub(super) enum Group {
     Party,
     Retro,
     Library,
+    #[cfg(not(target_os = "tvos"))]
+    Homebrew,
     Pc,
     Emulators,
 }
@@ -24,10 +26,17 @@ impl Group {
         (Self::Pc, "PC play"),
         (Self::Emulators, "Emulators"),
     ];
+    pub fn tab(self) -> Self {
+        #[cfg(not(target_os = "tvos"))]
+        if self == Self::Homebrew {
+            return Self::Library;
+        }
+        self
+    }
     pub fn next(self) -> Self {
         let i = Self::TABS
             .iter()
-            .position(|(g, _)| *g == self)
+            .position(|(g, _)| *g == self.tab())
             .unwrap_or_default();
         Self::TABS[(i + 1) % Self::TABS.len()].0
     }
@@ -49,6 +58,10 @@ pub(super) enum Row {
     ForgetLink(usize),
     SyncLink(usize),
     Harbor,
+    #[cfg(not(target_os = "tvos"))]
+    Discover,
+    #[cfg(not(target_os = "tvos"))]
+    Library,
     #[cfg(not(target_family = "wasm"))]
     CancelSource,
     Page(usize),
@@ -62,6 +75,8 @@ pub(super) enum Row {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Route {
+    #[cfg(not(target_os = "tvos"))]
+    Homebrew(&'static homebrew::Listing),
     #[cfg(not(target_os = "tvos"))]
     Octo,
     Moonlight,
@@ -109,6 +124,8 @@ impl Route {
     pub fn title(self) -> &'static str {
         match self {
             #[cfg(not(target_os = "tvos"))]
+            Self::Homebrew(pick) => pick.title,
+            #[cfg(not(target_os = "tvos"))]
             Self::Octo => "Make a CHIP-8 game",
             Self::Moonlight => "Moonlight + Sunshine",
             Self::Steam => "Steam Link",
@@ -126,6 +143,8 @@ impl Route {
     }
     pub fn explanation(self) -> &'static str {
         match self {
+            #[cfg(not(target_os = "tvos"))]
+            Self::Homebrew(pick) => pick.instructions,
             #[cfg(not(target_os = "tvos"))]
             Self::Octo => {
                 "Write your own game in the Octo web editor. Choose classic CHIP-8, stay within 3,584 bytes and use Save .ch8. Come back to My games and choose Add game files. Octo is an external site."
@@ -160,6 +179,8 @@ impl Route {
     }
     pub fn action(self) -> &'static str {
         match self {
+            #[cfg(not(target_os = "tvos"))]
+            Self::Homebrew(pick) => pick.action,
             #[cfg(not(target_os = "tvos"))]
             Self::Octo => "Open Octo editor",
             Self::Moonlight | Self::Steam if apple() => "View in App Store",
@@ -200,6 +221,7 @@ impl Route {
         }
         #[cfg(not(target_os = "tvos"))]
         match self {
+            Self::Homebrew(pick) => pick.open(g, cx),
             #[cfg(not(target_family = "wasm"))]
             Self::Moonlight if import::moonlight::available() => {
                 if let Err(e) = import::moonlight::launch(&[]) {
@@ -276,6 +298,16 @@ impl Games {
                 #[cfg(not(target_os = "tvos"))]
                 rows.push(Route(self::Route::Sunshine));
             }
+            #[cfg(not(target_os = "tvos"))]
+            Group::Homebrew => {
+                rows.push(Files);
+                rows.extend(
+                    homebrew::PICKS
+                        .iter()
+                        .map(|pick| Route(self::Route::Homebrew(pick))),
+                );
+                rows.push(Library);
+            }
             Group::Library => {
                 #[cfg(not(target_os = "tvos"))]
                 {
@@ -301,6 +333,10 @@ impl Games {
                 }
                 for i in 0..self.bookmarks.links.len() {
                     rows.extend([Reload(i), ForgetLink(i), SyncLink(i)]);
+                }
+                #[cfg(not(target_os = "tvos"))]
+                if homebrew::available() {
+                    rows.push(Discover);
                 }
                 rows.push(Game(MAKER));
                 if !self
