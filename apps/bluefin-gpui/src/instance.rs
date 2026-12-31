@@ -1435,6 +1435,10 @@ impl Library {
             user: Uuid::from_u128(112),
             token: "test-session-only".into(),
         };
+        // Each sample models a fresh thumbnail arrival. Evict the previous
+        // sample before queuing the new read, outside the measured draw.
+        view.library.images.remove(&id);
+        view.library.recency.retain(|key| *key != id);
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(Ok(image::RgbaImage::from_pixel(180, 270, image::Rgba([32, 64, 128, 255])))).unwrap();
         let (cancel, _) = futures_util::future::AbortHandle::new_pair();
