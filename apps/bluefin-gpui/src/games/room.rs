@@ -1308,7 +1308,7 @@ mod tests {
         let source = connected(Service::Display);
         picture(&source, 1);
         games.room = Some(source);
-        games.controller = Some(connected(Service::Controller));
+        games.controller = Some(connected(Service::Buttons));
         games.tick(1.);
         let pad = games.controller.as_ref().unwrap();
         input(pad, 0xffff);
@@ -1717,6 +1717,9 @@ mod tests {
         g.play = Some(Play::Chip(Box::new(vm)));
         g.room = Some(connected(Service::Keypad));
         let state = g.room.as_ref().unwrap().inner.clone();
+        // The same capability hello used by the browser keypad. A legacy
+        // peer must still receive a 257-byte picture without this request.
+        assert!(state.lock().unwrap().receive(0, &[4, 0, 0]));
         g.tick(1.);
         let frame = state.lock().unwrap().status(0).0;
         assert_eq!(frame.len(), 259);
