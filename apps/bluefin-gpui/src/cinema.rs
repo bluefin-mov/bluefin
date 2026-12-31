@@ -394,7 +394,8 @@ pub(super) fn banner(width: f32, height: f32, inset: f32) -> gpui::Div {
         .bg(linear_gradient(
             180.,
             linear_color_stop(rgba(NAVY << 8), 0.22),
-            linear_color_stop(rgba((NAVY << 8) | 240), 1.),
+            // Leave the bottom of the fitted still visible behind the synopsis.
+            linear_color_stop(rgba((NAVY << 8) | 208), 1.),
         ))
 }
 
@@ -695,6 +696,18 @@ impl Bluefin {
                 f.art_height = (f.art_width / ratio).round();
             } else if split {
                 f.art_height = (f.art_width * 0.48 / ratio).min(stage.height * 0.68);
+            }
+            if detail && !separate && ratio > 1. {
+                // A 4:3 still at full column width can extend past the bottom
+                // in landscape. Fit it inside the visible detail pane.
+                let margin = if stage.full_screen {
+                    0.
+                } else if stage.short {
+                    36.
+                } else {
+                    60.
+                };
+                f.art_height = f.art_height.min((stage.height - margin).max(192.));
             }
             f.height = f.art_height;
             if separate {

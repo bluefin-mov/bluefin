@@ -289,13 +289,30 @@ impl View<'_, '_> {
             for key in &s.favorites {
                 let tab = self
                     .pill(Command::League(key.clone()), s.label(key))
+                    .max_w_full()
+                    .text_center()
                     .when(key == id, |d| {
                         d.bg(rgb(material::LILAC)).text_color(rgb(NAVY))
                     });
                 tabs = tabs.child(tab);
             }
-            let search = self.pill(Command::Search, "Search");
-            let more = self.pill(Command::More, "More…");
+            // Keep the league strip wide enough to reveal the focused pill
+            // without changing the order of the remote's focus targets.
+            let mut action = |command, label: &'static str, icon| {
+                if self.width < 480. {
+                    self.button(command)
+                        .flex_none()
+                        .w(px(44.))
+                        .px_0()
+                        .justify_center()
+                        .rounded_full()
+                        .child(nav_icon(icon).size(px(20.)).text_color(rgb(self.ink)))
+                } else {
+                    self.pill(command, label)
+                }
+            };
+            let search = action(Command::Search, "Search", Shelf::Search);
+            let more = action(Command::More, "More…", Shelf::More);
             self.add(bar.child(tabs).child(search).child(more));
             let today = s.day().format("%a, %b %-d").to_string();
             let date = div()
