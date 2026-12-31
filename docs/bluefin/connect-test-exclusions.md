@@ -1,7 +1,8 @@
 # Connect test exclusions
 
-The Linux workflow at `3713a1ba2` reported 41 ignored Rust tests. The list below
-records each test once. The release verifier compares this inventory to the
+The Linux workflow at `3713a1ba2` reported 41 ignored Rust tests. The four
+Games room tests bring the reviewed inventory to 45. Each test appears once.
+The release verifier compares this inventory to the
 individual signed Forge step logs. A new exclusion, a renamed test or a changed
 reason requires a new review. Passing the inventory check says nothing about
 whether an excluded case passed.
@@ -18,8 +19,13 @@ whether an excluded case passed.
   SDL virtual devices ran in `sdl-30c`. `ma-loopback-30c` used an isolated
   HTTPS server and process-local test CA. The three live transport tests
   used disposable identities, the application's two configured relays and
-  an ephemeral listener in `relay-session-30b`. These are additional observations
-  outside the revision-bound default suite. Repeat them for the candidate.
+  an ephemeral listener in `relay-session-30b`.
+  At `c6f5a421a`, `qa-c6f5a421ae-games-pad-1` passed the phone controller
+  exchange with two temporary identities. `qa-c6f5a421ae-games-staged-1`
+  passed the adaptive, cartridge and portable cases with a local copy of
+  the staged site, a Chromium phone viewport and temporary Connect rooms.
+  These runs exercise the guest and host software. Physical controller
+  timing needs separate evidence. Repeat the replays for each candidate.
 - **Block** means a release still needs that environment and evidence.
 - **Measure** requires separate signed evidence for the exact commit from
   [the dedicated Forge workflow](../../gates/connect/latency.json). Missing,
@@ -55,6 +61,10 @@ whether an excluded case passed.
 | `catalog::publisher_complete_edition_round_trip` | Exclude | requires the reviewed publisher network |
 | `cinema::tests::rendered_art_keeps_all_edges_on_phone_tablet_and_tv` | Exclude | requires a WGPU adapter |
 | `editions::tests::publisher_pages_and_cover_art` | Exclude | reads the public publisher catalog and covers |
+| `games::room::tests::live_adaptive` | Replay | requires staged browser and a temporary Connect room |
+| `games::room::tests::live_cartridge` | Replay | needs BLUEFIN_TEST_SITE and the configured Connect relay |
+| `games::room::tests::live_phone_pad` | Replay | uses the configured Connect relay with two ephemeral identities |
+| `games::room::tests::live_portable` | Replay | requires staged browser and a temporary Connect room |
 | `local_media::tests::encoded_recordings_use_the_selected_stream` | Replay | set BLUEFIN_TEST_FFMPEG to an FFmpeg executable with libx264 |
 | `local_owner::tests::launcher_owner` | Replay | launched by bluefin-runtime/smoke.py in a disposable home |
 | `music_assistant_desktop::api::tests::verified_loopback_https` | Replay | requires isolated loopback Music Assistant HTTPS fixture and test CA |

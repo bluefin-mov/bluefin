@@ -91,8 +91,8 @@ checklist below remains open wherever the evidence is narrower.
 - [x] Retire Apple's general-purpose GPUI WebKit host, including its script
   bridge. Present the native library tabs. Hand confirmed external services
   to the OS. Keep the client-boundary scanner unchanged and run it in Forge.
-- [x] Reconcile all [41 Rust exclusions](connect-test-exclusions.md)
-  and the proof suites against signed step logs. Seventeen cases passed
+- [x] Reconcile all [45 Rust exclusions](connect-test-exclusions.md)
+  and the proof suites against signed step logs. Twenty-one cases passed
   separate runs and 23 have documented exclusions. The gaming benchmark
   requires a third signed statement for each candidate. Check the test
   name, one completion and all 320 acknowledgements over five schedules.
