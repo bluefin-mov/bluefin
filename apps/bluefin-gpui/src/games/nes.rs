@@ -1102,14 +1102,22 @@ mod tests {
         assert!(supported(&bytes));
         assert!(!input_sample::NAME.is_empty() && input_sample::TIP.contains("Start"));
         let mut game = Console::new(&bytes).unwrap();
+        // Power-on RAM is random until the cartridge clears it after two
+        // vblanks. Exercise the case where it already looks like a win.
+        let super::Hardware::Nes(deck) = &mut game.hardware else {
+            panic!("expected a NES cartridge");
+        };
+        deck.wram_mut()[0] = 16;
         game.resume(0);
-        for _ in 0..200 {
+        let mut previous = game.deck().wram()[0];
+        let reached_target = (0..200).any(|_| {
             game.tick(17., 0).expect("sample frame");
-            if game.deck().wram()[0] == 16 {
-                break;
-            }
-        }
-        assert_eq!(game.deck().wram()[0], 16, "marker must move to target");
+            let current = game.deck().wram()[0];
+            let moved_to_target = previous == 15 && current == 16;
+            previous = current;
+            moved_to_target
+        });
+        assert!(reached_target, "marker must move to target");
         game.tick(17., 16).unwrap();
         assert_eq!(game.deck().wram()[2], 1, "green win");
         game.tick(17., 0).unwrap();
