@@ -457,3 +457,23 @@ extension EnvironmentValues {
         set { self[BluefinCategoryActiveKey.self] = newValue }
     }
 }
+
+#if os(iOS) || os(tvOS)
+/// Follow the window's display, including when it moves to an external screen.
+/// This is a timing hint; the system retains thermal and power management.
+@MainActor enum BluefinDisplayRefresh {
+    static func range(maximumFramesPerSecond: Int) -> CAFrameRateRange {
+        guard maximumFramesPerSecond > 0 else { return .default }
+        let maximum = Float(maximumFramesPerSecond)
+        return CAFrameRateRange(minimum: min(60, maximum), maximum: maximum, preferred: maximum)
+    }
+
+    static func configure(_ link: CADisplayLink, screen: UIScreen?) {
+        let desired = range(maximumFramesPerSecond: screen?.maximumFramesPerSecond ?? 0)
+        let current = link.preferredFrameRateRange
+        if current.minimum != desired.minimum || current.maximum != desired.maximum || current.preferred != desired.preferred {
+            link.preferredFrameRateRange = desired
+        }
+    }
+}
+#endif

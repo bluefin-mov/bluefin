@@ -136,6 +136,7 @@ class GpuiActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        BrowserDisplayRefresh(this).attach()
         if (!resources.getBoolean(R.bool.bluefin_gpui_bundled)) { finish(); return }
         policy = GpuiWebPolicy(getString(R.string.bluefin_public_catalog_origin))
         WindowCompat.setDecorFitsSystemWindows(window, false)

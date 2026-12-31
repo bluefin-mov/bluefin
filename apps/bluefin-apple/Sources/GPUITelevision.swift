@@ -808,6 +808,7 @@ private struct ShelfDetail: View {
         window.makeKeyAndVisible()
         remote.setActive(firstFrameDeadline == nil)
         let link = CADisplayLink(target: self, selector: #selector(frame))
+        BluefinDisplayRefresh.configure(link, screen: window.screen)
         link.add(to: .main, forMode: .common)
         clock = link
         #if DEBUG
@@ -1117,6 +1118,7 @@ private struct ShelfDetail: View {
     }
 
     @objc private func frame() {
+        if let clock { BluefinDisplayRefresh.configure(clock, screen: surface?.screen) }
         if let store, library?.current == false, !store.signingOut {
             library?.close()
             library = GPUILibrary(store)

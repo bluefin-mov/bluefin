@@ -2893,12 +2893,12 @@ struct HomeMediaShelves: View {
                 }
             }
         }
-        let movies = store.home.latest.filter { $0.Type == "Movie" }
-        let shows = store.home.latest.filter { ["Series", "Season", "Episode"].contains($0.Type ?? "") }
-        let music = store.home.latest.filter { ["Audio", "MusicAlbum", "MusicArtist"].contains($0.Type ?? "") }
-        let videos = store.home.latest.filter { $0.Type == "MusicVideo" }
-        let included = Set((movies + shows + music + videos).map(\.Id))
-        let other = store.home.latest.filter { !included.contains($0.Id) }
+        let sections = store.home.latestSections
+        let movies = sections.movies
+        let shows = sections.shows
+        let music = sections.music
+        let videos = sections.videos
+        let other = sections.other
         if !movies.isEmpty { MediaShelf(title: store.homeFromCatalog ? "Movies" : "Recently added movies", items: movies) }
         if !shows.isEmpty { MediaShelf(title: store.homeFromCatalog ? "TV Shows" : "Recently added shows", items: shows) }
         if !music.isEmpty { MusicBrowseShelf(title: store.homeFromCatalog ? "Music" : "Recently added music", items: music) }

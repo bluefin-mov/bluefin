@@ -367,6 +367,7 @@ struct RoomSurface: UIViewRepresentable {
         }
         override func didMoveToWindow() {
             super.didMoveToWindow()
+            if let clock { BluefinDisplayRefresh.configure(clock, screen: window?.screen) }
             clock?.isPaused = window == nil
             dirty = true
         }
@@ -498,6 +499,7 @@ struct RoomSurface: UIViewRepresentable {
             if status != ok { status = ok; owner.ready(ok) }
         }
         @objc private func displayFrame(_ link: CADisplayLink) {
+            BluefinDisplayRefresh.configure(link, screen: window?.screen)
             submitFrame(at: link.targetTimestamp)
         }
         private func submitFrame(at targetTime: CFTimeInterval) {

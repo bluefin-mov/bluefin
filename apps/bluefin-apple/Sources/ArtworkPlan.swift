@@ -99,3 +99,29 @@ enum ArtworkPlan {
         min(1920, max(96, requested ?? (backdrop ? 1600 : 500)))
     }
 }
+
+/// Only artwork changes invalidate the image subtree. Playback progress and
+/// unrelated app publications still update their own labels and controls.
+struct ArtworkRenderInput: Equatable {
+    let account: UUID
+    let session: AccountSession?
+    let preview: Bool
+    let itemID: String
+    let title: String
+    let credit: String
+    let kind: String
+    let sources: [ArtworkSource]
+    let sourceKey: String
+
+    init(item: MediaItem, backdrop: Bool, account: UUID, session: AccountSession?, preview: Bool) {
+        self.account = account
+        self.session = session
+        self.preview = preview
+        itemID = item.Id
+        title = item.title
+        credit = item.Artists?.first ?? ""
+        kind = item.Type ?? ""
+        sources = ArtworkPlan.sources(for: item, backdrop: backdrop)
+        sourceKey = sources.map { "\($0.id)/\($0.kind)/\($0.tag ?? "")" }.joined(separator: "/")
+    }
+}

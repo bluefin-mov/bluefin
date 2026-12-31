@@ -299,11 +299,36 @@ struct HomeRecommendationsPage: Decodable {
     var searchHistoryGeneration: Int64?
 }
 
+/// Prepared when library data changes, rather than filtering every SwiftUI body update.
+struct HomeLatestSections {
+    var movies: [MediaItem] = []
+    var shows: [MediaItem] = []
+    var music: [MediaItem] = []
+    var videos: [MediaItem] = []
+    var other: [MediaItem] = []
+
+    init(items: [MediaItem] = []) {
+        var included = Set<String>()
+        for item in items {
+            switch item.Type {
+            case "Movie": movies.append(item)
+            case "Series", "Season", "Episode": shows.append(item)
+            case "Audio", "MusicAlbum", "MusicArtist": music.append(item)
+            case "MusicVideo": videos.append(item)
+            default: other.append(item); continue
+            }
+            included.insert(item.Id)
+        }
+        other.removeAll { included.contains($0.Id) }
+    }
+}
+
 /// A bounded presentation of the owner's recommendations. Normalizes UUID
 /// spellings and removes repeats from progress shelves without inventing scores.
 struct HomePage: Decodable {
     var resume: [MediaItem]
-    var latest: [MediaItem]
+    var latest: [MediaItem] { didSet { latestSections = HomeLatestSections(items: latest) } }
+    private(set) var latestSections = HomeLatestSections()
     var nextUp: [MediaItem]
     var recommendations: [HomeRecommendation] = []
     var featured: MediaItem? {
@@ -313,6 +338,7 @@ struct HomePage: Decodable {
     init(resume: [MediaItem], latest: [MediaItem], nextUp: [MediaItem], recommendations: [HomeRecommendation] = []) {
         self.resume = resume; self.latest = latest; self.nextUp = nextUp
         self.recommendations = recommendations
+        latestSections = HomeLatestSections(items: latest)
     }
     private enum CodingKeys: String, CodingKey { case resume, latest, nextUp, recommendations }
     init(from decoder: Decoder) throws {
@@ -321,6 +347,7 @@ struct HomePage: Decodable {
         latest = try c.decode([MediaItem].self, forKey: .latest)
         nextUp = try c.decode([MediaItem].self, forKey: .nextUp)
         recommendations = try c.decodeIfPresent([HomeRecommendation].self, forKey: .recommendations) ?? []
+        latestSections = HomeLatestSections(items: latest)
         boundRecommendations()
     }
     mutating func boundRecommendations() {

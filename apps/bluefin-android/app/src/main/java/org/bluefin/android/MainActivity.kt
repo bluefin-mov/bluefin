@@ -77,6 +77,7 @@ open class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        BrowserDisplayRefresh(this).attach()
         // Keep deep links, restored sessions and an existing audio queue with their native owner.
         val openGpui = this !is GpuiConnectActivity && resources.getBoolean(R.bool.bluefin_gpui_bundled) && savedInstanceState == null &&
             intent.action == Intent.ACTION_MAIN && intent.data == null && MusicService.current() == null

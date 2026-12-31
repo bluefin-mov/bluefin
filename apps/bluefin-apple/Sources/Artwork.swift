@@ -93,9 +93,6 @@ struct Artwork: View {
     var atmosphereIdentity: String? = nil
     var showsFallbackSymbol = true
     @EnvironmentObject private var store: LibraryStore
-    @State private var image: UIImage?
-    @State private var imageKey: String?
-    @State private var requestGeneration = UUID()
     @MainActor private static var inFlight: [String: Task<UIImage?, Never>] = [:]
 
     private enum FetchResult {
@@ -110,59 +107,83 @@ struct Artwork: View {
 
     private typealias Source = ArtworkSource
 
-    private static func sources(for item: MediaItem, backdrop: Bool) -> [Source] {
-        ArtworkPlan.sources(for: item, backdrop: backdrop)
+    var body: some View {
+        RenderedArtwork(item: item, backdrop: backdrop, thumbnailWidth: thumbnailWidth,
+                        contentMode: contentMode, atmosphereIdentity: atmosphereIdentity,
+                        showsFallbackSymbol: showsFallbackSymbol,
+                        input: ArtworkRenderInput(item: item, backdrop: backdrop,
+                                                  account: store.accountContext, session: store.session, preview: store.preview))
+            .equatable()
     }
 
-    private var key: String {
-        "\(store.accountContext)/\(item.Id)/\(backdrop)/\(thumbnailWidth ?? 0)/" +
-        Self.sources(for: item, backdrop: backdrop).map { "\($0.id)/\($0.kind)/\($0.tag ?? "")" }.joined(separator: "/")
-    }
-    var body: some View {
-        GeometryReader { geometry in
-            ZStack {
-                if showsFallbackSymbol || imageKey == key && image != nil {
-                    LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
-                }
-                if item.Id.hasPrefix("preview") { PreviewArtwork(music: ["Audio", "MusicAlbum", "MusicArtist"].contains(item.Type ?? "")) }
-                else if let image, imageKey == key { Image(uiImage: image).resizable().aspectRatio(contentMode: contentMode) }
-                else if showsFallbackSymbol && (imageKey == key || store.session == nil) {
-                    EditionCover(title: item.title, credit: item.Artists?.first ?? "", kind: item.Type ?? "")
-                }
-            }.frame(width: geometry.size.width, height: geometry.size.height).clipped()
+    private struct RenderedArtwork: View, Equatable {
+        let item: MediaItem
+        let backdrop: Bool
+        let thumbnailWidth: Int?
+        let contentMode: ContentMode
+        let atmosphereIdentity: String?
+        let showsFallbackSymbol: Bool
+        let input: ArtworkRenderInput
+        @State private var image: UIImage?
+        @State private var imageKey: String?
+        @State private var requestGeneration = UUID()
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.input == rhs.input && lhs.backdrop == rhs.backdrop &&
+            lhs.thumbnailWidth == rhs.thumbnailWidth && lhs.contentMode == rhs.contentMode &&
+            lhs.atmosphereIdentity == rhs.atmosphereIdentity && lhs.showsFallbackSymbol == rhs.showsFallbackSymbol
         }
-        .preference(key: DisplayedMusicArtworkKey.self, value: displayedAtmosphere)
-        .accessibilityHidden(true)
-        .task(id: key) {
-            let request = UUID()
-            requestGeneration = request
-            await load(request: request)
+        private var key: String {
+            "\(input.account)/\(item.Id)/\(backdrop)/\(thumbnailWidth ?? 0)/" +
+            input.sourceKey
         }
-        .onDisappear {
-            requestGeneration = UUID()
-            image = nil
-            imageKey = nil
+        var body: some View {
+            GeometryReader { geometry in
+                ZStack {
+                    if showsFallbackSymbol || imageKey == key && image != nil {
+                        LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+                    }
+                    if item.Id.hasPrefix("preview") { PreviewArtwork(music: ["Audio", "MusicAlbum", "MusicArtist"].contains(item.Type ?? "")) }
+                    else if let image, imageKey == key { Image(uiImage: image).resizable().aspectRatio(contentMode: contentMode) }
+                    else if showsFallbackSymbol && (imageKey == key || input.session == nil) {
+                        EditionCover(title: item.title, credit: item.Artists?.first ?? "", kind: item.Type ?? "")
+                    }
+                }.frame(width: geometry.size.width, height: geometry.size.height).clipped()
+            }
+            .preference(key: DisplayedMusicArtworkKey.self, value: displayedAtmosphere)
+            .accessibilityHidden(true)
+            .task(id: key) {
+                let request = UUID()
+                requestGeneration = request
+                await load(request: request)
+            }
+            .onDisappear {
+                requestGeneration = UUID()
+                image = nil
+                imageKey = nil
+            }
+        }
+        private var displayedAtmosphere: DisplayedMusicArtwork? {
+            guard let atmosphereIdentity, !item.Id.hasPrefix("preview"),
+                  let image, imageKey == key else { return nil }
+            return DisplayedMusicArtwork(identity: atmosphereIdentity, image: Image(uiImage: image))
+        }
+        private var symbol: String {
+            switch item.Type { case "Audio", "MusicAlbum", "MusicArtist": return "waveform"; case "TvChannel": return "dot.radiowaves.left.and.right"; case "Series", "Episode": return "tv"; default: return "film" }
+        }
+        private var colors: [Color] {
+            [BluefinStyle.secondaryBackground, BluefinStyle.background]
+        }
+        private func load(request: UUID) async {
+            let requested = key
+            guard let session = input.session, !input.preview else { return }
+            let loaded = await Artwork.nativeImage(for: item, session: session, backdrop: backdrop, thumbnailWidth: thumbnailWidth)
+            guard !Task.isCancelled, requested == key, request == requestGeneration else { return }
+            image = loaded
+            imageKey = requested
         }
     }
-    private var displayedAtmosphere: DisplayedMusicArtwork? {
-        guard let atmosphereIdentity, !item.Id.hasPrefix("preview"),
-              let image, imageKey == key else { return nil }
-        return DisplayedMusicArtwork(identity: atmosphereIdentity, image: Image(uiImage: image))
-    }
-    private var symbol: String {
-        switch item.Type { case "Audio", "MusicAlbum", "MusicArtist": return "waveform"; case "TvChannel": return "dot.radiowaves.left.and.right"; case "Series", "Episode": return "tv"; default: return "film" }
-    }
-    private var colors: [Color] {
-        [BluefinStyle.secondaryBackground, BluefinStyle.background]
-    }
-    private func load(request: UUID) async {
-        let requested = key
-        guard let session = store.session, !store.preview else { return }
-        let loaded = await Self.nativeImage(for: item, session: session, backdrop: backdrop, thumbnailWidth: thumbnailWidth)
-        guard !Task.isCancelled, requested == key, request == requestGeneration else { return }
-        image = loaded
-        imageKey = requested
-    }
+
     @MainActor static func nativeImage(
         for item: MediaItem, session: AccountSession, backdrop: Bool = false, thumbnailWidth: Int? = nil,
         titleLogo: Bool = false

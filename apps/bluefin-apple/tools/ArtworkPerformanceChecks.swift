@@ -57,6 +57,26 @@ private actor AdmissionEvents {
         precondition(ArtworkPlan.pixelWidth(-5, backdrop: false) == 96)
         precondition(ArtworkPlan.pixelWidth(9000, backdrop: true) == 1920)
 
+        let account = UUID()
+        func renderInput(_ item: MediaItem, account override: UUID? = nil) -> ArtworkRenderInput {
+            ArtworkRenderInput(item: item, backdrop: false, account: override ?? account, session: nil, preview: false)
+        }
+        let originalInput = renderInput(movie)
+        var progressed = movie
+        progressed.UserData = UserData(PlaybackPositionTicks: 9_000_000)
+        precondition(renderInput(progressed) == originalInput, "Playback changes must not invalidate artwork geometry")
+        var retagged = movie
+        retagged.ImageTags = ["Primary": "replacement-poster"]
+        precondition(renderInput(retagged) != originalInput, "Replacement artwork must invalidate the image")
+        precondition(renderInput(movie, account: UUID()) != originalInput, "Artwork cannot survive an account boundary")
+        var home = HomePage(resume: [], latest: [movie, song, episode], nextUp: [])
+        precondition(home.latestSections.movies.map(\.Id) == [movie.Id])
+        precondition(home.latestSections.music.map(\.Id) == [song.Id])
+        precondition(home.latestSections.shows.map(\.Id) == [episode.Id])
+        home.latest = [song]
+        precondition(home.latestSections.movies.isEmpty && home.latestSections.shows.isEmpty)
+        precondition(home.latestSections.music.map(\.Id) == [song.Id], "Mutated Home pages must refresh their prepared sections")
+
         let admission = CoreAdmission()
         let first = try await admission.acquire(artwork: true)
         let second = try await admission.acquire(artwork: true)
