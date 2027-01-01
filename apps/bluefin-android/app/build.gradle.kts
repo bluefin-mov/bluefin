@@ -65,6 +65,7 @@ if (gpuiWebDir != null) {
     check(!root.resolve("web-admin.txt").exists()) { "Use the app build, without --web-admin." }
     val bundle = mutableMapOf(
         "index.html" to 64 * 1024,
+        "mesh-policy.json" to 8 * 1024,
         "bluefin_gpui.js" to 4 * 1024 * 1024,
         "room-mic.js" to 16 * 1024,
         "bluefin_gpui_bg.wasm" to 128 * 1024 * 1024,
@@ -117,7 +118,11 @@ if (gpuiWebDir != null) {
         bundle["media-worker.js"] = 512 * 1024
     }
     val gpuiAssets = layout.buildDirectory.dir("generated/gpuiAssets")
+    // The non-static WebView reads this local file when it opens a paired
+    // library. An external bundle cannot substitute its own relay policy.
+    val connectPolicy = rootProject.file("../bluefin-universal/mesh-policy.json")
     val verifyBluefinGpui by tasks.registering {
+        inputs.file(connectPolicy)
         inputs.files(bundle.keys.map(root::resolve))
         doLast {
             bundle.forEach { (name, limit) ->
@@ -126,6 +131,9 @@ if (gpuiWebDir != null) {
                     asset.canonicalFile == root.canonicalFile.resolve(name) && asset.length() in 1..limit.toLong()) {
                     "Missing or invalid Bluefin GPUI asset: $name"
                 }
+            }
+            check(Files.mismatch(connectPolicy.toPath(), root.resolve("mesh-policy.json").toPath()) == -1L) {
+                "Bundle does not match the reviewed Bluefin Connect policy"
             }
             check("bluefin_gpui.js" in root.resolve("index.html").readText() &&
                 "bluefin_gpui_bg.wasm" in root.resolve("bluefin_gpui.js").readText()) {

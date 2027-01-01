@@ -40,6 +40,8 @@ private val sportsDestinations = setOf(
     "https://www.espn.com/watch/",
     "https://www.netflix.com/",
     "https://www.primevideo.com/",
+    "https://www.amazon.com/salp/tnf",
+    PRIME_FOOTBALL_TWITCH,
     "https://www.peacocktv.com/sports",
     "https://www.paramountplus.com/live-tv/",
     "https://tv.apple.com/",
@@ -79,6 +81,7 @@ internal class GpuiRoute private constructor(val file: String = "", val mime: St
         val INDEX = GpuiRoute("index.html", "text/html")
         val MODULE = GpuiRoute("bluefin_gpui.js", "text/javascript")
         val WASM = GpuiRoute("bluefin_gpui_bg.wasm", "application/wasm")
+        val MESH_POLICY = GpuiRoute("mesh-policy.json", "application/json")
         val WORKER = GpuiRoute("media-worker.js", "text/javascript")
         val NETWORK = GpuiRoute()
         val DENY = GpuiRoute()
@@ -94,6 +97,7 @@ internal class GpuiRoute private constructor(val file: String = "", val mime: St
             MODULE.file -> MODULE
             WASM.file -> WASM
             WORKER.file -> WORKER
+            MESH_POLICY.file -> MESH_POLICY
             "room-mic.js" -> GpuiRoute(path, "text/javascript")
             "heritage.bin", "furnishings.bin", "fixtures.bin", "lunar.bin" -> GpuiRoute(path, "application/octet-stream")
             in roomImages -> GpuiRoute(path, "image/webp")
@@ -191,7 +195,7 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
         val uri = URI(url)
         if (url.matches(Regex("""https://en\.wikipedia\.org/\?curid=[1-9][0-9]{0,11}"""))) return true
         if (podcastPage.matches(url) || storeLink.matches(url)) return true
-        if (url in sportsDestinations) return true
+        if (url in sportsDestinations || isPrimeGamePage(url)) return true
         if (url.length <= 2048 && ".." !in uri.path && availabilityLinks.any { it.matches(url) }) return true
         if (url.length <= 2048 && uri.rawQuery == null && uri.fragment == null &&
             !uri.path.contains("..") && !uri.path.contains('\\') && url.matches(Regex(

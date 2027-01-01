@@ -122,13 +122,18 @@ data class PublicSportsEvent(val id: String, val league: PublicSportsLeague, val
     }
 }
 
+internal const val PRIME_FOOTBALL_TWITCH = "https://www.twitch.tv/primevideo"
+private val primeGamePage = Regex("""https://www\.primevideo\.com/detail/[A-Z0-9]{26}""")
+private val amazonGamePage = Regex("""https://www\.amazon\.com/gp/video/detail/B0[A-Z0-9]{8}""")
+
+internal fun isPrimeGamePage(url: String): Boolean = primeGamePage.matches(url) || amazonGamePage.matches(url)
+
 /** Provider handoffs are external pages; they carry no in-app playback rights. */
 internal fun sportsProviderWatchUrl(raw: String?, competition: String?, broadcaster: String?, country: String?, state: String?): String? {
     if (competition != "espn:football:nfl" || !country.equals("US", true) ||
         broadcaster?.trim()?.lowercase() !in setOf("prime video", "amazon prime video", "amazon prime", "primevideo")) return null
-    if (raw?.matches(Regex("https://www\\.primevideo\\.com/detail/[A-Z0-9]{26}")) == true) return raw
-    if (raw?.matches(Regex("https://www\\.amazon\\.com/gp/video/detail/B0[A-Z0-9]{8}")) == true) return raw
-    return raw?.takeIf { it == "https://www.twitch.tv/primevideo" && state?.lowercase() in setOf("in", "live", "in_progress") }
+    if (raw != null && isPrimeGamePage(raw)) return raw
+    return raw?.takeIf { it == PRIME_FOOTBALL_TWITCH && state?.lowercase() in setOf("in", "live", "in_progress") }
 }
 
 data class PublicSportsCoverage(val broadcaster: String, val medium: String, val note: String, val sourceUrl: String, val watchUrl: String? = null, val twitchUrl: String? = null)
@@ -258,7 +263,7 @@ data class PublicSportsDetail(val rows: List<Pair<String, String>>, val offers: 
                         (notes + "Access and territory unverified").joinToString(" · "), link,
                         sportsProviderWatchUrl(offer.opt("watchUrl") as? String, "espn:$providerPath".replace('/', ':'),
                             offer.optString("broadcaster"), offer.optString("reportedCountry"), event.status.state),
-                        sportsProviderWatchUrl("https://www.twitch.tv/primevideo", "espn:$providerPath".replace('/', ':'),
+                        sportsProviderWatchUrl(PRIME_FOOTBALL_TWITCH, "espn:$providerPath".replace('/', ':'),
                             offer.optString("broadcaster"), offer.optString("reportedCountry"), event.status.state))
                 }
             }.orEmpty()

@@ -100,6 +100,10 @@ class GpuiWebPolicyTest {
             "https://www.espn.com/golf/leaderboard?tournamentId=123",
             "https://www.nfl.com/ways-to-watch",
             "https://www.foxsports.com/live",
+            "https://www.amazon.com/salp/tnf",
+            "https://www.amazon.com/gp/video/detail/B0ABCDEFGH",
+            "https://www.primevideo.com/detail/ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "https://www.twitch.tv/primevideo",
             "https://www.themoviedb.org/movie/603/watch?locale=GB",
             "https://www.themoviedb.org/tv/42/watch",
             "https://tv.apple.com/movie/umc.cmc.af8k9kcq9r1s1qmmdxpq4itn",
@@ -128,6 +132,10 @@ class GpuiWebPolicyTest {
             "https://www.espn.com.invalid.example/nfl/game/_/gameId/123",
             "https://www.espn.com/nfl/../game/_/gameId/123",
             "https://www.nfl.com/ways-to-watch?zip=12345",
+            "https://www.amazon.com/gp/video/detail/B0ABCDEFGH/more",
+            "https://www.primevideo.com/detail/ABC",
+            "https://www.twitch.tv/someoneelse",
+            "https://www.twitch.tv/primevideo?redirect=example.org",
             "https://www.themoviedb.org/movie/0/watch",
             "https://www.themoviedb.org/tv/42/watch?locale=uk",
             "https://tv.apple.com/search?term=Test&next=abc",
@@ -192,12 +200,15 @@ class GpuiWebPolicyTest {
         assertEquals("$local/gpui/index.html", policy.entry)
         assertEquals(GpuiRoute.INDEX, policy.route(policy.entry, "GET", true))
         assertEquals(GpuiRoute.DENY, policy.route(policy.entry, "GET", false))
-        for (route in listOf(GpuiRoute.MODULE, GpuiRoute.WASM)) {
+        for (route in listOf(GpuiRoute.MODULE, GpuiRoute.WASM, GpuiRoute.MESH_POLICY)) {
             val url = "$local/gpui/" + route.file
             assertEquals(route, policy.route(url, "GET", false))
             assertEquals(GpuiRoute.DENY, policy.route(url, "GET", true))
             assertEquals(GpuiRoute.DENY, policy.route(url, "POST", false))
         }
+        assertEquals("application/json", GpuiRoute.MESH_POLICY.mime)
+        assertEquals(GpuiRoute.DENY, policy.route("$local/gpui/mesh-policy.json?different", "GET", false))
+        assertEquals(GpuiRoute.DENY, policy.route("$local/gpui/another-policy.json", "GET", false))
         assertEquals("application/wasm", GpuiRoute.WASM.mime)
         assertEquals("text/javascript", GpuiRoute.MODULE.mime)
     }
