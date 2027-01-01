@@ -1,7 +1,8 @@
 # Connect test exclusions
 
 The Linux workflow at `3713a1ba2` reported 41 ignored Rust tests. The four
-Games room tests bring the reviewed inventory to 45. Each test appears once.
+Games room tests and the library page timing test bring the reviewed
+inventory to 46. Each test appears once.
 The release verifier compares this inventory to the
 individual signed Forge step logs. A new exclusion, a renamed test or a changed
 reason requires a new review. Passing the inventory check says nothing about
@@ -26,6 +27,10 @@ whether an excluded case passed.
   the staged site, a Chromium phone viewport and temporary Connect rooms.
   These runs exercise the guest and host software. Physical controller
   timing needs separate evidence. Repeat the replays for each candidate.
+  The 10,000-title Home and Movies page benchmark ran separately at
+  `1cf652301` in `qa-1cf652301c-scroll-pairs`. Run the [library drawing
+  tests](../../apps/bluefin-gpui/README.md#library-drawing-benchmarks)
+  on every candidate. They time headless drawing and exclude presentation.
 - **Block** means a release still needs that environment and evidence.
 - **Measure** requires separate signed evidence for the exact commit from
   [the dedicated Forge workflow](../../gates/connect/latency.json). Missing,
@@ -90,6 +95,7 @@ whether an excluded case passed.
 | `sports::tests::court_position_matches_the_measured_location_after_layout` | Exclude | requires a WGPU adapter |
 | `touch_tests::home_library_runtime` | Replay | local performance comparison |
 | `touch_tests::measure_large_library_scroll` | Replay | local before/after timing, run with --ignored --nocapture |
+| `touch_tests::measure_library_page_draws` | Replay | local performance comparison |
 | `gamepad::tests::queued_audio_is_bounded_and_clearable` | Replay | requires SDL_AUDIODRIVER=dummy and SDL2 runtime |
 | `gamepad::tests::virtual_controller_hotplug_buttons_axes_and_disconnect` | Replay | requires SDL2 2.0.14+ with virtual joystick support |
 | `sing::microphone::tests::dummy_headphone_stream_releases_devices_on_close_and_lost_heartbeat` | Replay | requires SDL2 with SDL_AUDIODRIVER=dummy |

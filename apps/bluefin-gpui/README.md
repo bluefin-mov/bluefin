@@ -27,11 +27,25 @@ events through GPUI window dispatch and inspect offsets, selection, cancellation
 card identity, and the number of source passes. The Apple host suite also
 exercises touch input against the packaged WebAssembly release.
 
-For a local comparison, run
-`cargo test --locked --features render-tests --lib measure_large_library_scroll -- --ignored --nocapture`
-on both revisions with the same profile and host. The test times 32 warmed
-headless draws in each layout with 1,000 synthetic titles. It excludes the
-initial layout, GPU presentation and display scheduling.
+### Library drawing benchmarks
+
+Run the following on both revisions with the same profile and host load.
+
+```sh
+cargo test --release --locked --features render-tests --lib -- \
+  --ignored --exact --test-threads=1 --nocapture \
+  touch_tests::measure_large_library_scroll \
+  touch_tests::measure_library_page_draws \
+  touch_tests::home_library_runtime
+```
+
+Check that all three tests ran. The first measures 32 warmed draws per
+1,000-title layout, artwork updates and a 10,000-title scroll. The second
+measures 64 draws each for Home and Movies A–Z with 10,000 titles and
+128 saved positions. The third times Home selection and grouping.
+Report the median, tail and maximum where available. Keep the initial
+layout time separate. These headless tests exclude GPU presentation and
+display scheduling.
 
 For Home selection and grouping with 10,000 titles and 128 saved positions,
 run the following from this directory. The timer includes the first lookup
