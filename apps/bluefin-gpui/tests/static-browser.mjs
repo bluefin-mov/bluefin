@@ -329,6 +329,23 @@ try {
           return c.width * c.height > min && Math.abs(c.width / c.height - c.clientWidth / c.clientHeight) < 0.005
         }, counts.smallest, {timeout: 5000})
         const hit = key => page.locator('#bf-room [data-key="'+key+'"]').evaluate(b => b.click())
+        // A room command must not be mistaken for a numbered scene preset.
+        // Enter on a genuine gesture, without fullscreening a canvas stream.
+        if (await page.evaluate(() => !!document.fullscreenElement)) {
+          await page.evaluate(() => document.exitFullscreen())
+        }
+        const source = await decoder.evaluate(v => v.currentSrc)
+        const screen = page.locator('#room-view [data-key=room-screen]')
+        await hit('view')
+        assert.equal(await screen.textContent(), 'Full screen room')
+        await screen.tap()
+        await page.waitForFunction(() => document.fullscreenElement === document.documentElement)
+        await hit('view')
+        assert.equal(await screen.textContent(), 'Exit full screen room')
+        await screen.tap()
+        await page.waitForFunction(() => !document.fullscreenElement)
+        assert(await decoder.evaluate((v,url) => v.isConnected && !v.paused && v.currentSrc === url, source))
+        assert.equal(await page.locator('#bf-room-output').count(), 0)
         const set = (id, value) => page.locator('#bulb-'+id).evaluate((el, v) => {
           el.value = v
           el.dispatchEvent(new Event('input', {bubbles:true}))
@@ -360,7 +377,13 @@ try {
         assert.equal(await fixtures.locator('option').first().textContent(), 'All lights')
         await fixtures.selectOption({label:'Add group…'})
         const title = page.locator('#bulb-title')
-        assert((await title.boundingBox()).width >= (await fixtures.evaluate(s => s.closest('fieldset').clientWidth)) * 0.9)
+        // Measure both widths in the same layout after the editor opens.
+        await title.waitFor({state:'visible'})
+        const ratio = await title.evaluate(async el => {
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+          return el.getBoundingClientRect().width / el.closest('fieldset').clientWidth
+        })
+        assert(ratio >= 0.9, 'Group title does not fill the editor: ' + ratio)
         const member = page.locator('#bulb-members label').first()
         assert((await member.boundingBox()).width > 180)
         await title.fill('Reading')
@@ -385,6 +408,36 @@ try {
         if (v.ended) v.currentTime = 0.1
       })
       await page.waitForFunction(v => !v.ended && !v.seeking && v.readyState >= 2, decoder)
+      // The toolbar expands the original movie below Bluefin controls.
+      // A swipe or Escape returns to the same paused room.
+      const controlled = await decoder.evaluate(v => {
+        const room = document.querySelector('#bf-room')
+        const canvas = room.querySelector('canvas')
+        const button = room.querySelector('[data-key=expand]')
+        const src = v.currentSrc
+        const returned = () => room === document.querySelector('#bf-room') &&
+          v.currentSrc === src && v.isConnected && v.paused && !v.srcObject &&
+          !room.hasAttribute('data-full-video') && !v.hasAttribute('data-native-player')
+        button.click()
+        const full = v.hasAttribute('data-full-video') && !v.controls &&
+          getComputedStyle(v).objectFit === 'contain' && getComputedStyle(canvas).opacity === '0'
+        for (const type of ['pointerdown','pointerup']) {
+          canvas.dispatchEvent(new PointerEvent(type, {bubbles:true, pointerType:'touch',
+            pointerId:31, isPrimary:true, clientX:100, clientY:type === 'pointerdown' ? 160 : 310}))
+        }
+        const swipe = returned()
+        button.click()
+        room.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))
+        return [full, swipe, returned()]
+      })
+      assert.deepEqual(controlled,[true,true,true])
+      if (roomFrames) {
+        // Both exits ran in a single task. A delayed browser reply must
+        // not leave the whole page fullscreen after the room is restored.
+        await page.waitForFunction(v => !document.fullscreenElement &&
+          !['data-tv-pending','data-tv-request','data-tv-fullscreen','data-tv-expanded']
+            .some(name => v.hasAttribute(name)), decoder, {timeout:5000})
+      }
       // A native fullscreen player can enter PiP without using our PiP
       // button. Replay both sides of WebKit's endfullscreen notification.
       const handoff = await decoder.evaluate(async v => {
@@ -413,7 +466,7 @@ try {
         })
         try {
           for (const order of ['hidden-first','pip-first','end-first','standard-first']) {
-            room.querySelector('[data-key=expand]').click()
+            room.querySelector('[data-key=native]').click()
             const enabled = mode === 'fullscreen' && !v.hasAttribute('disablepictureinpicture')
             if (order === 'hidden-first') visible(false)
             if (order === 'end-first') {
@@ -435,13 +488,16 @@ try {
           // TV, Done, then the room PiP button. An end event before
           // inline must not consume the new gesture. While hidden, mode
           // changes belong to the original PiP presentation.
-          for (const order of ['end-first','leave-first','begin-first','hidden-restore']) {
-            room.querySelector('[data-key=expand]').click()
+          for (const order of ['end-first','leave-first','begin-first','hidden-restore','paused-before-hide']) {
+            room.querySelector('[data-key=native]').click()
             if (order === 'end-first') emit('webkitendfullscreen')
             set('inline')
             if (order !== 'end-first') emit('webkitendfullscreen')
             room.querySelector('[data-key=pip]').click()
             const started = mode === 'picture-in-picture' && v.dataset.nativePlayer === 'pip'
+            // On iOS the paused player's fullscreen event can precede the
+            // hidden notification. It must not tear down the PiP session.
+            if (order === 'paused-before-hide') set('fullscreen')
             visible(false)
             if (order === 'leave-first') emit('leavepictureinpicture')
             if (order === 'begin-first') emit('webkitbeginfullscreen')
@@ -450,13 +506,14 @@ try {
               !v.hasAttribute('disablepictureinpicture') && v.dataset.bluefinPip === 'active'
             if (order !== 'hidden-restore') set('picture-in-picture')
             visible(true)
-            if (order === 'hidden-restore') {
-              await new Promise(resolve => setTimeout(resolve, 300))
-            } else {
+            if (order !== 'hidden-restore') {
               if (order === 'leave-first') emit('leavepictureinpicture')
               if (order === 'begin-first') emit('webkitbeginfullscreen')
               set('fullscreen')
             }
+            // A visible WebKit restore waits for the same 180 ms settle
+            // interval as a hidden restore, including a paused movie.
+            await new Promise(resolve => setTimeout(resolve, 300))
             results.push(started && kept && mode === 'inline' && v.hasAttribute('disablepictureinpicture') &&
               !v.hasAttribute('data-native-player') && !v.hasAttribute('data-bluefin-pip') &&
               v.isConnected && !v.srcObject && v.currentSrc === src && v.paused &&
@@ -470,7 +527,7 @@ try {
         }
         return results
       })
-      assert.deepEqual(handoff,Array(8).fill(true))
+      assert.deepEqual(handoff,Array(9).fill(true))
       // Simulate a host ignoring the opt-out on app switch, then an
       // intentional PiP request on the same, genuinely decoded video.
       const pip = await decoder.evaluate(v => {

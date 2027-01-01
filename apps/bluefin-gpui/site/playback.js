@@ -142,16 +142,17 @@ export function controls(browser, localQuality) {
   const files = new Map()
   function fileOpened(url, file) { if (url.startsWith('blob:')) files.set(url,file) }
   function fileClosed(url) { files.delete(url) }
-  let active, handlers = []
+  let active, handlers = [], audioOwner
   const session = browser.navigator.mediaSession
   const document = browser.document
   // A hidden page can stop painting its room canvas before WebKit reports
   // the presentation change. Only an explicit decoder PiP ticket survives.
   function inline(video) {
-    if (!video || video.hasAttribute('data-bluefin-pip')) return
+    if (!video) return
     video.removeAttribute?.('autopictureinpicture')
-    video.setAttribute?.('disablepictureinpicture', '')
     if ('autoPictureInPicture' in video) video.autoPictureInPicture = false
+    if (video === active?.video && video.hasAttribute('data-bluefin-pip')) return
+    video.setAttribute?.('disablepictureinpicture', '')
     if ('disablePictureInPicture' in video) video.disablePictureInPicture = true
     try {
       if (video.webkitPresentationMode === 'picture-in-picture')
@@ -160,10 +161,61 @@ export function controls(browser, localQuality) {
         document.exitPictureInPicture()?.catch(() => {})
     } catch {} // WebKit may have already retired the presentation.
   }
+  function releaseAudioSession() {
+    const owned = audioOwner
+    audioOwner = undefined
+    if (!owned) return
+    try {
+      if (owned.session.type === 'playback') owned.session.type = owned.previous
+    } catch {} // The optional API must never interfere with the decoder.
+  }
+  function syncAudioSession(video) {
+    const intentional = video?.hasAttribute?.('data-bluefin-pip') &&
+      (video.webkitPresentationMode === 'picture-in-picture' ||
+       document?.pictureInPictureElement === video ||
+       video.getAttribute?.('data-native-player') === 'pip')
+    if (!intentional) return releaseAudioSession()
+    if (audioOwner) return
+    try {
+      const audio = browser.navigator.audioSession
+      // Preserve another feature's capture/communication session choice.
+      if (!audio || audio.type !== 'auto') return
+      const previous = audio.type
+      audio.type = 'playback'
+      audioOwner = {session:audio, previous}
+    } catch {} // Older Safari and other engines do not expose AudioSession.
+  }
+  // WebKit can start an auxiliary video on backgrounding and cancel
+  // even a running manual PiP. Retire the old room capture at its source.
+  // Only Bluefin's legacy room element owns those canvas tracks. Never
+  // stop a track belonging to the decoder, Remote or a microphone.
+  function retireProjection() {
+    const output = document?.getElementById('bf-room-output')
+    if (!output || output === active?.video) return
+    inline(output)
+    const stream = output.srcObject
+    if (!stream || stream === active?.video.srcObject ||
+        output.tagName !== 'VIDEO' || !output.muted || output.getAttribute('aria-hidden') !== 'true') return
+    const tracks = stream.getTracks?.()
+    if (!tracks?.length || !tracks.every(track => track.kind === 'video')) return
+    output.pause()
+    output.srcObject = null
+    for (const track of tracks) if (track.canvas) track.stop()
+    output.remove()
+  }
   function checkPresentation() {
     if (active) inline(active.video)
-    inline(document?.getElementById('bf-room-output'))
+    retireProjection()
+    syncAudioSession(active?.video)
   }
+  // Capture play before non-bubbling events reach the element. Do not
+  // wait for visibilitychange, which can follow the OS handoff decision.
+  document?.addEventListener?.('play', event => {
+    if (active && event.target?.tagName === 'VIDEO' && event.target !== active.video) {
+      if (event.target.id === 'bf-room-output') retireProjection()
+      else inline(event.target)
+    }
+  }, true)
   document?.addEventListener?.('visibilitychange', checkPresentation)
   browser.addEventListener?.('pagehide', checkPresentation)
   browser.addEventListener?.('pageshow', checkPresentation)
@@ -183,6 +235,7 @@ export function controls(browser, localQuality) {
     dock(true)
     document?.body?.removeAttribute('data-player-docked')
     active.events.abort()
+    releaseAudioSession()
     delete video.__bluefinQuality
     delete video.__bluefinSong
     active = undefined
@@ -202,6 +255,10 @@ export function controls(browser, localQuality) {
     const owner = active = {video, events, shareable, title}
     browser.bluefinWatchVideo?.(video,events.signal)
     if (video.setAttribute) inline(video)
+    retireProjection()
+    for (const other of document?.querySelectorAll?.('video') ?? []) {
+      if (other !== video) inline(other)
+    }
     async function inspect() {
       const src = video.currentSrc
       const file = files.get(src)
@@ -214,6 +271,13 @@ export function controls(browser, localQuality) {
       } catch {} // A removed file must not break system controls.
     }
     const listen = (type, fn) => video.addEventListener(type, fn, {signal:events.signal})
+    for (const type of ['enterpictureinpicture','leavepictureinpicture','webkitpresentationmodechanged'])
+      listen(type, checkPresentation)
+    // WebKit can announce inline mode while the page is still hidden.
+    // The foreground PiP exit check clears the ticket later and emits
+    // resize on this decoder, sometimes without another mode event.
+    listen('resize', () => { if (audioOwner) syncAudioSession(video) })
+    syncAudioSession(video)
     playbackNotice(video, browser.document?.getElementById('playback-notice'), listen, events.signal)
     const sync = () => {
       if (!session) return

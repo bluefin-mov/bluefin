@@ -78,6 +78,9 @@ pub(crate) fn request_pip(video: &HtmlVideoElement, failed: impl FnOnce() + 'sta
     let ticket = now().to_string();
     let _ = video.set_attribute(PIP, &ticket);
     let _ = video.remove_attribute(DISABLE_PIP);
+    // This is an explicit PiP request. An automatic request on app
+    // switch can contend with the presentation that is already running.
+    let _ = video.remove_attribute("autopictureinpicture");
     // Remove the square room projection before asking the OS to snapshot
     // the decoder. The native surface owns its real media aspect throughout
     // PiP, including while the page is suspended in the background.
@@ -102,7 +105,18 @@ pub(crate) fn request_pip(video: &HtmlVideoElement, failed: impl FnOnce() + 'sta
     wasm_bindgen_futures::spawn_local(async move {
         delay(3000).await;
         if pending.get_attribute(PIP).as_deref() == Some(token.as_str()) {
-            inline_only(&pending);
+            // WebKit can expose the mode before delivering the entry
+            // notification, especially when the app is being suspended.
+            if mode(&pending).as_deref() == Some(FLOATING)
+                || pending.owner_document().is_some_and(|doc| {
+                    js_sys::Reflect::get(&doc, &"pictureInPictureElement".into()).ok().as_ref()
+                        == Some(pending.as_ref())
+                })
+            {
+                pip_event(&pending, "enterpictureinpicture");
+            } else {
+                inline_only(&pending);
+            }
         }
     });
     if webkit {
@@ -186,8 +200,11 @@ pub(crate) fn pip_event(video: &HtmlVideoElement, kind: &str) {
             if state.is_none() {
                 return inline_only(video);
             }
-            if video.owner_document().is_some_and(|doc| !doc.hidden())
-                && video.paused() && state.as_deref() != Some(FLOATING)
+            // A temporary pause and a fullscreen mode change can precede
+            // visibilitychange. Neither is proof that the user closed PiP.
+            if kind == "leavepictureinpicture"
+                && video.owner_document().is_some_and(|doc| !doc.hidden())
+                && video.paused() && state.as_deref() == Some("inline")
             {
                 return finish_pip(video);
             }
@@ -256,6 +273,8 @@ pub(crate) fn toggle(video: &HtmlVideoElement) {
     if video.paused() {
         Player::play(video);
     } else {
+        // A Bluefin pause is explicit even during the native transition.
+        let _ = video.remove_attribute(INTENT);
         let _ = video.pause();
     }
 }
@@ -267,6 +286,8 @@ fn begin(video: &HtmlVideoElement) {
         let _ = video.set_attribute(NATIVE, "fullscreen");
         if !video.paused() {
             let _ = video.set_attribute(INTENT, "playing");
+        } else {
+            let _ = video.remove_attribute(INTENT);
         }
     }
 }
@@ -294,8 +315,19 @@ pub(super) fn event(video: &HtmlVideoElement, kind: &str) {
             let _ = video.remove_attribute(INTENT);
             return;
         }
-        "play" if video.has_attribute(NATIVE) => {
-            let _ = video.set_attribute(INTENT, "playing");
+        "visibilitychange" if video.owner_document().is_some_and(|d| d.hidden()) => {
+            let _ = video.remove_attribute(RETURN);
+            return;
+        }
+        "play" => {
+            let _ = video.remove_attribute(RETURN);
+            if video.get_attribute(NATIVE).as_deref() == Some("fullscreen") {
+                let _ = video.set_attribute(INTENT, "playing");
+            }
+            return;
+        }
+        "pointerdown" | "keydown" | "seeked" => {
+            let _ = video.remove_attribute(RETURN);
             return;
         }
         "pause" if video.get_attribute(INTENT).as_deref() == Some("playing") => {
@@ -325,7 +357,11 @@ pub(super) fn event(video: &HtmlVideoElement, kind: &str) {
     // WebKit can pause on either side of Done or a swipe. Respect a pause
     // made earlier in the native controls. Standard fullscreen does not
     // need this repair. Consume the intent once even if both events fire.
-    let resume = kind != "fullscreenchange"
+    // A video-specific WebKit session may send fullscreenchange first.
+    // A plain standards-based fullscreen exit still needs no repair.
+    let webkit = video.get_attribute(PIP).as_deref() == Some(FROM_FULLSCREEN);
+    let resume = (kind != "fullscreenchange" || webkit)
+        && video.owner_document().is_some_and(|d| !d.hidden())
         && video.get_attribute(INTENT).is_some_and(|intent| {
             intent == "playing" || intent.parse::<f64>().is_ok_and(|at| now() - at <= 450.)
         });
@@ -350,29 +386,40 @@ pub(super) fn event(video: &HtmlVideoElement, kind: &str) {
     if !resume {
         return;
     }
-    let ticket = now().to_string();
+    let start = now();
+    let ticket = start.to_string();
     let _ = video.set_attribute(RETURN, &ticket);
     let source = video.current_src();
     let video = video.clone();
     wasm_bindgen_futures::spawn_local(async move {
-        delay(160).await;
-        if video.get_attribute(RETURN) != Some(ticket) {
-            return;
+        // A swipe can report the exit before either the automatic pause
+        // or the inline mode change. Keep one short-lived return intent
+        // through the animation. Never issue a second play request.
+        for wait in [120, 160, 180, 240, 320] {
+            delay(wait).await;
+            if video.get_attribute(RETURN).as_deref() != Some(ticket.as_str()) {
+                return;
+            }
+            if now() - start > 1200.
+                || !video.is_connected()
+                || video.current_src() != source
+                || video.ended()
+                || video.error().is_some()
+                || video.has_attribute(NATIVE)
+                || video.owner_document().is_none_or(|d| d.hidden())
+            {
+                break;
+            }
+            if video.paused()
+                && !super::television::native(&video)
+                && mode(&video).is_none_or(|state| state == "inline")
+            {
+                let _ = video.remove_attribute(RETURN);
+                Player::play(&video);
+                return;
+            }
         }
         let _ = video.remove_attribute(RETURN);
-        if video.is_connected()
-            && video.current_src() == source
-            && video.paused()
-            && !video.ended()
-            && video.error().is_none()
-            && !video.has_attribute(NATIVE)
-            && video
-                .owner_document()
-                .is_some_and(|d| !d.hidden() && !super::television::native(&video))
-            && mode(&video).is_none_or(|state| state == "inline")
-        {
-            Player::play(&video);
-        }
     });
 }
 

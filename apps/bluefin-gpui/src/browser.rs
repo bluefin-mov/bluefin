@@ -3,6 +3,20 @@ use serde_json::Value;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlVideoElement;
 
+// Only cross the Wasm boundary when entering or leaving an idle Home
+// screen. The release scheduler separately checks browser-owned activity.
+#[cfg(feature = "static-site")]
+pub(super) fn release_home(ready: bool) {
+    thread_local! {
+        static READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if READY.with(|state| state.replace(ready)) != ready
+        && let Some(root) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.document_element())
+    {
+        television::flag(&root, "data-release-home", ready);
+    }
+}
+
 const ROOMS: &str = "bluefin.gpui.rooms";
 const DIRECT: &str = "data-bluefin-direct";
 
@@ -1546,6 +1560,16 @@ impl super::Bluefin {
 // origin, including when Safari scrolls it behind the browser bars. Keep the
 // decoder and glass in that same space. A fixed layer would add scrollY twice.
 pub(super) fn place_video(video: &HtmlVideoElement, b: gpui::Bounds<gpui::Pixels>, radius: f32) {
+    // GPUI can paint a frame queued before the native presentation began.
+    // The system owns this decoder's geometry until it returns inline.
+    if matches!(
+        video.get_attribute("data-native-player").as_deref(),
+        Some("fullscreen" | "video" | "pip")
+    )
+        || television::native(video)
+    {
+        return;
+    }
     // A previously scheduled seat paint must not stretch a decoder that
     // already switched back to direct playback. Mini previews still move.
     if direct(video) && radius == 0. {

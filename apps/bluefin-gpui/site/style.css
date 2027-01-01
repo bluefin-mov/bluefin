@@ -46,15 +46,23 @@ canvas { display: block }
       overscroll-behavior: none;
       scrollbar-width: none;
     }
-    /* Landscape Safari may show both a toolbar and a row of tabs.
-       Extend the scene behind both while leaving the controls inset. */
-    @media (orientation: landscape) {
-      html:not(:fullscreen):has(#bf-room[data-tv]) {
-        --reach: max(144px, env(safe-area-inset-top));
-        overflow-y: auto;
-        background: transparent;
-      }
+    /* Give Safari scrollable artwork on both sides of the visible room
+       in either orientation. An opaque, clipped root leaves solid bands
+       behind the browser controls. The room renderer places controls
+       inside the visible region, independently of this extra artwork. */
+    html:not(:fullscreen):has(#bf-room[data-tv]) {
+      --reach: max(96px, env(safe-area-inset-top), env(safe-area-inset-bottom));
+      overflow-y: auto;
+      background: transparent;
     }
+    @media (orientation: landscape) {
+      html:not(:fullscreen):has(#bf-room[data-tv]) { --reach: max(144px, env(safe-area-inset-top)) }
+    }
+    /* The camera and sliders keep their own drag gestures. Let a vertical
+       swipe over the transport reach the page instead of a clipped layer. */
+    html:not(:fullscreen) #bf-room[data-tv] { overflow: clip; touch-action: pan-y }
+    html:not(:fullscreen) body:not([data-player-docked]):has(#bf-room[data-ready][data-tv]):not(:has(video[data-native-player]))
+      > :is(canvas, video, textarea[inputmode=none]) { pointer-events: none !important }
     html:not(:fullscreen) body { height: auto; overflow: visible }
     html:not(:fullscreen) body::before {
       content: ""; position: absolute; top: var(--reach); left: 0; right: 0; height: 1px;

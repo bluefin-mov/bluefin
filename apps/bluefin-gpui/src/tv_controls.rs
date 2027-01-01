@@ -35,7 +35,10 @@ pub(crate) fn native(v: &HtmlVideoElement) -> bool {
 
 // Track only fullscreen sessions started by this player. An already
 // fullscreen Bluefin window belongs to its user, even after TV is closed.
+// REQUEST records intent. PENDING belongs to the outstanding browser
+// promise, which can resolve after a swipe, dismissal or decoder removal.
 const REQUEST: &str = "data-tv-request";
+const PENDING: &str = "data-tv-pending";
 const FULLSCREEN_EVENTS: [&str; 4] = [
     "fullscreenchange",
     "webkitfullscreenchange",
@@ -54,12 +57,31 @@ fn current(d: &web_sys::Document) -> Option<web_sys::Element> {
 
 fn settle(value: wasm_bindgen::JsValue, video: Option<HtmlVideoElement>) {
     if let Ok(promise) = value.dyn_into::<js_sys::Promise>() {
+        if let Some(v) = &video {
+            let _ = v.set_attribute(PENDING, "");
+        }
         wasm_bindgen_futures::spawn_local(async move {
-            if wasm_bindgen_futures::JsFuture::from(promise).await.is_err()
-                && let Some(v) = video
-            {
+            let result = wasm_bindgen_futures::JsFuture::from(promise).await;
+            let Some(v) = video else { return };
+            let _ = v.remove_attribute(PENDING);
+            if result.is_err() {
                 // Retain in-page framing when fullscreen is unavailable or denied.
                 let _ = v.remove_attribute(REQUEST);
+                return;
+            }
+            let Some(d) = v.owner_document() else { return };
+            if current(&d).is_none() || current(&d) != d.document_element() {
+                let _ = v.remove_attribute(REQUEST);
+                return;
+            }
+            // fullscreenchange can arrive on either side of the promise.
+            // Only undo this player's cancelled entry, never native video
+            // or a document that was already fullscreen before the request.
+            if v.has_attribute(REQUEST) {
+                let _ = v.remove_attribute(REQUEST);
+                let _ = v.set_attribute(OWNER, "");
+            } else if !v.has_attribute(OWNER) {
+                exit_page(&d);
             }
         });
     }
@@ -91,6 +113,63 @@ fn exit_page(d: &web_sys::Document) {
     }
 }
 
+// The room is the document, never a second canvas-backed movie. Safari on
+// devices with video-only presentation can open the standalone app guide.
+pub(crate) enum RoomScreen {
+    Enter,
+    Exit,
+    Guide,
+}
+
+impl RoomScreen {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Enter => "Full screen room",
+            Self::Exit => "Exit full screen room",
+            Self::Guide => "How to hide browser bars",
+        }
+    }
+}
+
+pub(crate) fn room_screen(d: &web_sys::Document) -> Option<RoomScreen> {
+    if let Some(element) = current(d) {
+        return (Some(element) == d.document_element()).then_some(RoomScreen::Exit);
+    }
+    let window = d.default_view()?;
+    if window.match_media("(display-mode: standalone), (display-mode: fullscreen)")
+        .ok().flatten().is_some_and(|m| m.matches()) {
+        return None;
+    }
+    let root = d.document_element()?;
+    for (enabled, method) in [
+        ("fullscreenEnabled", "requestFullscreen"),
+        ("webkitFullscreenEnabled", "webkitRequestFullscreen"),
+    ] {
+        if js_sys::Reflect::get(d, &enabled.into()).ok().and_then(|v| v.as_bool()) != Some(false)
+            && js_sys::Reflect::get(&root, &method.into()).is_ok_and(|v| v.is_function())
+        {
+            return Some(RoomScreen::Enter);
+        }
+    }
+    d.get_element_by_id("install-guide").map(|_| RoomScreen::Guide)
+}
+
+pub(crate) fn toggle_room_screen(video: &HtmlVideoElement) {
+    let Some(d) = video.owner_document() else { return };
+    match room_screen(&d) {
+        Some(RoomScreen::Exit) => exit_page(&d),
+        Some(RoomScreen::Enter) => request_screen(video),
+        Some(RoomScreen::Guide) => {
+            if let Some(w) = d.default_view()
+                && let Ok(event) = web_sys::Event::new("bluefin-install")
+            {
+                let _ = w.dispatch_event(&event);
+            }
+        }
+        None => {}
+    }
+}
+
 fn request_screen(video: &HtmlVideoElement) {
     let Some(d) = video.owner_document() else {
         return;
@@ -99,6 +178,11 @@ fn request_screen(video: &HtmlVideoElement) {
         return;
     }
     let _ = video.set_attribute(REQUEST, "");
+    // A rapid reopen can adopt the original request. Issuing a second
+    // request could instead consume a new gesture or race the first one.
+    if video.has_attribute(PENDING) {
+        return;
+    }
     if let Some(result) = request_page(&d, true) {
         settle(result, Some(video.clone()));
     } else {
@@ -196,6 +280,32 @@ fn touch_activation() -> bool {
             .ok()
             .and_then(|v| v.as_bool())
             == Some(true)
+}
+
+// Keep a fullscreen room fullscreen when the movie returns. A new
+// request may already own the page before fullscreenchange is delivered.
+pub(crate) fn full_video(video: &HtmlVideoElement, enter: bool) {
+    const KEEP: &str = "data-keep-room-fullscreen";
+    if enter {
+        let keep = video.has_attribute(REQUEST)
+            || video.owner_document().is_some_and(|d| current(&d).is_some());
+        flag(video, KEEP, keep);
+        if !expanded(video) {
+            expand(video);
+        }
+    } else if video.has_attribute(KEEP) {
+        let _ = video.remove_attribute(KEEP);
+        let _ = video.remove_attribute(EXPANDED);
+    } else {
+        if video.has_attribute(REQUEST)
+            && video.owner_document().is_some_and(|d| {
+                current(&d).is_some() && current(&d) == d.document_element()
+            })
+        {
+            let _ = video.set_attribute(OWNER, "");
+        }
+        collapse(video);
+    }
 }
 
 pub(crate) fn expand(video: &HtmlVideoElement) {
@@ -703,13 +813,16 @@ impl Controls {
                     return;
                 }
                 idle.reveal(&panel, &v);
+                // Entry and exit can be queued in a single paint. Both
+                // notifications then see an empty fullscreen element.
                 let active = current(&doc);
                 if v.has_attribute(REQUEST) && active.is_some() && active == doc.document_element()
                 {
                     let _ = v.remove_attribute(REQUEST);
                     let _ = v.set_attribute(OWNER, "");
                 } else if active.is_none()
-                    && v.has_attribute(OWNER)
+                    && (v.has_attribute(OWNER)
+                        || (v.has_attribute(REQUEST) && v.has_attribute("data-full-video")))
                     && !v.has_attribute("data-native-player")
                 {
                     collapse(&v);

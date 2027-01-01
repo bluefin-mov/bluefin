@@ -653,7 +653,18 @@ fn tableOptics(i:Vertex,p:vec3f,view:vec3f,n:vec3f,finish:i32,live:vec3f,skyLigh
     let broad:vec3f=displayRay(i,p,normalize(center-p),center,size,.36);
     let spec:vec3f=displayRay(i,p,reflect(-view,n),center,size,.064);
     let gloss:f32=1.-step(.5,abs(f32(finish)-159.));
-    let display:vec3f=opticsLayer(at+2.*stepY)*mix(broad,spec,.44*gloss)*scene.effects.w*.93;
+    // The bevel in the baked TV response bends the reflected ray into
+    // the side of the slab. Use the flat face's Fresnel response on the
+    // exposed rim. Retain contact shadows, veining and object reflections.
+    var unitTV=opticsLayer(at+2.*stepY);
+    if(finish==159 && n.y>.99){
+        let radial=length((p.xz-vec2f(0.,-.765))/vec2f(.496,.2735));
+        let exposed=smoothstep(.81,.91,radial)*smoothstep(.276,.332,abs(p.x))*smoothstep(.161,.186,length(p.xz-vec2f(.268,-.757)));
+        let incidence=clamp(-normalize(ray).y,0.,1.);
+        let planar=4.*(.049+.951*pow(1.-incidence,5.));
+        unitTV=mix(unitTV,vec3f(planar),exposed);
+    }
+    let display:vec3f=unitTV*mix(broad,spec,.44*gloss)*scene.effects.w*.93;
     let fire:vec3f=opticsLayer(at+3.*stepY)*scene.wick.w*scene.wax.yzw;
     var traced:vec3f=lighting+apertureLight+display+fire;
     var contribution:f32=.79;

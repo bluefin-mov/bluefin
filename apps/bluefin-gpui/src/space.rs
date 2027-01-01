@@ -126,6 +126,7 @@ struct Scene {
     controls_changed: Cell<bool>,
     video: HtmlVideoElement,
     screen: bool,
+    full_idle_pending: Cell<bool>,
     #[cfg(feature = "static-site")]
     primary: bool,
     auto: Cell<bool>,
@@ -431,7 +432,20 @@ impl Scene {
             let _ = button.focus();
         }
     }
+    fn sync_room_screen(&self) {
+        if let Some(b) = self.button("room-screen") {
+            let label = b.owner_document().as_ref().and_then(television::room_screen)
+                .map(television::RoomScreen::label);
+            flag(&b, "hidden", label.is_none());
+            if label.is_some() && b.text_content().as_deref() != label {
+                b.set_text_content(label);
+            }
+        }
+    }
     fn tray(&self, selected: &str) {
+        if selected == "view" {
+            self.sync_room_screen();
+        }
         television::sync_room_mode(&self.root);
         if let Ok(sections) = self.root.query_selector_all("details.room-advanced[open]") {
             for index in 0..sections.length() {
@@ -847,9 +861,102 @@ impl Scene {
         self.status("");
         self.wake();
     }
+    fn full_video(&self) -> bool {
+        self.root.has_attribute("data-full-video")
+    }
+
+    fn set_full_video(self: &Rc<Self>, full: bool) {
+        if full == self.full_video() {
+            return;
+        }
+        // Keep the room, camera and real decoder mounted. The transparent
+        // canvas remains the gesture target, with the transport above it.
+        self.drag.set(None);
+        self.pinch.set(None);
+        self.tap.set(false);
+        self.tray("playback");
+        self.activity.set(motion::now());
+        flag(&self.root, "data-idle", false);
+        flag(&self.root, "data-full-video", full);
+        flag(&self.video, "data-full-video", full);
+        self.cancel_frame();
+        if full && !self.full_idle_pending.replace(true) {
+            // An invisible canvas may stop receiving frame callbacks.
+            // Keep transport timing independent of the room renderer.
+            let weak = Rc::downgrade(self);
+            wasm_bindgen_futures::spawn_local(async move {
+                loop {
+                    host::delay(500).await;
+                    let Some(s) = weak.upgrade() else { return };
+                    if s.closed.get() || !s.full_video() {
+                        s.full_idle_pending.set(false);
+                        return;
+                    }
+                    if motion::now() - s.activity.get() >= 4000.
+                        && s.drag.get().is_none()
+                        && !["data-edit", "data-party", "data-seek", "data-guide-open", "data-idle"]
+                            .iter().any(|name| s.root.has_attribute(name))
+                    {
+                        flag(&s.root, "data-idle", true);
+                    }
+                }
+            });
+        }
+        if let Some(b) = self.button("expand") {
+            let label = if full { "Exit full screen" } else { "Full screen" };
+            let _ = b.set_attribute("aria-label", label);
+            let _ = b.set_attribute("title", label);
+            let _ = b.set_attribute("aria-pressed", if full { "true" } else { "false" });
+        }
+        if full {
+            if let Some(id) = self.decoded.take() {
+                let _ = xr::call(&self.video, "cancelVideoFrameCallback", &id.into());
+            }
+            television::full_video(&self.video, true);
+        } else {
+            television::full_video(&self.video, false);
+            self.layout.set(None);
+            self.controls_changed.set(true);
+            if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
+                renderer.refresh_picture();
+            }
+        }
+        let _ = self.root.focus();
+        self.sync();
+        self.wake();
+    }
+
+    fn video_gesture(self: &Rc<Self>, kind: &str, e: &web_sys::PointerEvent) {
+        let id = e.pointer_id();
+        let (x, y) = (e.client_x() as f32, e.client_y() as f32);
+        if kind == "pointerdown" && e.button() == 0 && e.is_primary() {
+            let _ = self.canvas.set_pointer_capture(id);
+            self.drag.set(Some((id, x, y, self.look.get())));
+        } else if let Some((finger, start_x, start_y, _)) = self.drag.get()
+            && id == finger && matches!(kind, "pointerup" | "pointercancel" | "lostpointercapture")
+        {
+            self.drag.set(None);
+            if kind != "pointerup" {
+                return;
+            }
+            let (dx, dy) = ((x - start_x).abs(), y - start_y);
+            if dy >= (self.canvas.client_height() as f32 * 0.12).clamp(50., 100.) && dy > dx {
+                self.set_full_video(false);
+            } else if dx < 12. && dy.abs() < 12. {
+                self.activity.set(motion::now());
+                self.tray("playback");
+                flag(&self.root, "data-idle", !self.root.has_attribute("data-idle"));
+                self.wake();
+            }
+        }
+    }
+
     fn redraw(self: &Rc<Self>, at: f64, frame: JsValue) {
         self.frame.set(None);
         if self.closed.get() || (self.screen && self.video.has_attribute("data-native-player")) {
+            return;
+        }
+        if self.full_video() {
             return;
         }
         let elapsed = (at - self.last.replace(at)).clamp(0., 90.) as f32;
@@ -1215,6 +1322,27 @@ impl Scene {
         if self.closed.get() {
             return;
         }
+        if self.full_video() {
+            if kind.ends_with("fullscreenchange") && !television::expanded(&self.video) {
+                self.set_full_video(false);
+                return;
+            }
+            if let Some(e) = event.dyn_ref::<web_sys::KeyboardEvent>()
+                && e.key() == "Escape"
+            {
+                event.prevent_default();
+                event.stop_propagation();
+                self.set_full_video(false);
+                return;
+            }
+            if event.target().is_some_and(|t| t.is_instance_of::<HtmlCanvasElement>()) {
+                if let Some(e) = event.dyn_ref::<web_sys::PointerEvent>() {
+                    self.video_gesture(&kind, e);
+                }
+                event.stop_propagation();
+                return;
+            }
+        }
         if kind == "guidechange" {
             if self.root.has_attribute("data-retired") {
                 self.activity.set(motion::now());
@@ -1241,6 +1369,7 @@ impl Scene {
                     .is_some_and(|t| t.is_instance_of::<HtmlVideoElement>())
             {
                 if kind.ends_with("fullscreenchange") {
+                    self.sync_room_screen();
                     if !self.video.has_attribute("data-native-player") {
                         self.activity.set(motion::now());
                         flag(&self.root, "data-idle", false);
@@ -1670,6 +1799,10 @@ impl Scene {
                     }
                 }
                 "airplay" => television::airplay(&self.video, &self.root),
+                "room-screen" => {
+                    self.return_to_playback();
+                    television::toggle_room_screen(&self.video);
+                }
                 key if key.starts_with("room-") && !self.follower() => {
                     if let Ok(index) = key[5..].parse::<usize>()
                         && catalog::order(self.screen).contains(&index)
@@ -1726,7 +1859,12 @@ impl Scene {
                     }
                 }
                 "cc" => television::captions(&self.video),
-                "pip" => television::pip(&self.video, &self.root),
+                "pip" => {
+                    television::pip(&self.video, &self.root);
+                    if self.video.has_attribute("data-native-player") {
+                        self.set_full_video(false);
+                    }
+                }
                 "rewind" | "forward" if !self.follower() && self.video.duration().is_finite() => {
                     self.video.set_current_time(
                         (self.video.current_time() + television::jump_seconds(&self.root, k))
@@ -1738,9 +1876,13 @@ impl Scene {
                     flag(&self.root, "data-idle", false);
                     self.activity.set(motion::now());
                 }
-                // The decoded movie owns fullscreen. Capturing the portrait room
-                // canvas would give WebKit a second, silent, background-frozen video.
-                "expand" | "native" if self.screen && !self.follower() => {
+                // Full screen keeps Bluefin controls. Device player and
+                // a direct tap on the 3D TV use the native controls.
+                "expand" if self.screen && (!self.follower() || self.full_video()) => {
+                    self.set_full_video(!self.full_video());
+                }
+                "native" if self.screen && !self.follower() => {
+                    self.set_full_video(false);
                     host::presentation::open(&self.video);
                 }
                 "play" if self.remote.browse.get() || self.remote.off.get() => {
@@ -1922,6 +2064,7 @@ impl Gallery {
             layout: Cell::new(None),
             controls_changed: Cell::new(true),
             video: media.clone(),
+            full_idle_pending: Cell::new(false),
             screen,
             #[cfg(feature = "static-site")]
             primary,
@@ -2182,6 +2325,10 @@ impl Drop for Gallery {
     fn drop(&mut self) {
         let s = &self.scene;
         s.closed.set(true);
+        if s.full_video() {
+            flag(&s.video, "data-full-video", false);
+            television::full_video(&s.video, false);
+        }
         host::presentation::back_to_room(&s.video);
         party::leave(s);
         if let Some(session) = s.xr.borrow_mut().take() {

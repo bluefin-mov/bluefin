@@ -6,23 +6,57 @@ export function installRelease(resources, reload, canReload) {
   const update = document.querySelector('#update')
   // Room decoders can transfer/detach the buffer. Cache a private copy.
   const rooms = new Map()
-  let roomBytes = 0, checkedAt = -Infinity
-  let check, offered = false
+  let roomBytes = 0
+  let check, checkedAt = -Infinity, offered, deferred, updating = false
+  let hiddenAt, resumeUntil = 0, interaction = 0
+  const retryKey = 'bluefin.release.attempt'
+  const request = cache => ({mode:'same-origin', credentials:'omit', redirect:'error', cache,
+    ...(globalThis.AbortSignal?.timeout ? {signal:AbortSignal.timeout(10000)} : {})})
+  const idle = resumed =>
+    !document.pictureInPictureElement && !document.fullscreenElement &&
+    !document.webkitFullscreenElement && !document.querySelector(
+      'dialog[open], #bf-room, #bf-remote, [data-native-player], [data-player-docked], input:focus, textarea:focus, [contenteditable=true]:focus'
+    ) && !Array.from(document.querySelectorAll('audio,video')).some(m => !m.paused && !m.ended) &&
+    canReload(resumed)
+  const ready = () => !document.hidden && navigator.onLine !== false && idle(Date.now() < resumeUntil)
+
+  // Never carry credentials, a link, or an unlocked key across the reload.
+  // During propagation the manifest and the entry page can reach different
+  // edges. Keep running this build until the entry page points at the new one.
+  async function apply(next) {
+    if (updating || document.hidden || offered !== next) return
+    if (deferred !== next) update.hidden = false
+    if (!ready()) return
+    const before = interaction
+    const shell = await fetch('/', request('reload'))
+    if (!shell.ok || !(await shell.text()).includes('src="/assets/' + next + '/boot.js"')) return
+    if (updating || before !== interaction || next !== offered || !ready()) return
+    try {
+      const last = Number(sessionStorage.getItem(retryKey))
+      if (last && Math.abs(Date.now() - last) < 120000) return
+      sessionStorage.setItem(retryKey, String(Date.now()))
+    } catch { return }
+    updating = true
+    reload()
+  }
 
   function latest() {
-    if (!check) check = fetch('/manifest.webmanifest', {
-      mode:'same-origin', credentials:'omit', cache:'no-cache', redirect:'error'
-    }).then(async r => {
-      if (!r.ok) return
-      const release = (await r.json()).bluefin
-      if (!release || !/^[a-f0-9]{24}$/.test(release.id) || release.id === id) return
-      if (!offered) {
-        offered = true
-        if (canReload() && !document.hidden) reload()
-        else update.hidden = false
-      }
-      return release
-    }).finally(() => { check = undefined })
+    if (!check) {
+      checkedAt = Date.now()
+      check = fetch('/manifest.webmanifest', request('no-store')).then(async r => {
+        if (!r.ok) return
+        const release = (await r.json()).bluefin
+        if (typeof release?.id !== 'string' || !/^[a-f0-9]{24}$/.test(release.id)) return
+        if (release.id === id) {
+          offered = deferred = undefined
+          update.hidden = true
+          return
+        }
+        offered = release.id
+        void apply(offered).catch(() => {})
+        return release
+      }).finally(() => { check = undefined })
+    }
     return check
   }
 
@@ -120,13 +154,37 @@ export function installRelease(resources, reload, canReload) {
     }))
     return pending.get(name).then(bytes => bytes.slice(0))
   }
-  update.querySelector('button').addEventListener('click',reload)
-  update.querySelector('button:last-child').addEventListener('click',() => { update.hidden = true })
-  const refresh = () => {
-    if (document.hidden || offered || performance.now() - checkedAt < 300000) return
-    checkedAt = performance.now()
-    void latest().catch(() => {})
+  update.querySelector('button').addEventListener('click', () => {
+    if (!updating) { updating = true; reload() }
+  })
+  update.querySelector('button:last-child').addEventListener('click', () => {
+    deferred = offered
+    update.hidden = true
+  })
+  const active = () => { interaction++; resumeUntil = 0 }
+  for (const event of ['pointerdown','keydown','wheel','touchstart']) {
+    document.addEventListener(event, active, {capture:true, passive:true})
   }
-  document.addEventListener('visibilitychange',refresh)
+  function refresh() {
+    if (document.hidden || navigator.onLine === false || updating) return
+    // Coalesce online and visibility events. A pending offer must
+    // still be reconsidered if the profile became safe between two checks.
+    if (Date.now() - checkedAt < 20000) {
+      if (offered && !check) void apply(offered).catch(() => {})
+      return
+    }
+    void latest().catch(() => { checkedAt = -Infinity })
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      hiddenAt = idle(true) ? Date.now() : undefined
+      resumeUntil = 0
+      return
+    }
+    if (hiddenAt !== undefined && Date.now() - hiddenAt >= 60000) resumeUntil = Date.now() + 5000
+    hiddenAt = undefined
+    refresh()
+  })
+  window.addEventListener('online',refresh)
   setInterval(refresh, 5 * 60 * 1000)
 }

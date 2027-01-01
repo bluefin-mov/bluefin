@@ -9,6 +9,14 @@ body > video[data-native-player=pip]:not([hidden]) {
  border-radius:0!important;background:transparent!important;pointer-events:none!important;
  z-index:34!important;transition:none!important
 }
+/* WebKit may suspend an occluded inline layer when the tab loses focus.
+   During the native handoff leave the movie on top of the room surface.
+   The OS supplies its PiP placeholder and the original room stays mounted. */
+@supports (-webkit-touch-callout:none) {
+ body:has(> video[data-native-player=pip][data-bluefin-pip]:not([hidden])) #bf-room canvas {
+   opacity:0!important;transition:none!important
+ }
+}
 :is(#bf-tv,#bf-room) {--bf-player-brand:#8088a5;--bf-player-selection:rgba(128,136,165,.43);--bf-player-edge:rgba(167,175,206,.52);--bf-player-glass:rgba(4,8,16,.63);--bf-glass-filter:blur(16px) saturate(.90);color-scheme:dark;font:600 13px/1.15 Inter,system-ui,sans-serif;color:#f5f6fa;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
 :is(#bf-tv,#bf-room) button {all:unset;box-sizing:border-box;display:flex;align-items:center;justify-content:center;cursor:pointer;pointer-events:auto;touch-action:manipulation;text-align:center}
 :is(#bf-tv,#bf-room) button:focus-visible {outline:none;box-shadow:inset 0 0 0 1px var(--bf-player-edge)}

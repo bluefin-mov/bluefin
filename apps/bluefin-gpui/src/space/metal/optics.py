@@ -214,7 +214,13 @@ for tag in (151,152,153,154,155,156,157,159,160,161,162,164,168):
     mesh=item.data
     mesh.polygons.foreach_set('use_smooth',np.full(len(mesh.polygons),True))
     mesh.validate()
-    if tag not in (159,160,161,162,164,168):
+    if tag == 159:
+        # Split the horizontal stone from the curved side, even when
+        # welding merges their vertices. The bevel supplies edge normals.
+        for poly in mesh.polygons:
+            if abs(poly.normal.y) > .99:
+                poly.use_smooth = False
+    elif tag not in (160,161,162,164,168):
         mesh.normals_split_custom_set_from_vertices(v[first,3:6].tolist())
     if tag in (155,156,157):
         item.cycles.is_caustics_caster=True

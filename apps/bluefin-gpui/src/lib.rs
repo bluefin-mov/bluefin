@@ -3974,6 +3974,13 @@ impl Render for Bluefin {
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         self.hand_off_home();
         self.music_tick(w, cx);
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        host::release_home(
+            self.shelf == Shelf::Home && self.player.is_none() && self.playing.is_none()
+                && self.detail.is_none() && self.parent.is_none() && self.reader.is_none()
+                && !self.editing_menu && !self.searching && !self.all_titles
+                && !self.games.active() && !self.music_import.busy() && !self.is_recording(),
+        );
         #[cfg(target_family = "wasm")]
         {
             if self.player.is_some() || self.reader.is_some() || self.games.active() {

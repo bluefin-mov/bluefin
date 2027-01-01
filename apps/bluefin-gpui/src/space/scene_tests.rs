@@ -1995,3 +1995,32 @@ fn renewed_queue_pressure_after_refinement_holds_the_lower_extent() {
     assert_eq!(draw(&mut budget, 9700.), low);
     assert_eq!(draw(&mut budget, 10100.), size);
 }
+
+#[test]
+fn repeated_short_gpu_stalls_are_distinct_from_fast_queue_polling() {
+    let mut budget = camera::FrameBudget::default();
+    let size = [1170, 2532];
+    let draw = |b: &mut camera::FrameBudget, t| b.extent(t, size, [0.; 3], [0.; 2], 1., true);
+    draw(&mut budget, 0.);
+    for ms in 500..520 {
+        budget.saturated(ms as f64);
+    }
+    assert_eq!(draw(&mut budget, 522.), size);
+    for time in [900., 940., 980.] {
+        budget.saturated(time);
+        assert_eq!(draw(&mut budget, time + 8.), size);
+    }
+    budget.saturated(1020.);
+    let eased = draw(&mut budget, 1028.);
+    assert!(eased[0] < size[0]);
+    // Continued short stalls prevent the seated view from repeatedly
+    // allocating a surface that just failed to keep up.
+    for ms in (1060..6200).step_by(40) {
+        budget.saturated(ms as f64);
+        draw(&mut budget, ms as f64 + 8.);
+    }
+    let floor = draw(&mut budget, 6400.);
+    assert!(floor[0] < eased[0]);
+    assert_eq!(draw(&mut budget, 10200.), floor);
+    assert!(draw(&mut budget, 10800.)[0] > floor[0]);
+}

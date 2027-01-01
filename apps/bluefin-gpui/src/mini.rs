@@ -161,6 +161,17 @@ impl Bluefin {
                     gpui::canvas(
                         |_, _, _| (),
                         move |bounds, _, _, _| {
+                            // A queued mini paint may run after an explicit PiP
+                            // request. Keep the decoder and preview cache untouched
+                            // until inline playback owns the surface again.
+                            if matches!(
+                                video.get_attribute("data-native-player").as_deref(),
+                                Some("fullscreen" | "video" | "pip")
+                            )
+                                || host::television::native(&video)
+                            {
+                                return;
+                            }
                             let mut preview = bounds;
                             preview.origin += drag;
                             // The library moves under this fixed decoder. Avoid

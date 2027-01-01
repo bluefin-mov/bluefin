@@ -443,6 +443,8 @@ pub struct FrameBudget {
     last_pressure: f64,
     last_saturation: f64,
     waiting_since: Option<f64>,
+    pressure_window: f64,
+    blocked_frames: u8,
     pub moving: bool,
 }
 
@@ -450,8 +452,19 @@ impl FrameBudget {
     // A slow GPU can fall behind even before the first touch. Observe
     // real queue pressure here, not the frame rate of the source movie.
     pub fn saturated(&mut self, now: f64) {
+        // Short stalls on separate draws can lose every other refresh
+        // without ever filling the queue for 48 consecutive milliseconds.
+        // Count each blocked draw once, independent of the polling rate.
+        if now - self.pressure_window >= 250. {
+            self.pressure_window = now;
+            self.blocked_frames = 0;
+        }
+        if self.waiting_since.is_none() {
+            self.blocked_frames += 1;
+        }
         let since = *self.waiting_since.get_or_insert(now);
-        if now - since >= 48. {
+        if now - since >= 48. || self.blocked_frames >= 4 {
+            self.blocked_frames = 0;
             self.last_saturation = now;
             if now - self.last_pressure >= 300. {
                 self.tier = (self.tier + 1).min(3);
@@ -498,7 +511,7 @@ impl FrameBudget {
                     } else if average < 17.5
                         && self.tier > 0
                         && period >= 900.
-                        && now - self.last_pressure > 4500.
+                        && now - self.last_pressure.max(self.last_saturation) > 4500.
                     {
                         self.tier -= 1;
                     }

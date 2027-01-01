@@ -312,7 +312,15 @@ async function lock() {
   location.reload()
 }
 
-installRelease(ROOM_HASHES, lock, () => !vault && !backup && !signedSession && !invitation && !button.disabled)
+installRelease(ROOM_HASHES, lock, resumed => {
+  if (closing || backup || signedSession || invitation || location.hash || location.search) return false
+  if (!vault) return !button.disabled && !globalThis.bluefinOpenGames && !globalThis.bluefinOpenRemote &&
+    profileState() !== 'pending'
+  return resumed && !vault.temporary && !gate.isConnected &&
+    document.documentElement.hasAttribute('data-release-home') &&
+    !document.querySelector('#media-status').textContent &&
+    !globalThis.bluefinAppleMusicSource.snapshot().playing
+})
 restart.addEventListener('click', lock)
 window.addEventListener('bluefin-lock', lock)
 window.addEventListener('storage', event => {

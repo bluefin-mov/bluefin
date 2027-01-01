@@ -152,11 +152,13 @@ interrupted transfer needs separate block requests.
 Run `node tests/atomic-update.mjs <previous-site> <new-site>`
 to check the upgrade, warm reload, and damaged patch fallback.
 
-Publish the index, manifest and versioned assets together. The app checks
-for a release when it becomes visible and every five minutes while open.
-At the idle sign-in screen it refreshes automatically. An unlocked session
-can choose **Update Bluefin** or **Later** without interrupting playback.
-The next launch uses the current release.
+Publish the index, manifest and versioned assets together. The app checks on
+return, reconnect and every five minutes while visible. It verifies the new
+entry page before reloading. An idle sign-in screen refreshes automatically.
+An idle saved profile on Home can also refresh after a minute away. This
+locks the profile and may require another passkey check. Playback, temporary
+sessions, enrollment and unfinished work keep their current build. **Later**
+hides the prompt for this build until the next safe update.
 
 ## Rust and browser boundaries
 
@@ -411,18 +413,14 @@ size while the usable control area follows viewport and safe-area changes.
 The Home artwork can extend behind the status area. The header and tabs
 stay inside it. Installed web apps use the standalone viewport.
 
-Video rooms extend behind Safari’s floating bars. The controls stay
-inside the visible area. Starting video by touch also requests browser
-fullscreen when the browser permits it. Tap the TV in the room or choose
-**Full screen** beside **Picture in Picture** to open the original video
-with the device's playback controls. Dismiss fullscreen to return to the
-same room. **View → Fill with TV** changes the framing inside the room.
-The video stays on the original decoder in all three views.
+Use **View → Full screen room** to keep the room interactive on browsers
+that support document fullscreen. Tap the TV to open the movie in the
+device player, or use **Full screen** beside PiP for Bluefin controls.
+**View → Fill with TV** changes the camera framing.
 
-On browsers that expose the Fullscreen API, choose **Full screen** in
-**More**. This action includes native video and dialogs in the same
-document. In iPhone Safari, use **Share → Add to Home Screen** and enable
-**Open as Web App** to launch without Safari’s toolbar.
+On iPhones with video-only fullscreen, **View → How to hide browser bars**
+shows how to use Safari’s **Share → Add to Home Screen → Open as Web App**.
+The original movie owns Picture in Picture. The room has no auxiliary video.
 
 ## Opening a profile
 

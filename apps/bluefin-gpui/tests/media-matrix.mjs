@@ -389,36 +389,40 @@ async function exercise(page, name, shot) {
         await page.waitForFunction(() => !document.querySelector('video[src]')?.paused)
         assert(await button('expand').evaluate(e=>e.nextElementSibling?.dataset.key==='pip'))
         assert.equal(await button('expand').getAttribute('aria-label'),'Full screen')
+        await control('expand')
+        await page.waitForFunction(() => document.querySelector('video[data-tv-expanded]'))
+        assert.equal(await button('expand').getAttribute('aria-pressed'), 'true')
+        assert.equal(await button('expand').getAttribute('aria-label'), 'Exit full screen')
         for (const [action, value] of [['lines','false'],['curve',String(composited)]]) {
           assert.equal(await button(action).getAttribute('aria-pressed'), value)
         }
-        // Exercise the iPhone video-only path with a real source. A canvas
-        // capture would have the aspect of the phone and stop in the background.
-        await page.evaluate(() => {
-          Object.defineProperty(document, 'fullscreenEnabled', {configurable:true,value:false})
-          Object.defineProperty(document, 'webkitFullscreenEnabled', {configurable:true,value:false})
-          Object.defineProperty(HTMLVideoElement.prototype, 'webkitEnterFullscreen', {
-            configurable:true, value() {
-              this.dispatchEvent(new Event('webkitbeginfullscreen'))
-              this.dataset.entered = ''
-            }
-          })
-        })
+        assert.notEqual(await page.evaluate(() => document.fullscreenElement?.tagName), 'VIDEO')
+        await shot('expanded')
         await control('expand')
-        await page.waitForFunction(v=>v.hasAttribute('data-entered'),decoder)
-        assert.equal(await page.locator('#bf-room-output').count(),0)
-        assert(await decoder.evaluate((v,src)=>v.currentSrc===src && !v.srcObject && !v.paused,before[1]))
-        await decoder.evaluate(v=>{
-          delete v.dataset.entered
-          v.dispatchEvent(new Event('webkitendfullscreen'))
-        })
-        await page.waitForFunction(v=>!v.hasAttribute('data-native-player') && !v.paused,decoder)
+        await page.waitForFunction(() => !document.fullscreenElement && !document.querySelector('video[data-tv-expanded]'))
+        assert.equal(await button('expand').getAttribute('aria-pressed'), 'false')
         assert(await decoder.evaluate((m,src) => m.currentSrc === src && !m.paused, before[1]))
-        await page.evaluate(() => {
-          delete document.fullscreenEnabled
-          delete document.webkitFullscreenEnabled
-          delete HTMLVideoElement.prototype.webkitEnterFullscreen
-        })
+        await page.waitForTimeout(500)
+        if (!composited) {
+          // A denied document request still presents the same decoder
+          // in the viewport, without falling back to a canvas capture.
+          await page.evaluate(() => {
+            Object.defineProperty(document.documentElement, 'requestFullscreen', {
+              configurable:true, value:() => Promise.reject(new Error('Declined'))
+            })
+          })
+          try {
+            await control('expand')
+            assert(await decoder.evaluate((v,src) => v.currentSrc === src && !v.srcObject &&
+              v.hasAttribute('data-full-video') && !v.controls && !v.paused, before[1]))
+            assert.equal(await page.locator('#bf-room-output').count(), 0)
+            await page.keyboard.press('Escape')
+            await page.waitForFunction(() => !document.querySelector('#bf-room[data-full-video]'))
+            assert(await decoder.evaluate((v,src) => v.currentSrc === src && !v.paused, before[1]))
+          } finally {
+            await page.evaluate(() => { delete document.documentElement.requestFullscreen })
+          }
+        }
       }
       // Exercise the extended canvas used behind mobile browser chrome.
       // A fixed video would drift down by exactly the document scroll.
