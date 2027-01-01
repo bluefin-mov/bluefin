@@ -57,6 +57,131 @@ impl History {
     }
 }
 
+/// Explicit replacement after local verification. The prior pin must come from
+/// independent current custody. Never take it from a recovery file or replica.
+/// On retry, pending must be the exact encrypted bytes retained by stage.
+pub struct OfflineRestore<'a> {
+    pub prior: Checkpoint,
+    pub history: History,
+    pub kit: &'a Recovery,
+    pub pending: Option<&'a [u8]>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplacementIntent {
+    prior: Checkpoint,
+    member: Id,
+    change: Change,
+}
+
+impl Drop for ReplacementIntent {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.member.zeroize();
+    }
+}
+
+impl OfflineRestore<'_> {
+    /// Stage must durably compare-and-swap the independently held prior to the
+    /// exact pending target and bytes, accepting only an identical retry.
+    /// Publish must commit that staged target with its signed public history.
+    /// Neither callback may expose the pending bytes to peers. Keep the new
+    /// wrapping key and installation available until reconciliation succeeds.
+    pub fn commit(
+        mut self,
+        path: &Path,
+        key: VaultKey,
+        installation: &DeviceIdentity,
+        stage: impl FnOnce(Checkpoint, Checkpoint, &[u8]) -> Result<()>,
+        publish: impl FnOnce(Checkpoint, &[u8]) -> Result<()>,
+    ) -> Result<Checkpoint> {
+        use super::personal_bootstrap::{private, regular, sync_parent};
+        private(path, "membership.redb")?;
+        for name in ["pending-personal.sealed", "pending-bootstrap.sealed"] {
+            require(matches!(path.with_file_name(name).symlink_metadata(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound))?;
+        }
+        let existing = match path.symlink_metadata() {
+            Ok(_) => {
+                require(self.pending.is_some())?;
+                regular(path)?;
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Err(Error::CredentialStore),
+        };
+        require(
+            self.prior.sequence < LIMIT
+                && installation.export_seed().as_ref() != key.for_storage().as_slice(),
+        )?;
+        let account = self.history.verify(self.prior)?;
+        let root = Root::recover(self.prior.account, &self.kit.archive, &self.kit.credential)?;
+        require(root.public()? == account.root)?;
+        let (intent, sealed) = if let Some(bytes) = self.pending {
+            require(bytes.len() <= 128 * 1024)?;
+            let clear = key.open(Record::MemberSecret, bytes)?;
+            let intent: ReplacementIntent =
+                serde_json::from_slice(&clear).map_err(|_| Error::Authentication)?;
+            require(intent.prior == self.prior)?;
+            (intent, bytes.to_vec())
+        } else {
+            let member = DeviceIdentity::generate()?;
+            let request =
+                Request::prepare(self.prior.head, &member, installation, Role::Administrator)?;
+            let intent = ReplacementIntent {
+                prior: self.prior,
+                member: *member.export_seed(),
+                change: root.approve(&account, Action::Recover(Box::new(request)))?,
+            };
+            let clear =
+                Zeroizing::new(serde_json::to_vec(&intent).map_err(|_| Error::InvalidFields)?);
+            let sealed = key.seal(Record::MemberSecret, &clear)?;
+            (intent, sealed)
+        };
+        drop(root);
+        let member = DeviceIdentity::from_seed(intent.member)?;
+        let Action::Recover(request) = &intent.change.action else {
+            return Err(Error::Authentication);
+        };
+        require(
+            intent.change.signer == self.prior.account
+                && request.device == PublicKey::of(&member)?
+                && request.installation == PublicKey::of(installation)?,
+        )?;
+        let target = Checkpoint {
+            account: self.prior.account,
+            head: account.verify_change(&intent.change)?,
+            sequence: self.prior.sequence + 1,
+        };
+        self.history.changes.push(intent.change.clone());
+        let public = serde_json::to_vec(&self.history).map_err(|_| Error::InvalidFields)?;
+        require(public.len() <= 8 * 1024 * 1024)?;
+        require(sealed.len() <= 128 * 1024)?;
+        stage(self.prior, target, &sealed)?;
+        if !existing {
+            let copy = VaultKey::from_bytes(Zeroizing::new(*key.for_storage()))?;
+            drop(Ledger::join(
+                path,
+                copy,
+                member,
+                installation,
+                target,
+                self.history.root,
+                self.history.changes.into_iter().map(Ok),
+            )?);
+        }
+        let ledger = Ledger::open(path, key, target, installation)?;
+        require(
+            ledger.device_id()? == request.device.id()
+                && ledger.account().active_role(&request.device.id()) == Some(Role::Administrator),
+        )?;
+        sync_parent(path)?;
+        publish(target, &public)?;
+        Ok(target)
+    }
+}
+
 pub struct Ledger {
     db: Database,
     key: VaultKey,

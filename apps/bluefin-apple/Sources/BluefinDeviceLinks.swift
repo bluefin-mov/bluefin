@@ -77,11 +77,27 @@ struct BluefinStorageBackup: Codable, Sendable {
 
     private typealias PendingClaim = BluefinDeviceClaim
 
+    // Only a freshly issued invitation gets a budget. Missing (legacy),
+    // interrupted or consumed records remain usable by QR and private link.
+    struct NumericOffer: Codable, Equatable {
+        let handle: String
+        var attempts: Int = 0
+        var available: Bool { (0..<5).contains(attempts) }
+
+        func applying(attempt: Int, consume: Bool, approved: Bool) throws -> NumericOffer? {
+            guard (1...5).contains(attempt),
+                  (consume ? (approved && attempt == attempts) : (available && attempt == attempts + 1))
+            else { throw CancellationError() }
+            return consume ? nil : NumericOffer(handle: handle, attempts: attempt)
+        }
+    }
+
     private struct Profile: Codable {
         let seed: String
         var peers: [BluefinDevicePeer]
         var issueRequestId: String? = nil
         var issuerState: MeshJSON? = nil
+        var numericOffer: NumericOffer? = nil
         var savedIssuePeer: BluefinDevicePeer? = nil
         var receiptsOnly: Bool? = nil
         var pendingClaim: PendingClaim? = nil
@@ -476,13 +492,14 @@ struct BluefinStorageBackup: Codable, Sendable {
             current.savedIssuePeer = nil
             current.receiptsOnly = nil
             current.issuerState = prepared
+            current.numericOffer = nil
             try BluefinLibraryLinks.shared.beginPairing(request, scopes: consent)
             do { try writeProfile(current) }
             catch { try? BluefinLibraryLinks.shared.cancelPairing(request); throw error }
             let status: Status = try await RustBridge.call(prepared == nil ? "meshDeviceLinkIssue" : "meshDeviceLinkStatus",
                 fields: ["deviceSeed": current.seed, "requestId": request, "lifetimeSeconds": lifetime,
                          "issuerState": prepared?.foundation ?? NSNull()])
-            try await updateIssue(status, requestId: request, seed: current.seed)
+            try await updateIssue(status, requestId: request, seed: current.seed, fresh: true)
             if profile?.issueRequestId == request { startObserving(request, seed: current.seed) }
         } catch is CancellationError {} catch {
             problem = error.localizedDescription
@@ -523,6 +540,11 @@ struct BluefinStorageBackup: Codable, Sendable {
 
     private struct MatchStatus: Decodable, Sendable {
         let state: String
+        struct Change: Decodable, Sendable {
+            let attempt: Int
+            let consume: Bool
+        }
+        let saveMatch: Change?
         let locator: String?
         let comparison: String?
         let code: String?
@@ -588,13 +610,25 @@ struct BluefinStorageBackup: Codable, Sendable {
         var fields: [String: Any] = credentials
         fields["handle"] = handle
         fields["code"] = code
+        if let handle {
+            guard let issuer = current.issueRequestId, restoredIssuerRequest == issuer,
+                  let budget = current.numericOffer, budget.handle == handle, budget.available,
+                  current.issuerState != nil, current.savedIssuePeer == nil, current.receiptsOnly != true,
+                  let issued = invitation, issued.handle == handle, issued.expiration > .now else {
+                throw claimFailure("unavailable")
+            }
+            fields["issuerRequestId"] = issuer
+            fields["numericAttempts"] = budget.attempts
+        }
+        var delivered = false
         var approved = false
         var reply: MatchStatus = try await RustBridge.call("meshDeviceLinkMatchStart", fields: fields)
         while true {
             try Task.checkCancellation()
             guard matchRequest == request, profile?.seed == current.seed else { throw CancellationError() }
             if let handle {
-                guard invitation?.handle == handle else { throw CancellationError() }
+                guard let issued = invitation, issued.handle == handle, issued.expiration > .now,
+                      profile?.issueRequestId == current.issueRequestId else { throw CancellationError() }
                 if let value = reply.locator {
                     guard BluefinShortCode.publicLocator(value) == value else {
                         throw BluefinError.message("Invalid device code.")
@@ -602,8 +636,23 @@ struct BluefinStorageBackup: Codable, Sendable {
                     locator = (handle, value)
                 }
             }
+            if let change = reply.saveMatch {
+                guard reply.state == "waiting", reply.comparison == nil, let handle,
+                      var latest = profile, latest.savedIssuePeer == nil, latest.receiptsOnly != true,
+                      let budget = latest.numericOffer, budget.handle == handle else { throw CancellationError() }
+                latest.numericOffer = try budget.applying(attempt: change.attempt, consume: change.consume,
+                                                          approved: approved)
+                try writeProfile(latest, changingOffer: true)
+                delivered = change.consume
+                if delivered { locator = nil } else { approved = false }
+                try Task.checkCancellation()
+                fields = credentials
+                fields["savedMatch"] = ["attempt": change.attempt, "consume": change.consume] as [String: Any]
+                reply = try await RustBridge.call("meshDeviceLinkMatchPoll", fields: fields)
+                continue
+            }
             if reply.state == "matched" {
-                guard approved, reply.comparison == nil else {
+                guard approved, reply.comparison == nil, handle == nil || delivered else {
                     throw BluefinError.message("Compare both screens before linking.")
                 }
                 return reply.code
@@ -1199,7 +1248,7 @@ struct BluefinStorageBackup: Codable, Sendable {
         if let current = profile { activateServices(current) }
     }
 
-    private func updateIssue(_ reply: Status, requestId: String, seed: String) async throws {
+    private func updateIssue(_ reply: Status, requestId: String, seed: String, fresh: Bool = false) async throws {
         let status = try await durableIssuer(reply, requestId: requestId, seed: seed)
         guard profile?.issueRequestId == requestId else { return }
         let fields: [String: Any] = ["deviceSeed": seed, "requestId": requestId,
@@ -1208,6 +1257,11 @@ struct BluefinStorageBackup: Codable, Sendable {
         case "issued":
             guard let issued = status.invitation, issued.singleUse, issued.intent == "deviceLink",
                   issued.link == "bluefin://connect/" + issued.code else { throw claimFailure("unavailable") }
+            if fresh, issued.expiration > .now, var current = profile,
+               current.seed == seed, current.issuerState != nil, current.numericOffer == nil {
+                current.numericOffer = NumericOffer(handle: issued.handle)
+                try writeProfile(current, changingOffer: true)
+            }
             invitation = issued.expiration > .now ? issued : nil
             BluefinLibraryLinks.shared.resume()
             return
@@ -1255,7 +1309,8 @@ struct BluefinStorageBackup: Codable, Sendable {
                 current.receiptsOnly = nil
             }
             current.savedIssuePeer = nil
-            try writeProfile(current)
+            current.numericOffer = nil
+            try writeProfile(current, changingOffer: true)
         }
     }
 
@@ -1342,7 +1397,10 @@ struct BluefinStorageBackup: Codable, Sendable {
         return decoded
     }
 
-    private func writeProfile(_ current: Profile) throws {
+    private func writeProfile(_ current: Profile, changingOffer: Bool = false) throws {
+        // A suspended operation may still hold an earlier copy of the profile.
+        if !changingOffer, let latest = profile, current.issueRequestId == latest.issueRequestId,
+           current.numericOffer != latest.numericOffer { throw CancellationError() }
         try validateGroups(current)
         let clear = try JSONEncoder().encode(current)
         guard clear.count <= 256 * 1024 else { throw BluefinError.message("The saved device settings exceed this installation’s limit.") }

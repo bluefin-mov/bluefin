@@ -20,14 +20,12 @@ pub struct Pass {
     config: g::SurfaceConfiguration,
     pipelines: RoomPipelines,
     #[cfg(target_family = "wasm")]
-    materials: BrowserMaterials,
+    materials: Option<BrowserMaterials>,
     raster: native_raster::Raster,
     #[cfg(not(target_family = "wasm"))]
     room_extent: Option<[u32; 2]>,
     #[cfg(target_family = "wasm")]
     optics: lens::Optics,
-    #[cfg(target_family = "wasm")]
-    pub(super) browser_picture: bool,
     uniform: g::Buffer,
     sampler: g::Sampler,
     maps: Vec<g::TextureView>,
@@ -102,6 +100,16 @@ struct BrowserMaterials {
     shader: g::ShaderModule,
     layout: g::PipelineLayout,
     alternate: Option<RoomPipelines>,
+}
+
+// An optional prepass must not cost the entire WebGPU room. The single-pass
+// variant needs neither invariant positions nor pipeline overrides. It still
+// evaluates the live room uniform for all geometry, lighting and reflections.
+#[cfg(target_family = "wasm")]
+fn generic_room_shader() -> String {
+    include_str!("interior.wgsl")
+        .replace("@invariant ", "")
+        .replace("override PENTHOUSE:", "const PENTHOUSE:")
 }
 
 fn room_pipelines(
@@ -234,16 +242,49 @@ impl Pass {
             config.usage |= g::TextureUsages::COPY_SRC;
             config.alpha_mode = g::CompositeAlphaMode::PreMultiplied;
         }
+        #[cfg(target_family = "wasm")]
+        let optimized = {
+            let validation = d.push_error_scope(g::ErrorFilter::Validation);
+            let memory = d.push_error_scope(g::ErrorFilter::OutOfMemory);
+            let layout = native_raster::layout(d);
+            let shader = d.create_shader_module(g::ShaderModuleDescriptor {
+                label: Some("Listening room"),
+                source: g::ShaderSource::Wgsl(include_str!("interior.wgsl").into()),
+            });
+            let pipelines = room_pipelines(d, &shader, &layout, format, penthouse);
+            // Pop both scopes before yielding. GPUI also uses this device.
+            let memory = memory.pop();
+            let validation = validation.pop();
+            if memory.await.is_some() || ctx.device_lost() {
+                return None;
+            }
+            if validation.await.is_some() {
+                None
+            } else {
+                Some((layout, shader, pipelines, true))
+            }
+        };
         let validation = d.push_error_scope(g::ErrorFilter::Validation);
         let memory = d.push_error_scope(g::ErrorFilter::OutOfMemory);
+        #[cfg(target_family = "wasm")]
+        let (native_layout, shader, pipelines, specialized) = optimized.unwrap_or_else(|| {
+            let layout = native_raster::layout(d);
+            let shader = d.create_shader_module(g::ShaderModuleDescriptor {
+                label: Some("Single-pass listening room"),
+                source: g::ShaderSource::Wgsl(generic_room_shader().into()),
+            });
+            let pipelines = room_pipelines(d, &shader, &layout, format, false);
+            (layout, shader, pipelines, false)
+        });
+        #[cfg(not(target_family = "wasm"))]
         let shader = d.create_shader_module(g::ShaderModuleDescriptor {
             label: Some("Listening room"),
             source: g::ShaderSource::Wgsl(include_str!("interior.wgsl").into()),
         });
+        #[cfg(not(target_family = "wasm"))]
         let native_layout = native_raster::layout(d);
         #[cfg(not(target_family = "wasm"))]
-        let penthouse = false;
-        let pipelines = room_pipelines(d, &shader, &native_layout, format, penthouse);
+        let pipelines = room_pipelines(d, &shader, &native_layout, format, false);
         let raster = native_raster::Raster::new(d, &ctx.queue, &shader, &native_layout, format, config.format);
         let integrator = d.create_shader_module(g::ShaderModuleDescriptor {
             label: Some("Video light sources"),
@@ -355,18 +396,16 @@ impl Pass {
             config,
             pipelines,
             #[cfg(target_family = "wasm")]
-            materials: BrowserMaterials {
+            materials: specialized.then_some(BrowserMaterials {
                 shader,
                 layout: native_layout,
                 alternate: None,
-            },
+            }),
             raster,
             #[cfg(not(target_family = "wasm"))]
             room_extent: None,
             #[cfg(target_family = "wasm")]
             optics,
-            #[cfg(target_family = "wasm")]
-            browser_picture: false,
             uniform,
             sampler,
             maps,
@@ -397,7 +436,9 @@ impl Pass {
     // All pipelines use the same explicit material bind group layout.
     #[cfg(target_family = "wasm")]
     pub(super) fn select_room(&mut self, id: usize) {
-        let materials = &mut self.materials;
+        // A validated single-pass pipeline handles every room. Never retry
+        // the rejected specialization on a later synchronous room switch.
+        let Some(materials) = &mut self.materials else { return };
         let penthouse = id == 5;
         if penthouse != self.pipelines.penthouse_depth.is_some() {
             let alternate = materials.alternate.get_or_insert_with(|| {
@@ -597,12 +638,6 @@ impl Pass {
 
     pub fn busy(&self) -> bool {
         let pending = self.submitted.load(std::sync::atomic::Ordering::Relaxed);
-        // Give the browser compositor a turn between lighting updates. When
-        // the room itself draws the movie, keep both frame slots available.
-        #[cfg(target_family = "wasm")]
-        if self.browser_picture {
-            return pending != 0;
-        }
         pending >= 2
     }
     pub fn draw(
@@ -770,7 +805,7 @@ impl Pass {
         #[cfg(not(target_family = "wasm"))]
         let composite = false;
         #[cfg(target_family = "wasm")]
-        let composite = self.browser_picture || s.root.has_attribute("data-composite");
+        let composite = s.root.has_attribute("data-composite");
         values[44..48].copy_from_slice(&[
             5. + s.room_id() as f32,
             f32::from(picture && s.shutdown() < 1.),

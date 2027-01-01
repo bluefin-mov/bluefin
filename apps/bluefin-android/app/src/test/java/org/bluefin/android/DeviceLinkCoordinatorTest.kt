@@ -254,6 +254,59 @@ class DeviceLinkCoordinatorTest {
         } finally { scope.cancel() }
     }
 
+    private fun saveStep(attempt: Int, consume: Boolean = false) = JSONObject().put("state", "waiting")
+        .put("saveMatch", JSONObject().put("attempt", attempt).put("consume", consume))
+
+    @Test fun interruptedOffersShareOneDurableBudgetAndPreserveTheInvitation() = runBlocking {
+        val store = Store()
+        val port = Port()
+        coordinator(store, port).showCode()
+        var starts = 0
+        port.onMatch = { operation, fields ->
+            when (operation) {
+                "meshDeviceLinkMatchStart" -> {
+                    assertEquals(starts, fields.getInt("numericAttempts"))
+                    saveStep(++starts).put("locator", "007")
+                }
+                "meshDeviceLinkMatchPoll" -> {
+                    assertEquals(starts, fields.getJSONObject("savedMatch").getInt("attempt"))
+                    assertEquals(starts, store.profile()!!.outgoing!!.numericAttempts)
+                    error("Synthetic lost reply")
+                }
+                else -> JSONObject()
+            }
+        }
+        repeat(6) {
+            assertTrue(runCatching { coordinator(store, port).offerLocator(invite.handle, {}, { false }) }.isFailure)
+        }
+        assertEquals(5, starts)
+        assertEquals(invite, store.profile()!!.outgoing!!.invite)
+        val saved = store.profile()!!.outgoing!!.json()
+        saved.remove("numericAttempts")
+        assertNull(DeviceLinkOutgoing.parse(saved).numericAttempts)
+        saved.put("numericAttempts", "0")
+        assertNull(DeviceLinkOutgoing.parse(saved).numericAttempts)
+    }
+
+    @Test fun rejectedAttemptSaveNeverAcknowledgesTheMatcher() = runBlocking {
+        val store = Store()
+        val port = Port()
+        val state = coordinator(store, port)
+        state.showCode()
+        store.rejectAt = store.writes + 1
+        var polls = 0
+        port.onMatch = { operation, _ ->
+            when (operation) {
+                "meshDeviceLinkMatchStart" -> saveStep(1).put("locator", "007")
+                "meshDeviceLinkMatchPoll" -> { polls++; error("unexpected receipt") }
+                else -> JSONObject()
+            }
+        }
+        assertTrue(runCatching { state.offerLocator(invite.handle, {}, { false }) }.isFailure)
+        assertEquals(0, polls)
+        assertEquals(0, store.profile()!!.outgoing!!.numericAttempts)
+    }
+
     @Test fun locatorOfferAndLookupPreserveFullComparisonAndClaimOnlyThePrivateInvitation() = runBlocking {
         for (locator in listOf("000", "007", "ABC123", "ABCD1234")) {
             for (offering in listOf(true, false)) {
@@ -275,16 +328,32 @@ class DeviceLinkCoordinatorTest {
                                 assertEquals(locator, fields.get("code"))
                                 assertFalse(fields.has("handle"))
                             }
-                            JSONObject().put("state", "waiting").put("comparison", "0ABC 1234")
-                                .put("locator", if (offering) locator else null)
+                            if (offering) {
+                                assertEquals(0, fields.getInt("numericAttempts"))
+                                assertEquals(store.profile()!!.outgoing!!.requestId, fields.getString("issuerRequestId"))
+                                saveStep(1).put("locator", locator)
+                            } else JSONObject().put("state", "waiting").put("comparison", "0ABC 1234")
                         }
                         "meshDeviceLinkMatchPoll" -> {
-                            events += "poll"
                             assertEquals(request, fields.getString("requestId"))
-                            assertEquals("0ABC 1234", fields.getString("comparison"))
-                            assertTrue(fields.getBoolean("confirmed"))
                             assertTrue(port.claims.isEmpty())
-                            JSONObject().put("state", "matched").put("code", if (offering) null else invite.code)
+                            if (fields.has("savedMatch")) {
+                                val change = fields.getJSONObject("savedMatch")
+                                assertEquals(1, change.getInt("attempt"))
+                                if (change.getBoolean("consume")) {
+                                    assertNull(store.profile()!!.outgoing!!.numericAttempts)
+                                    JSONObject().put("state", "matched")
+                                } else {
+                                    assertEquals(1, store.profile()!!.outgoing!!.numericAttempts)
+                                    JSONObject().put("state", "waiting").put("comparison", "0ABC 1234")
+                                }
+                            } else {
+                                events += "poll"
+                                assertEquals("0ABC 1234", fields.getString("comparison"))
+                                assertTrue(fields.getBoolean("confirmed"))
+                                if (offering) saveStep(1, true)
+                                else JSONObject().put("state", "matched").put("code", invite.code)
+                            }
                         }
                         "meshDeviceLinkMatchStop" -> {
                             events += "stop"
@@ -305,6 +374,8 @@ class DeviceLinkCoordinatorTest {
                     state.offerLocator(invite.handle, { published = it }, review)
                     assertEquals(locator, published)
                     assertTrue(port.claims.isEmpty())
+                    assertEquals(invite, store.profile()!!.outgoing!!.invite)
+                    assertTrue(runCatching { coordinator(store, port).offerLocator(invite.handle, {}, review) }.isFailure)
                 } else {
                     val view = state.receiveManualCode(displayDeviceLocator(locator), review, legacyPeer = locator.length == 8)
                     assertEquals(listOf(peer), view.peers)

@@ -6,6 +6,25 @@ import XCTest
 #endif
 
 @MainActor final class BluefinLibraryLinkTests: XCTestCase {
+    func testNumericOfferSurvivesRestartAndCannotDeliverTwice() throws {
+        typealias Offer = BluefinDeviceLinks.NumericOffer
+        var offer = Offer(handle: "original")
+        XCTAssertThrowsError(try offer.applying(attempt: 1, consume: true, approved: true))
+        for attempt in 1...5 {
+            XCTAssertTrue(offer.available)
+            offer = try XCTUnwrap(offer.applying(attempt: attempt, consume: false, approved: false))
+            offer = try JSONDecoder().decode(Offer.self, from: JSONEncoder().encode(offer))
+            XCTAssertEqual(offer.handle, "original")
+            XCTAssertEqual(offer.attempts, attempt)
+            XCTAssertThrowsError(try offer.applying(attempt: attempt, consume: false, approved: false))
+        }
+        XCTAssertFalse(offer.available)
+        XCTAssertThrowsError(try offer.applying(attempt: 6, consume: false, approved: false))
+        XCTAssertThrowsError(try offer.applying(attempt: 5, consume: true, approved: false))
+        let consumed = try offer.applying(attempt: 5, consume: true, approved: true)
+        XCTAssertNil(try JSONDecoder().decode(Offer?.self, from: JSONEncoder().encode(consumed)))
+    }
+
     func testSignedUpdateFindsExactOlderDeviceGrantDespiteFreshPublicPeer() {
         let grant = String(repeating: "a", count: 64)
         let bundle = "example.signed.tv"

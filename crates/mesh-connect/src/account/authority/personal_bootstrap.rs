@@ -33,7 +33,7 @@ impl Drop for Saved {
     }
 }
 
-fn private(path: &Path, basename: &str) -> Result<()> {
+pub(super) fn private(path: &Path, basename: &str) -> Result<()> {
     require(
         path.is_absolute()
             && path.file_name().is_some_and(|n| n == basename)
@@ -57,7 +57,7 @@ fn private(path: &Path, basename: &str) -> Result<()> {
     }
     Ok(())
 }
-fn regular(path: &Path) -> Result<std::fs::Metadata> {
+pub(super) fn regular(path: &Path) -> Result<std::fs::Metadata> {
     let meta = path
         .symlink_metadata()
         .map_err(|_| Error::CredentialStore)?;
@@ -82,7 +82,7 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     require(bytes.len() as u64 == meta.len())?;
     Ok(bytes)
 }
-fn sync_parent(path: &Path) -> Result<()> {
+pub(super) fn sync_parent(path: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(path.parent().ok_or(Error::CredentialStore)?)
         .and_then(|d| d.sync_all())

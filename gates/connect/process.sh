@@ -36,7 +36,8 @@ for name in \
     actual_binary_restore_retires_old_mesh_authority \
     receiver::actual_binary_receiver_isolates_public_http_and_retires_idle_browser \
     standalone_peer::actual_binary_standalone_pairing_preserves_library_identity_and_requires_admin \
-    local_owner::actual_binary_local_owner_shares_only_selected_existing_library_with_linked_peer
+    local_owner::actual_binary_local_owner_shares_only_selected_existing_library_with_linked_peer \
+    delegated::actual_binary_delegated_viewing_is_isolated_and_revocable
 do
     options=()
     if [[ $name == actual_binary_device_approval_enrolls_and_recovers_without_passkey_profile ]]; then

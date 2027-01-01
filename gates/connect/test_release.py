@@ -128,6 +128,181 @@ class ReleaseRequirements(unittest.TestCase):
                 release.check_latency({"room":invalid})
 
 
+class PlayerRelease(unittest.TestCase):
+    base, commit, tree = "a" * 40, "b" * 40, "c" * 40
+    css = "apps/bluefin-gpui/assets/media-dock.css"
+    edit = ":100644 100644 " + "d" * 40 + " " + "e" * 40 + " M"
+    remove = ":100644 000000 " + "d" * 40 + " " + "0" * 40 + " D"
+
+    def setUp(self):
+        import player
+        self.player = player
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.site = self.root / "site"
+        self.live = self.root / "live"
+        self.source = self.root / "source"
+        self.source.mkdir()
+        self.args = self.source, self.base, self.commit, self.live, self.site, 176
+        for site, build in ((self.live, "1"*24), (self.site, "2"*24)):
+            assets = site / "assets" / build
+            assets.mkdir(parents=True)
+            (assets / "bluefin.wasm.bin").write_text(build)
+            (assets / "vault.js").write_text("unchanged")
+            (site / "_headers").write_text("immutable")
+            (site / "manifest.webmanifest").write_text(json.dumps({"bluefin": {"id": build}}))
+        self.folder = self.root / self.commit
+        self.folder.mkdir()
+        self.tests = {}
+        for i, suite in enumerate(sorted(player.TESTS)):
+            name = f"qa-player-{self.commit[:10]}-{suite}-1"
+            (self.folder / (name + ".prov")).write_text("fixture")
+            self.tests[suite] = dict(name=name, workflow_sha256="d"*64, statement_sha256=f"{i:064x}")
+
+    def delta(self, *rows, status="", parent=None):
+        changes = "".join(header + "\0" + name + "\0" for header, name in rows)
+        with patch.object(self.player, "git", side_effect=[
+                self.commit, status, self.commit + " " + (parent or self.base), changes]):
+            return self.player.changes(*self.args[:3])
+
+    def test_exact_production_parent_and_allowlist(self):
+        self.assertEqual(self.delta((self.edit, self.css)), [self.css])
+        self.assertIn(self.player.REMOVED, self.delta((self.remove, self.player.REMOVED)))
+        for path in ("apps/bluefin-gpui/site/vault.js", "Cargo.lock", "gates/connect/player.py",
+                     "crates/mesh-connect/src/device_link.rs", "apps/bluefin-gpui/src/settings.rs",
+                     "apps/bluefin-universal/src/web_device_links.rs", ".github/workflows/release.yml"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.delta((self.edit, self.css), (self.edit, path))
+        for invalid in (self.remove, self.edit.replace("100644", "120000"),
+                        self.edit.replace(" M", " A"), self.edit.replace(" M", " R")):
+            with self.assertRaises(ValueError):
+                self.delta((invalid, self.css))
+        for kwargs in ({"status": "?? file"}, {"parent": self.tree},
+                       {"parent": self.base + " " + self.tree}):
+            with self.assertRaises(ValueError):
+                self.delta((self.edit, self.css), **kwargs)
+        with self.assertRaises(ValueError):
+            self.delta((self.edit, "apps/bluefin-gpui/tests/player-layout.mjs"))
+        with self.assertRaises(ValueError):
+            self.delta()
+
+    def test_site_rejects_non_player_files_and_policy_changes(self):
+        with patch.object(self.player, "changes", return_value=[self.css]), \
+             patch.object(self.player, "verify_archives"), patch.object(self.player, "git", return_value=self.tree):
+            record, data = self.player.scope(*self.args)
+            self.assertEqual(record["inventory_sha256"], self.player.hashlib.sha256(data).hexdigest())
+            for name in ("_headers", f"assets/{record['build']}/vault.js", "new.js", "remote.html"):
+                path = self.site / name
+                old = path.read_bytes() if path.exists() else None
+                path.write_text("unexpected")
+                with self.subTest(path=name), self.assertRaises(ValueError):
+                    self.player.scope(*self.args)
+                if old is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(old)
+            (self.site / "assets/third-version").mkdir()
+            with self.assertRaises(ValueError):
+                self.player.inventory(self.site)
+
+    def test_archive_scope_checks_unrelated_sources_and_launchers(self):
+        old = {"bluefin/"+self.css: 1}
+        new = {"bluefin/"+self.css: 2}
+        host = {"launcher": 1}
+        for sources, launchers in ((new, {"launcher": 2}), ({**new, "vault.js": 3}, host), (old, host)):
+            with patch.object(self.player, "archive_files", side_effect=[(old, host), (sources, launchers)]):
+                with self.assertRaises(ValueError):
+                    self.player.verify_archives(self.live, self.site, [self.css])
+
+    def test_qa_requires_distinct_exact_verified_suites_and_both_manifests(self):
+        import os
+        statements = {r["name"]: r["statement_sha256"] for r in self.tests.values()}
+        logs = {"revision": f"{self.commit}\n{self.tree}\n", "check": "live\nplayer\nok"}
+        def check(tests):
+            self.player.check_tests(tests, self.commit, self.tree, self.source, ["live", "player"])
+        with patch.dict(os.environ, BLUEFIN_FORGE_RECEIPTS=str(self.root), BLUEFIN_FORGE_PUBLIC_KEY="7"*64), \
+             patch.object(self.player.release, "trusted_forge", return_value="forge"), \
+             patch.object(self.player.release, "verify", side_effect=lambda *args: statements[args[-1]]), \
+             patch.object(self.player.release, "signed_logs", return_value=logs):
+            check(self.tests)
+            for name in self.tests:
+                with self.assertRaises(ValueError):
+                    check({k:v for k,v in self.tests.items() if k != name})
+            for value in ("", "player\nlive", "live\nold"):
+                with patch.dict(logs, check=value), self.assertRaises(ValueError):
+                    check(self.tests)
+            with patch.dict(logs, revision=self.commit+"\n"), self.assertRaises(ValueError):
+                check(self.tests)
+            with patch.dict(self.tests["scope"], statement_sha256="f"*64), self.assertRaises(ValueError):
+                check(self.tests)
+
+    def test_scope_review_requires_external_independent_pin(self):
+        import os
+        path = self.root / "review.json"
+        path.write_bytes(b'{"schema":"fixture"}')
+        pin = self.player.hashlib.sha256(path.read_bytes()).hexdigest()
+        def read():
+            return self.player.read_review(self.source, self.site, self.live)
+        with patch.dict(os.environ, BLUEFIN_SCOPE_REVIEW=str(path), BLUEFIN_SCOPE_REVIEW_SHA256=pin):
+            self.assertEqual(read(), {"schema": "fixture"})
+            inside = self.source / "review.json"
+            inside.write_bytes(path.read_bytes())
+            with patch.dict(os.environ, BLUEFIN_SCOPE_REVIEW=str(inside)), self.assertRaises(ValueError):
+                read()
+            path.write_bytes(b'{}')
+            with self.assertRaises(ValueError):
+                read()
+
+    def test_publication_always_has_all_native_inputs(self):
+        import sys
+        args = ["player.py", self.commit, str(self.source), str(self.live), str(self.site),
+                "--installed", "176", "--verifier", "tool", "--publisher-pin", "pin",
+                "--signature", "signature", "--state", "state"]
+        with patch.object(self.player, "qualify", return_value=b"inventory"), \
+             patch.dict(self.player.package, verify_signed=unittest.mock.Mock()):
+            verify = self.player.package["verify_signed"]
+            for record in (False, True):
+                with patch.object(sys, "argv", args + (["--record"] if record else [])), patch.object(sys, "stdout"):
+                    self.player.main()
+                verify.assert_called_with(self.site, Path("tool"), 176, Path("pin"), Path("signature"),
+                                          Path("state"), record=record, reviewed=b"inventory")
+            for bad in (args[:-2], args + ["--signing-input", "out"]):
+                with patch.object(sys, "argv", bad), patch.object(sys, "stderr"), self.assertRaises(SystemExit):
+                    self.player.main()
+            self.assertEqual(verify.call_count, 2)
+
+    def test_blockers_and_publisher_controls_still_apply(self):
+        import os
+        data = b"reviewed"
+        expected = dict(installed=176, build="d"*24, tree=self.tree, manifests=[])
+        args = self.source, self.commit, self.live, self.site, 176, self.site
+        with patch.dict(os.environ, BLUEFIN_PRODUCTION_BASE=self.base), \
+             patch.object(self.player, "read_review", side_effect=lambda *_: dict(expected, tests=self.tests)), \
+             patch.object(self.player, "scope", return_value=(expected, data)) as scope, \
+             patch.object(self.player.release, "check", return_value=([], 1)) as guard, \
+             patch.object(self.player, "check_tests") as qa, patch.object(self.player, "preflight") as build:
+            with self.assertRaisesRegex(ValueError, "blocker"):
+                self.player.qualify(*args)
+            guard.return_value = (["a", "b", "c"], 0)
+            self.assertEqual(self.player.qualify(*args), data)
+            qa.assert_called_once()
+            build.assert_called_once()
+            scope.side_effect = [(expected, data), (expected, b"changed")]
+            with self.assertRaisesRegex(ValueError, "changed"):
+                self.player.qualify(*args)
+        with self.assertRaises(ValueError):
+            release.require_product("## Consolidation and release acceptance\n- [ ] open", 0, "web", "")
+        with self.assertRaises(ValueError):
+            release.require_product("## Consolidation and release acceptance\n- [x] done", 0, "player", "")
+        files = [self.root / name for name in ("tool", "pin", "signature", "checkpoint")]
+        for path in files:
+            path.write_text("fixture")
+        with patch.object(subprocess, "run") as runner, self.assertRaisesRegex(ValueError, "reviewed"):
+            self.player.package["verify_signed"](self.site, files[0], 176, *files[1:], record=True, reviewed=data)
+        runner.assert_not_called()
+
+
 class ReleaseEvidence(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

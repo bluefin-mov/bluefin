@@ -124,19 +124,23 @@ internal data class DeviceLinkInvite(val code: String, val link: String, val han
 
 /** Issuance is identified before network work, so retries cannot rotate a displayed code. */
 internal data class DeviceLinkOutgoing(val requestId: String, val invite: DeviceLinkInvite? = null,
-    val closing: Boolean = false, val peer: DeviceLinkPeer? = null, val issuerState: String? = null) {
+    val closing: Boolean = false, val peer: DeviceLinkPeer? = null, val issuerState: String? = null,
+    // An absent or spent numeric offer cannot be restored. The invitation is independent.
+    val numericAttempts: Int? = null) {
     init { require(deviceLinkRequestId(requestId)) }
     fun json() = JSONObject().put("requestId", requestId).put("invite", invite?.json() ?: JSONObject.NULL)
         .put("closing", closing).put("peer", peer?.json() ?: JSONObject.NULL)
         .put("issuerState", issuerState?.let(::JSONObject) ?: JSONObject.NULL)
+        .put("numericAttempts", numericAttempts ?: JSONObject.NULL)
     companion object {
         fun parse(value: JSONObject): DeviceLinkOutgoing {
             val required = setOf("requestId", "invite", "closing", "peer")
             val keys = value.keys().asSequence().toSet()
-            require(keys.containsAll(required) && keys.all { it in required || it == "issuerState" })
+            require(keys.containsAll(required) && keys.all { it in required || it == "issuerState" || it == "numericAttempts" })
             return DeviceLinkOutgoing(value.getString("requestId"), deviceLinkOptional(value, "invite")?.let(DeviceLinkInvite::parse),
                 value.getBoolean("closing"), deviceLinkOptional(value, "peer")?.let(DeviceLinkPeer::parse),
-                value.optJSONObject("issuerState")?.toString()?.also { require(it.toByteArray().size <= 64 * 1024) })
+                value.optJSONObject("issuerState")?.toString()?.also { require(it.toByteArray().size <= 64 * 1024) },
+                (value.opt("numericAttempts") as? Int)?.takeIf { it in 0..5 })
         }
     }
 }

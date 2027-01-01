@@ -835,25 +835,9 @@ impl Renderer {
                     self.last = stamp;
                     self.refresh_picture = false;
                 }
-                // The seated Penthouse has a flat OLED. Project the original
-                // decoder behind its glass so movie presentation does not
-                // wait for the animated set. Keep sampling each new picture
-                // for the room lights. The shader still supplies reflections
-                // and occlusion, and the controls keep their GPU optics.
-                gpu.browser_picture = s.screen
-                    && k == 10
-                    && self.last >= 0.
-                    && !browsing
-                    && !composite
-                    && s.shutdown() == 0.
-                    && s.seated()
-                    && !s.receiver.get()
-                    && s.look.get() == [0., 0.]
-                    && s.zoom.get() == 1.
-                    && s.spin.get() == 0.
-                    && !s.root.has_attribute("data-edit")
-                    && !s.root.has_attribute("data-fill-tv");
-                flag(v, "data-room-plane", gpu.browser_picture || composite && s.song.is_none());
+                // Keep sampleable video on the 3D screen. Reserve the DOM
+                // plane for display-only streams and browser captions.
+                flag(v, "data-room-plane", composite && s.song.is_none());
                 flag(&s.root, "data-composite", composite);
             }
             return;
@@ -1153,7 +1137,7 @@ impl Renderer {
                 z > 0. && (-0.06 * z..=1.06 * z).contains(&x) && (-0.06 * z..=1.06 * z).contains(&y)
             },
         );
-        if s.root.has_attribute("data-composite") || s.video.has_attribute("data-room-plane") {
+        if s.root.has_attribute("data-composite") {
             self.composite(s, w, h, &camera);
         }
         match &mut self.driver {

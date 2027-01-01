@@ -350,6 +350,22 @@ async fn approve_fixture(
     action: &str,
     prompt: Value,
 ) {
+    let bytes = if body.is_null() {
+        Vec::new()
+    } else {
+        serde_json::to_vec(body).unwrap()
+    };
+    approve_bytes(root, method, path, &bytes, action, prompt).await;
+}
+
+async fn approve_bytes(
+    root: &Path,
+    method: &str,
+    path: &str,
+    bytes: &[u8],
+    action: &str,
+    prompt: Value,
+) {
     assert_eq!(prompt["code"], "native_approval_required");
     assert_eq!(prompt["action"], action);
     let id = uuid::Uuid::parse_str(prompt["id"].as_str().unwrap()).unwrap();
@@ -360,13 +376,8 @@ async fn approve_fixture(
     assert_eq!(entry["id"], json!(id));
     assert_eq!(entry["action"], action);
     assert_eq!(entry["approved"], false);
-    let bytes = if body.is_null() {
-        Vec::new()
-    } else {
-        serde_json::to_vec(body).unwrap()
-    };
     let mut hash = Sha256::new();
-    for part in [method.as_bytes(), path.as_bytes(), b"", bytes.as_slice()] {
+    for part in [method.as_bytes(), path.as_bytes(), b"", bytes] {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part);
     }
@@ -2064,3 +2075,6 @@ mod local_owner;
 
 #[path = "mesh_restore_process/receiver.rs"]
 mod receiver;
+
+#[path = "mesh_restore_process/delegated.rs"]
+mod delegated;

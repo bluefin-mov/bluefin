@@ -107,6 +107,23 @@ bool bf_native_personal_bootstrap_commit(const BFPersonalBootstrap *,const uint8
    native maintenance. A substituted file is never removed by cleanup. */
 bool bf_native_personal_bootstrap_cleanup_complete(const BFPersonalBootstrap *);
 void bf_native_personal_bootstrap_free(BFPersonalBootstrap *);
+/* Explicit offline replacement after native user verification. Use fresh,
+   distinct installation and wrapping keys in a private directory. The prior
+   pin comes from independent current custody, never from the kit or history.
+   Stage must durably CAS prior -> pending(target, sealed local bytes) before
+   writing membership.redb. Supply NULL,0 on first attempt. On interruption
+   retry with that exact protected pending blob, keys, prior, history and kit.
+   Only accept identical retries. Never forward pending bytes. Publish must
+   commit only that staged target and the verified public history supplied to
+   the callback. All pointers are borrowed for this call. False leaves output
+   untouched and may require reconciliation. No resource rights are restored. */
+typedef bool (*BFPersonalRestoreStage)(void *,const BFPersonalCheckpoint *,const BFPersonalCheckpoint *,const uint8_t *,size_t);
+typedef bool (*BFPersonalRestorePublish)(void *,const BFPersonalCheckpoint *,const uint8_t *,size_t);
+bool bf_native_personal_restore_offline(const uint8_t *installation,const uint8_t *wrapping,
+    const uint8_t *membership_path,size_t path_len,const BFPersonalCheckpoint *prior,
+    const uint8_t *history,size_t history_len,const uint8_t *archive,size_t archive_len,
+    const uint8_t *credential,size_t credential_len,const uint8_t *pending,size_t pending_len,
+    void *,BFPersonalRestoreStage,BFPersonalRestorePublish,BFPersonalCheckpoint *output);
 typedef struct { BFPersonalCheckpoint checkpoint; BFPersonalPeer peer; uint8_t role; uint8_t rights; uint8_t reserved[6]; } BFPersonalDetails;
 bool bf_native_personal_enroll(const uint8_t *installation,const uint8_t *member,
     const uint8_t *wrapping,const uint8_t *path,size_t path_len,

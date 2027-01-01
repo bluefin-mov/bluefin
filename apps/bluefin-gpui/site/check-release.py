@@ -337,7 +337,7 @@ def signed_inventory(site):
                       separators=(",", ":")).encode("ascii")
 
 
-def verify_signed(site, verifier, installed, pin, signature, state, record=False):
+def verify_signed(site, verifier, installed, pin, signature, state, record=False, *, reviewed=None):
     require(not site.is_symlink(), "Refusing a linked release directory")
     site = site.resolve(strict=True)
     require(not state.is_symlink(), "Refusing a linked checkpoint")
@@ -346,7 +346,9 @@ def verify_signed(site, verifier, installed, pin, signature, state, record=False
             "Keep the native verifier, trusted pin, manifest and checkpoint outside the site")
     with tempfile.TemporaryDirectory() as directory:
         inventory = Path(directory) / "inventory.json"
-        inventory.write_bytes(signed_inventory(site))
+        current = signed_inventory(site)
+        require(reviewed is None or current == reviewed, "Site differs from the reviewed player")
+        inventory.write_bytes(current)
         arguments = ["web", str(installed), str(trusted[1]), str(trusted[2]), str(inventory), str(trusted[3])]
         subprocess.run([str(trusted[0]), "check", *arguments], check=True)
         require(inventory.read_bytes() == signed_inventory(site), "Site changed during verification")

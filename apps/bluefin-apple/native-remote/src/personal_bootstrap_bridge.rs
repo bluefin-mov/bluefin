@@ -1,5 +1,5 @@
-//! Native first-owner facade. Call only after local user verification and
-//! explicit NEW account consent; never expose to browser JavaScript.
+//! Native setup and recovery after explicit local verification and consent.
+//! Never expose these entry points to browser JavaScript.
 use super::*;
 use mesh_connect::account::{
     authority::personal_bootstrap::{Bootstrap, Details},
@@ -223,4 +223,96 @@ pub unsafe extern "C" fn bf_native_personal_bootstrap_cleanup_complete(
             .cleanup_complete())
     })
     .unwrap_or(false)
+}
+
+type RecoveryStage = extern "C" fn(
+    *mut c_void,
+    *const NativeCheckpoint,
+    *const NativeCheckpoint,
+    *const u8,
+    usize,
+) -> bool;
+
+/// # Safety
+/// Inputs are borrowed for this call only. The native owner must verify the
+/// user and provide a current independent checkpoint, exclusive output and
+/// synchronous non-unwinding callbacks implementing the protected CAS.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_personal_restore_offline(
+    installation: *const [u8; 32],
+    wrapping: *const [u8; 32],
+    membership: *const u8,
+    n: usize,
+    prior: *const NativeCheckpoint,
+    history: *const u8,
+    history_len: usize,
+    archive: *const u8,
+    archive_len: usize,
+    credential: *const u8,
+    credential_len: usize,
+    pending: *const u8,
+    pending_len: usize,
+    context: *mut c_void,
+    stage: Option<RecoveryStage>,
+    publish: Option<Stage>,
+    out: *mut NativeCheckpoint,
+) -> bool {
+    use mesh_connect::account::authority::{Recovery, ledger::OfflineRestore};
+    closed(|| {
+        let out = unsafe { out.as_mut() }.ok_or(Error::InvalidFields)?;
+        let stage = stage.ok_or(Error::InvalidFields)?;
+        let publish = publish.ok_or(Error::InvalidFields)?;
+        let path = unsafe { path(membership, n) }?;
+        let seed = unsafe { secret(installation) }?;
+        let wrapping = unsafe { secret(wrapping) }?;
+        let installation = DeviceIdentity::from_seed(*seed)?;
+        let key = VaultKey::from_bytes(wrapping)?;
+        let prior = *unsafe { prior.as_ref() }.ok_or(Error::InvalidFields)?;
+        let history =
+            serde_json::from_slice(unsafe { bytes(history, history_len, 8 * 1024 * 1024) }?)
+                .map_err(|_| Error::InvalidFields)?;
+        let archive = unsafe { bytes(archive, archive_len, 8192) }?.to_vec();
+        let credential = std::str::from_utf8(unsafe { bytes(credential, credential_len, 4096) }?)
+            .map_err(|_| Error::InvalidFields)?;
+        let kit = Recovery {
+            archive,
+            credential: credential.to_owned().into(),
+        };
+        let pending = if pending.is_null() && pending_len == 0 {
+            None
+        } else {
+            Some(unsafe { bytes(pending, pending_len, 128 * 1024) }?)
+        };
+        let restore = OfflineRestore {
+            prior: prior.into(),
+            history,
+            kit: &kit,
+            pending,
+        };
+        let target = restore.commit(
+            &path,
+            key,
+            &installation,
+            |from, to, sealed| {
+                accepted(stage(
+                    context,
+                    &from.into(),
+                    &to.into(),
+                    sealed.as_ptr(),
+                    sealed.len(),
+                ))
+            },
+            |target, public| {
+                accepted(publish(
+                    context,
+                    &target.into(),
+                    public.as_ptr(),
+                    public.len(),
+                ))
+            },
+        )?;
+        *out = target.into();
+        Ok(())
+    })
+    .is_some()
 }

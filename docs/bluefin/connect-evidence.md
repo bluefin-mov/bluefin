@@ -164,7 +164,7 @@ that every receiver calls it.
 | C560 | [Grant matrix][three] · `connect` passed `three_people_can_have_different_libraries_and_revoke_one_independently`. It checks two, one and three selections and rejects every other operation tag. | Run the three people’s separate movie, music and TV sessions against real receivers. Deny photos, private files, desktop and NAS or account administration. Verify personal, server, player and revoked device labels. |
 | C564 | [Receiver][receiver] limits a policy to 24 hours and monitor silence to one second. `scoped-library` passed `mesh_signed_browser_admission_pins_session_scope_and_retires_on_change`. `server-process` observed idle closure on pin loss. | Establish signed withdrawal on new, idle and active sessions at each receiver. Bound offline use, deny sensitive work without fresh authority and verify local custody excludes the root and other members’ secrets. |
 | C567 | [Recovery policy][authority] · `connect` passed `recovery_requires_distinct_named_administrators_on_the_same_head`. [Membership][members-model] checks two of three votes. A separate [restore fixture][ledger] retired both old members. Only tests call `Ledger::restore` in this tree. | Replace all hardware and verify access under the same identity using independent recovery material. Exercise distinct trustees, opt-in threshold approval and denial of TV, NAS and vendor reset authority. |
-| C570 | [Account validation][authority] rejects administrator enrollment by a delegated administrator. [Membership][members-model] checks delayed proofs and [Receiver][receiver-model] checks non-expanding live updates. The signed Linux proof steps ran in CI. | Complete production and protocol proofs for role separation, relay impersonation resistance, root secrecy from players and concurrent synchronization without expansion. Require these proofs in CI. |
+| C570 | [Account validation][authority] rejects administrator enrollment by a delegated administrator. [Membership][members-model] checks delayed proofs and [Receiver][receiver-model] checks non-expanding live updates. The signed Linux proof steps ran in CI. | See [bounded CI results](#bounded-account-proofs). Validate production callers and device custody separately. |
 
 [linux]: ../../gates/connect/forge.json
 [apple]: ../../gates/connect/apple.json
@@ -231,3 +231,21 @@ that every receiver calls it.
 [signup]: ../../crates/ferrofin-api/src/handlers/bluefin_mesh_accounts_tests.rs
 [returns]: ../../crates/mesh-connect/src/approval_return_runtime.rs
 [native-review]: ../../crates/mesh-connect/src/native/review.rs
+
+## Bounded account proofs
+
+Signed Linux CI at `f9f886e592` checked [Enrollment](../../gates/connect/Enrollment.tla)
+across 84 distinct states. The model requires an explicit grant for administration,
+binds the authenticated peer inside the relay hop and excludes the account root
+from a player. [Membership](../../gates/connect/Membership.tla) and
+[Receiver](../../gates/connect/Receiver.tla) covered 5,696 and 1,616 distinct states.
+The supplemental [CI suite](../../tools/connect-invariants/verify.py) checked
+[Suffix](../../tools/connect-invariants/Suffix.tla) across 2,910 distinct states
+and [Admission](../../tools/connect-invariants/Admission.tla) across 83. The
+checks include counterexamples with guards removed.
+
+These results assume ideal signatures and encryption, an independent trusted pin
+and the modeled local copies. Enrollment uses five roles, one request, two
+exporters, one relay hop and loss of at most one offline component. Suffix
+uses two writers and six heads. The checks do not establish secrecy for
+arbitrary client code, compromised independent custody or unmodeled storage.

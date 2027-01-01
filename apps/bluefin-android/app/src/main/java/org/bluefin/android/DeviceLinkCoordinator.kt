@@ -65,8 +65,8 @@ internal fun deviceLinkRequestFields(operation: String, fields: JSONObject): JSO
         else -> error("Unsupported device link operation.")
     }
     val optional = when (operation) {
-        "meshDeviceLinkMatchStart" -> setOf("code", "handle")
-        "meshDeviceLinkMatchPoll" -> setOf("comparison", "confirmed")
+        "meshDeviceLinkMatchStart" -> setOf("code", "handle", "numericAttempts", "issuerRequestId")
+        "meshDeviceLinkMatchPoll" -> setOf("comparison", "confirmed", "savedMatch")
         "meshDeviceLinkIssue" -> setOf("lifetimeSeconds")
         "meshDeviceLinkStatus" -> setOf("issuerState")
         "meshDeviceLinkRetire" -> setOf("savedPeer", "issuerState")
@@ -282,7 +282,7 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
             pairingStartedScopes?.invoke(outgoing.requestId, consentScopes ?: listOfNotNull(consentScope))
                 ?: pairingStarted(outgoing.requestId, consentScope)
             save(current.copy(outgoing = outgoing)) // Before Issue, even if its reply is lost.
-            updateIssue(port.issue(current.seed, outgoing.requestId, lifetime))
+            updateIssue(port.issue(current.seed, outgoing.requestId, lifetime), fresh = true)
         }
         view()
     }
@@ -314,7 +314,7 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
         return reply
     }
 
-    private fun updateIssue(response: DeviceLinkReply) {
+    private fun updateIssue(response: DeviceLinkReply, fresh: Boolean = false) {
         val reply = durableIssuer(response)
         val outgoing = profile().outgoing ?: return
         when (reply.state) {
@@ -325,7 +325,8 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
                 check(saved == null || saved == invite || (saved.manualCode == null && saved == invite.copy(manualCode = null))) {
                     "The saved invitation changed. Keep the pending connection and retry."
                 }
-                if (saved != invite) save(profile().copy(outgoing = outgoing.copy(invite = invite)))
+                if (saved != invite) save(profile().copy(outgoing = outgoing.copy(invite = invite,
+                    numericAttempts = if (fresh && saved == null) 0 else outgoing.numericAttempts)))
                 if (profile().outgoing!!.closing || invite.expiresAtUnixMs <= clock()) settleIssue()
             }
             "used", "expired", "retired" -> {
@@ -381,16 +382,30 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
         }
     }
 
+    private fun currentOffer(seed: String, handle: String): DeviceLinkOutgoing {
+        val outgoing = checkNotNull(profile().outgoing)
+        val issued = checkNotNull(outgoing.invite)
+        check(profile().seed == seed && !outgoing.closing && outgoing.peer == null &&
+            issued.handle == handle && issued.expiresAtUnixMs > clock())
+        return outgoing
+    }
+
     // MatchStart locates a public listener. Only a comparison accepted on
     // both devices can produce an invitation for the normal claim journal.
     private suspend fun matchDevice(seed: String, handle: String?, locator: String?,
         publish: (String) -> Unit, review: suspend (String) -> Boolean): String? {
         val request = nextRequest()
         fun fields() = JSONObject().put("deviceSeed", seed).put("requestId", request)
+        val start = fields().put("handle", handle).put("code", locator)
+        val offer = handle?.let { owned { currentOffer(seed, it) } }
+        if (offer != null) {
+            val attempts = checkNotNull(offer.numericAttempts)
+            check(attempts in 0 until 5)
+            start.put("issuerRequestId", offer.requestId).put("numericAttempts", attempts)
+        }
+        var delivered = false
         try {
-            var reply = withContext(Dispatchers.IO) {
-                port.match("meshDeviceLinkMatchStart", fields().put("handle", handle).put("code", locator))
-            }
+            var reply = withContext(Dispatchers.IO) { port.match("meshDeviceLinkMatchStart", start) }
             if (handle != null) {
                 val code = reply.get("locator") as String
                 publish(requireNotNull(normalizeDeviceLocator(code) ?: normalizeDeviceLocator(code, legacyPeer = true)))
@@ -398,14 +413,29 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
             var approved = false
             while (reply.getString("state") == "waiting") {
                 val poll = fields()
-                if (!reply.isNull("comparison")) {
+                if (!reply.isNull("saveMatch")) {
+                    check(handle != null && offer != null && reply.isNull("comparison"))
+                    val change = reply.getJSONObject("saveMatch")
+                    val attempt = change.get("attempt") as Int
+                    val consume = change.get("consume") as Boolean
+                    owned {
+                        val latest = currentOffer(seed, handle)
+                        check(latest.requestId == offer.requestId)
+                        val previous = checkNotNull(latest.numericAttempts)
+                        check(attempt in 1..5 && if (consume) approved && attempt == previous else attempt == previous + 1)
+                        save(profile().copy(outgoing = latest.copy(numericAttempts = if (consume) null else attempt)))
+                    }
+                    delivered = consume
+                    if (!consume) approved = false
+                    poll.put("savedMatch", change)
+                } else if (!reply.isNull("comparison")) {
                     val digits = reply.getString("comparison")
                     approved = review(digits)
                     poll.put("comparison", digits).put("confirmed", approved)
                 } else delay(300)
                 reply = withContext(Dispatchers.IO) { port.match("meshDeviceLinkMatchPoll", poll) }
             }
-            check(approved && reply.getString("state") == "matched")
+            check(approved && (handle == null || delivered) && reply.getString("state") == "matched")
             return if (handle == null) reply.getString("code") else null
         } finally {
             withContext(NonCancellable + Dispatchers.IO) {

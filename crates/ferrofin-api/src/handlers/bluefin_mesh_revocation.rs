@@ -5,6 +5,36 @@ use super::{
 };
 
 impl Service {
+    // The delegation trigger retires consumed child sessions in the writer
+    // transaction. Keep already revoked rows addressable for a cleanup retry.
+    // The parent device uniquely identifies one session, even after restart.
+    pub(super) async fn delegated_playback(
+        db: &mut sqlx::SqliteConnection,
+        parent_device: &str,
+    ) -> Result<Vec<(Uuid, String)>, ApiError> {
+        let rows = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT s.DeviceId,v.ViewerId,p.UserId FROM BluefinMeshSessions p
+             JOIN BluefinDeviceAccess a ON a.ParentSessionId=p.Id AND a.UserId=p.UserId
+             JOIN BluefinMeshSessions s ON s.Id=a.SessionId AND s.UserId=a.UserId
+                 AND s.DevicePublicKey=a.DevicePublicKey
+             JOIN BluefinSessionViewers v ON v.SessionId=s.Id
+             WHERE p.DeviceId=? AND p.Revoked=1 AND a.State='consumed'
+                 AND s.Revoked=1 AND v.ViewerId IS NOT NULL",
+        )
+        .bind(parent_device)
+        .fetch_all(db)
+        .await
+        .map_err(storage)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(device, viewer, sponsor)| {
+                let viewer = Uuid::parse_str(&viewer).ok()?;
+                let sponsor = Uuid::parse_str(&sponsor).ok()?;
+                (!viewer.is_nil() && viewer != sponsor).then_some((viewer, device))
+            })
+            .collect())
+    }
+
     /// The transport verifies the current TLS exporter before calling this.
     pub(crate) async fn revoke_session(
         &self,
@@ -71,10 +101,14 @@ impl Service {
             .execute(&mut *tx)
             .await
             .map_err(storage)?;
+        let children = Self::delegated_playback(&mut tx, &device_id).await?;
         tx.commit().await.map_err(storage)?;
         self.revocations.send_replace(());
         // Cleanup retries need no duplicate bearer in the receipt.
         self.close_device_sessions(state, user, &device_id).await?;
+        for (viewer, device) in children {
+            self.close_device_sessions(state, viewer, &device).await?;
+        }
         Ok(response)
     }
 
@@ -132,12 +166,14 @@ impl Service {
                 .map_err(storage)?,
             );
         }
+        let mut children = Vec::new();
         for (_, device_id) in &targets {
             sqlx::query("UPDATE BluefinMeshSessions SET Revoked=1 WHERE DeviceId=?")
                 .bind(device_id)
                 .execute(&mut *tx)
                 .await
                 .map_err(storage)?;
+            children.extend(Self::delegated_playback(&mut tx, device_id).await?);
         }
         tx.commit().await.map_err(storage)?;
         self.revocations.send_replace(());
@@ -148,6 +184,9 @@ impl Service {
         }
         for (user, device_id) in targets {
             self.close_device_sessions(state, user, device_id).await?;
+        }
+        for (viewer, device) in children {
+            self.close_device_sessions(state, viewer, &device).await?;
         }
         Ok(())
     }

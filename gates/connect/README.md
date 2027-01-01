@@ -80,7 +80,7 @@ screen and Remote proofs, migration tests, negative release checks and
 the public-source scan. Keep the checkout clean throughout both runs.
 
 The server step builds the current server, retains its SHA-256 and checks
-the executable before and after six separate process tests. Provide local
+the executable before and after seven separate process tests. Provide local
 `ffmpeg` and `ffprobe` or set `BLUEFIN_TEST_FFMPEG` and `BLUEFIN_TEST_FFPROBE`.
 Each fixture uses its own synthetic identities, short-lived database and
 private host socket. The tests require an outstanding native decision and
@@ -166,6 +166,62 @@ the named checks. Continue verifying final artifact signatures, publisher
 checkpoints, deployment identity, device results and rollback readiness
 separately. No release job should infer a device approval from a CI run.
 
+## Web player updates from a deployed baseline
+
+Run [player.py](player.py) from a clean, trusted release checkout. The incoming
+source must be one clean commit directly on the independently established
+`BLUEFIN_PRODUCTION_BASE`. Use the actual live commit, tree, installed version
+and retained live site, including headers. Confirm these against the deployed
+version before starting. Never select a baseline by branch name or infer it
+from the proposed patch. Keep both source and sites immutable during review.
+
+This path scopes the shared Connect and Identity checklist to general releases.
+The usual web, Apple and full release commands still require the checklist.
+The dedicated player path retains the three signed source workflows, test
+blockers, package preflight, offline publisher and checkpoint checks. It
+rejects any change outside the explicit player file list, including changes
+to Connect, other clients, dependencies or release tools. Only the old room
+presenter can be deleted. Verify the whole delta for authority changes even
+inside allowed modules. The archive comparison covers the shipped sources,
+portable launchers, Remote downloads and unrelated assets. Review the
+generated player, source privacy, license obligations and rollback plan too.
+
+Use the protected review file and digest settings described below. For this
+path the JSON schema is `bluefin/web-player/v1`. Review the fields returned by
+`player.scope(source, base, commit, live, site, installed)[0]` against the
+independent deployment record, the exact candidate and test results. Add
+`tests`, an object with exactly the twelve names in `player.TESTS`. Each value
+contains the full Forge workflow `name` (`qa-player-<first ten commit digits>-<suite>-<run number>`),
+its reviewed `workflow_sha256` and the successful `statement_sha256`. Pin the
+review digest independently. Keep each signed `<name>.prov` beside the other
+statements in the candidate receipt directory. Require both layout engines,
+jumps, glass, Picture in Picture, Safari playback, stream capabilities and edge
+tests, Remote, both policy engines, the three interactive 3D room suites
+and the package scope check. The signed
+scope output starts with the two manifest lines in the reviewed order. Each
+line binds the build ID and SHA-256 of the indented path-to-digest JSON for
+the uploaded bytes. The canonical publisher inventories cover headers too.
+
+Use absolute paths. Supply `--package "$PACKAGE_SITE"` only when staging
+preserved Games and Remote files on the verified static build. Keep the web
+inventory outside both sites. The first invocation prepares the signing input.
+After offline signing the second command verifies the exact inventory.
+
+```sh
+PLAYER=gates/connect/player.py
+python3 -I -B "$PLAYER" "$COMMIT" "$SOURCE" "$LIVE" "$SITE" \
+  --installed "$INSTALLED" --signing-input "$INVENTORY"
+python3 -I -B "$PLAYER" "$COMMIT" "$SOURCE" "$LIVE" "$SITE" \
+  --installed "$INSTALLED" --verifier "$TOOL" --publisher-pin "$PIN" \
+  --signature "$SIGNATURE" --state "$STATE"
+```
+
+Follow [the web publisher procedure](../../docs/bluefin/post-quantum-trust.md#static-site).
+Only after independent production readback repeat the verification with
+`--record` using the previous installed version and retained baseline.
+No command here uploads or activates a build. An unavailable signed source
+workflow, missing proof or failed check stops release.
+
 ## Compare retained CI outputs
 
 For a separate byte comparison, retain the Linux run's `site/`,
@@ -186,7 +242,7 @@ verify a publisher signature, clear a checklist entry or record a deployment.
 
 Use `python3 -I -B gates/connect/qualify.py "$COMMIT" "$ARTIFACT"` on a
 protected worker. This command has no signing, publication or activation
-authority. Production and web signing still require full qualification.
+authority. This classifier does not authorize web signing. Only the dedicated player procedure above selects player qualification.
 It classifies the complete delta from the protected deployed revision
 `BLUEFIN_PRODUCTION_BASE`. It checks the same three source receipts.
 

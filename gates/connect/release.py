@@ -200,14 +200,14 @@ def require_release_environment():
     require(not missing, "Missing protected release settings: " + ", ".join(missing))
 
 
-def check(commit):
-    require(re.fullmatch("[0-9a-f]{40}", commit) and command("git", "rev-parse", "HEAD") == commit,
+def check(commit, *, source=ROOT):
+    require(re.fullmatch("[0-9a-f]{40}", commit) and command("git", "rev-parse", "HEAD", cwd=source) == commit,
             "Release checkout does not match the requested commit")
-    require(not command("git", "status", "--porcelain", "--untracked-files=normal"), "Dirty release checkout")
+    require(not command("git", "status", "--porcelain", "--untracked-files=normal", cwd=source), "Dirty release checkout")
     require_release_environment()
     forge = trusted_forge()
     folder = Path(os.environ["BLUEFIN_FORGE_RECEIPTS"]).resolve(strict=True)
-    github = Path(os.environ.get("BLUEFIN_GITHUB_CHECKOUT", ROOT))
+    github = Path(os.environ.get("BLUEFIN_GITHUB_CHECKOUT", source))
     require(pin("BLUEFIN_FORGE_PUBLIC_KEY") != pin("BLUEFIN_APPLE_FORGE_PUBLIC_KEY"),
             "Use independent Linux and Apple producers")
     digests = []
@@ -220,7 +220,8 @@ def check(commit):
         workflow = pin(prefix + "_WORKFLOW_SHA256")
         receipt = folder / commit / evidence
         require(receipt.is_file() and receipt.resolve().parent == folder / commit
-                and ROOT not in receipt.resolve().parents and not receipt.is_symlink(),
+                and ROOT not in receipt.resolve().parents and source not in receipt.resolve().parents
+                and not receipt.is_symlink(),
                 "Expected private evidence for this commit and " + name)
         current = json.loads(command(forge, "--ephemeral", "ci", "check", "gates/connect/" + definition))
         require(current["definition_sha256"] == workflow, "Workflow differs from protected pin for " + name)
@@ -236,7 +237,7 @@ def check(commit):
             require(counts == dict(connect=47, remote=19, screen=52), "Proof mutation totals changed")
             print(f"Signed mutation counts {counts}, total {sum(counts.values())}", file=sys.stderr)
             print(f"Reviewed {ignored} ignored tests, {blockers} open qualification blockers", file=sys.stderr)
-    require(command("git", "rev-parse", "HEAD") == commit and not command("git", "status", "--porcelain"),
+    require(command("git", "rev-parse", "HEAD", cwd=source) == commit and not command("git", "status", "--porcelain", cwd=source),
             "Release checkout changed during verification")
     return digests, blockers
 

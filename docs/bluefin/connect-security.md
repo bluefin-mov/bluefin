@@ -662,6 +662,9 @@ anonymity or delivery of a revocation to a partitioned owner.
 - [ ] Recover after replacing every device, using an offline high-entropy
   credential or an independently trusted administrator. Support opt-in
   threshold approval such as two of three. No TV, NAS or vendor reset power.
-- [ ] Prove that enrollment grants no implicit administration, a relay cannot
+- [x] Prove that enrollment grants no implicit administration, a relay cannot
   impersonate a peer, players cannot recover the root, and concurrent changes
   and synchronization cannot expand authorization. Run proof checks in CI.
+  This sign-off covers the bounded models described in the
+  [CI evidence](connect-evidence.md#bounded-account-proofs). Device custody,
+  production integration and recovery require their own evidence.

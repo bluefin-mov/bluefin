@@ -2664,6 +2664,106 @@ async fn mesh_device_access_friend_can_only_introduce_one_read_only_level() {
 }
 
 #[tokio::test]
+async fn mesh_device_access_friend_departure_closes_delegated_playback() {
+    for administrator in [false, true] {
+        let f = Fixture::file_backed().await;
+        let owner = media_account(&f, "library_owner").await;
+        let b = DeviceIdentity::generate().unwrap();
+        let c = DeviceIdentity::generate().unwrap();
+        let parent = registered(&f, &b, 11).await;
+        let mut input = approval_input(&parent, &b, 12);
+        input["folderId"] = json!(MOVIES);
+        input["friendAccess"] = json!(true);
+        let a = router(&f, Some(auth(&f, owner, false).await));
+        assert_eq!(post_json(a, APPROVE, input).await.0, StatusCode::OK);
+        let session = f
+            .service
+            .handle(&f.state, &b.public_key(), resolve_request(&parent, 13))
+            .await
+            .unwrap();
+        let bid = session["body"]["session"]["id"].as_str().unwrap();
+        let friend = f
+            .service
+            .session_viewer(&f.state, bid, owner)
+            .await
+            .unwrap()
+            .unwrap();
+        let app = router(&f, Some(auth(&f, friend.user, false).await)).layer(axum::Extension(
+            crate::mesh_transport::GrantParent(bid.into()),
+        ));
+        let child = registered(&f, &c, 14).await;
+        let mut input = approval_input(&child, &c, 15);
+        input["folderId"] = json!(MOVIES);
+        assert_eq!(post_json(app, APPROVE, input).await.0, StatusCode::OK);
+        let session = f
+            .service
+            .handle(&f.state, &c.public_key(), resolve_request(&child, 16))
+            .await
+            .unwrap();
+        let cid = session["body"]["session"]["id"].as_str().unwrap();
+        let viewer = f
+            .service
+            .session_viewer(&f.state, cid, owner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(viewer.user, owner);
+        assert_ne!(viewer.user, friend.user);
+        mesh_test_bearer(&f, cid).await;
+        let peer = c.public_key();
+        let admitted = f
+            .service
+            .authorization(&f.state, &peer, cid, "test")
+            .await
+            .unwrap();
+        let guest = admitted.viewer.unwrap();
+        assert_eq!(guest.user, viewer.user);
+        f.service
+            .authorize_stream_part(&peer, cid, &admitted)
+            .await
+            .unwrap();
+        f.sessions.add("child", guest.user, &admitted.device_id);
+        f.sessions.add("owner", owner, &admitted.device_id);
+        f.sessions.add("other-device", guest.user, "other");
+
+        // Lose the first cleanup. The durable cascade must deny C immediately,
+        // and an exact retry must still locate C after the SQL transition.
+        f.sessions.fail_next_close();
+        let admin = RequireAdmin(auth(&f, owner, true).await);
+        let device = format!("bluefin-mesh:{bid}");
+        for attempt in 0..3 {
+            let result = if administrator {
+                f.service
+                    .revoke_devices_by_admin(&f.state, &admin, &[&device])
+                    .await
+            } else {
+                f.service
+                    .revoke_session(&f.state, &b.public_key(), bid, [17; 32])
+                    .await
+                    .map(drop)
+            };
+            assert_eq!(result.is_err(), attempt == 0);
+            assert!(
+                f.service
+                    .authorize_stream_part(&peer, cid, &admitted)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                f.service
+                    .authorization(&f.state, &peer, cid, "test")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(f.sessions.contains("child"), attempt == 0);
+            assert!(f.sessions.contains("owner"));
+            assert!(f.sessions.contains("other-device"));
+        }
+        assert_eq!(f.sessions.close_attempts(), ["child", "child"]);
+    }
+}
+
+#[tokio::test]
 async fn mesh_device_access_reviewed_alias_reopens_as_a_private_viewer() {
     let mut f = Fixture::file_backed().await;
     let library = media_account(&f, "reviewed_library").await;

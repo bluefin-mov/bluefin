@@ -619,3 +619,209 @@ fn bootstrap_enroll_review_and_recover_without_platform_passkeys() -> Result<()>
     assert_eq!(latest.sequence, trusted.sequence + 2);
     Ok(())
 }
+
+#[test]
+fn offline_restore_retries_one_replacement_across_both_checkpoint_failures() -> Result<()> {
+    use super::{
+        personal_bootstrap_bridge::bf_native_personal_restore_offline,
+        personal_custody::NativeCheckpoint,
+    };
+    use mesh_connect::account::authority::ledger::History;
+    use std::ffi::c_void;
+
+    struct Pin {
+        prior: Checkpoint,
+        staged: Option<(Checkpoint, Vec<u8>)>,
+        published: Option<Vec<u8>>,
+        allow_publish: bool,
+        attempts: usize,
+    }
+    extern "C" fn stage(
+        ctx: *mut c_void,
+        from: *const NativeCheckpoint,
+        to: *const NativeCheckpoint,
+        data: *const u8,
+        len: usize,
+    ) -> bool {
+        let pin = unsafe { &mut *ctx.cast::<Pin>() };
+        pin.attempts += 1;
+        let from = Checkpoint::from(unsafe { *from });
+        let to = Checkpoint::from(unsafe { *to });
+        if from != pin.prior || to.account != from.account || to.sequence != from.sequence + 1 {
+            return false;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        let candidate = (to, bytes.to_vec());
+        if let Some(expected) = &pin.staged {
+            return expected == &candidate;
+        }
+        // Simulate losing the acknowledgement after durable staging.
+        pin.staged = Some(candidate);
+        false
+    }
+    extern "C" fn publish(
+        ctx: *mut c_void,
+        to: *const NativeCheckpoint,
+        data: *const u8,
+        len: usize,
+    ) -> bool {
+        let pin = unsafe { &mut *ctx.cast::<Pin>() };
+        let to = Checkpoint::from(unsafe { *to });
+        if !pin.allow_publish || pin.staged.as_ref().map(|s| s.0) != Some(to) {
+            return false;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        pin.published = Some(bytes.to_vec());
+        true
+    }
+
+    let original = work();
+    let owner = DeviceIdentity::generate()?;
+    let mut protected = None;
+    let setup = Bootstrap::create(
+        &original.0.join("pending-bootstrap.sealed"),
+        &key(),
+        owner.clone(),
+        |details, archive, credential| {
+            protected = Some((
+                details,
+                archive.to_vec(),
+                Zeroizing::new(credential.to_owned()),
+            ));
+            Ok(())
+        },
+    )?;
+    let (details, archive, credential) = protected.unwrap();
+    let mut history = vec![];
+    let prior = setup.commit(
+        &original.0.join("membership.redb"),
+        key(),
+        |_, h| {
+            history = h.to_vec();
+            Ok(())
+        },
+        |_| Ok(()),
+    )?;
+    drop((setup, original));
+    let replacement = work();
+    let path = replacement.0.join("membership.redb");
+    let p = path.to_str().unwrap().as_bytes();
+    let installation = [54; 32];
+    let wrapping = [27; 32];
+    let mut pin = Pin {
+        prior,
+        staged: None,
+        published: None,
+        allow_publish: false,
+        attempts: 0,
+    };
+    let call = |pin: &mut Pin,
+                install: &[u8; 32],
+                wrap: &[u8; 32],
+                trust: Checkpoint,
+                password: &str,
+                pending: Option<&[u8]>| {
+        let mut out = NativeCheckpoint::from(prior);
+        let (ptr, len) = pending.map_or((std::ptr::null(), 0), |v| (v.as_ptr(), v.len()));
+        let ok = unsafe {
+            bf_native_personal_restore_offline(
+                install,
+                wrap,
+                p.as_ptr(),
+                p.len(),
+                &trust.into(),
+                history.as_ptr(),
+                history.len(),
+                archive.as_ptr(),
+                archive.len(),
+                password.as_ptr(),
+                password.len(),
+                ptr,
+                len,
+                (pin as *mut Pin).cast(),
+                Some(stage),
+                Some(publish),
+                &mut out,
+            )
+        };
+        if !ok {
+            assert!(Checkpoint::from(out) == prior);
+        }
+        ok.then_some(Checkpoint::from(out))
+    };
+    let blocked = replacement.0.join("pending-personal.sealed");
+    std::fs::write(&blocked, b"preserve").unwrap();
+    assert!(call(&mut pin, &installation, &wrapping, prior, &credential, None).is_none());
+    assert_eq!(std::fs::read(&blocked).unwrap(), b"preserve");
+    std::fs::remove_file(blocked).unwrap();
+    assert!(
+        call(
+            &mut pin,
+            &installation,
+            &installation,
+            prior,
+            &credential,
+            None
+        )
+        .is_none()
+    );
+    assert!(
+        call(
+            &mut pin,
+            &owner.export_seed(),
+            &wrapping,
+            prior,
+            &credential,
+            None
+        )
+        .is_none()
+    );
+    let mut wrong = prior;
+    wrong.head[0] ^= 1;
+    assert!(call(&mut pin, &installation, &wrapping, wrong, &credential, None).is_none());
+    assert!(call(&mut pin, &installation, &wrapping, prior, "wrong", None).is_none());
+    assert_eq!(pin.attempts, 0);
+    assert!(call(&mut pin, &installation, &wrapping, prior, &credential, None).is_none());
+    assert!(!path.exists() && pin.published.is_none());
+    let (target, bytes) = pin.staged.clone().unwrap();
+    let mut damaged = bytes.clone();
+    damaged[0] ^= 1;
+    let retry = |pin: &mut Pin, install: &[u8; 32], wrap: &[u8; 32], sealed: &[u8]| {
+        call(pin, install, wrap, prior, &credential, Some(sealed))
+    };
+    assert!(retry(&mut pin, &installation, &wrapping, &damaged).is_none());
+    assert!(retry(&mut pin, &[56; 32], &wrapping, &bytes).is_none());
+    assert!(retry(&mut pin, &installation, &[28; 32], &bytes).is_none());
+    assert_eq!(pin.attempts, 1);
+    // A fresh valid request must not displace an already staged successor.
+    assert!(call(&mut pin, &installation, &wrapping, prior, &credential, None).is_none());
+    assert_eq!(pin.attempts, 2);
+    assert!(!path.exists());
+    assert!(retry(&mut pin, &installation, &wrapping, &bytes).is_none());
+    assert!(path.exists() && pin.published.is_none());
+    pin.allow_publish = true;
+    #[cfg(unix)]
+    {
+        let alias = path.with_extension("alias");
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(retry(&mut pin, &installation, &wrapping, &bytes).is_none());
+        std::fs::remove_file(alias).unwrap();
+    }
+    assert!(call(&mut pin, &installation, &wrapping, prior, &credential, None).is_none());
+    assert!(retry(&mut pin, &installation, &wrapping, &bytes) == Some(target));
+    let signed: History = serde_json::from_slice(&pin.published.unwrap()).unwrap();
+    let account = signed.verify_extension(prior, target)?;
+    assert!(account.active_role(&details.member).is_none());
+    let open = |at| {
+        Ledger::open(
+            &path,
+            VaultKey::from_bytes(Zeroizing::new(wrapping))?,
+            at,
+            &DeviceIdentity::from_seed(installation)?,
+        )
+    };
+    assert!(open(prior).is_err());
+    let restored = open(target)?;
+    assert!(account.active_role(&restored.device_id()?) == Some(Role::Administrator));
+    Ok(())
+}
