@@ -42,7 +42,13 @@ struct Vertex {
     @location(11) @interpolate(flat, either) cell4:vec3f,
     @location(12) @interpolate(flat, either) cell5:vec3f,
 }
-fn cabinetZ()->f32 {return select(-1.59,-2.118,scene.media.x==5.);}
+// The Penthouse uses an OLED. Let the fragment compiler discard the other
+// room bounds, fixture layouts and tube lighting, including in probe helpers.
+// The shared vertex stage and generic pipelines still read the live room.
+override PENTHOUSE:bool=false;
+fn hasPhosphor()->bool {return !PENTHOUSE && scene.phosphor[1].w>0.;}
+fn roomEra()->f32 {return select(scene.media.x,10.,PENTHOUSE);}
+fn cabinetZ()->f32 {return select(-1.59,-2.118,roomEra()==5.);}
 @vertex fn vs(@location(0) point:vec3f, @location(1) n:vec3f, @location(2) uv:vec2f,
     @location(3) material:f32, @location(4) base:vec3f, @location(5) transport:vec4f,
     @location(6) distribution:vec4f, @location(7) remaining:vec4f, @location(8) pathTint:vec4f, @builtin(instance_index) instance:u32)->Vertex {
@@ -385,10 +391,11 @@ fn probeDirection(ray:vec3f)->vec2f {
 // Blend spatially, never on a seat toggle. A given tabletop point has the
 // same irradiance for every eye. The eye affects only the reflected ray.
 fn rackWeight(at:vec3f)->f32 {
-    if(scene.media.x==5.){return smoothstep(.46,2.88,at.x)*smoothstep(-1.26,1.31,at.z);}
-    if(scene.media.x==7.){return smoothstep(.43,2.42,at.x)*smoothstep(-.78,1.3,at.z);}
-    if(scene.media.x==8.){return smoothstep(.43,2.42,-at.x)*smoothstep(-.78,1.3,at.z);}
-    if(scene.media.x==10.){return smoothstep(.035,1.34,at.x)*smoothstep(-1.7,-.61,at.z);}
+    let era=roomEra();
+    if(era==5.){return smoothstep(.46,2.88,at.x)*smoothstep(-1.26,1.31,at.z);}
+    if(era==7.){return smoothstep(.43,2.42,at.x)*smoothstep(-.78,1.3,at.z);}
+    if(era==8.){return smoothstep(.43,2.42,-at.x)*smoothstep(-.78,1.3,at.z);}
+    if(era==10.){return smoothstep(.035,1.34,at.x)*smoothstep(-1.7,-.61,at.z);}
     return 0.;
 }
 fn fieldSample(coord:vec2f)->vec3f {
@@ -410,11 +417,12 @@ fn proximity(at:vec3f,anchor:vec3f)->f32 {
     return 1.-smoothstep(.24,4.74,dot(d,d));
 }
 fn parallaxUV(at:vec3f,anchor:vec3f,st:vec2f)->vec2f {
+    let era=roomEra();
     var lower:vec3f=vec3f(-3.,0.,-2.66);
     var upper:vec3f=vec3f(3.,3.35,2.66);
-    if(scene.media.x==5.){lower.x=-4.1;upper=vec3f(6.98,3.19,3.38);}
-    if(scene.media.x==9.){lower=vec3f(-4.34,0.,-2.4);upper=vec3f(4.34,4.49,3.92);}
-    if(scene.media.x==10.){lower=vec3f(-1.755,0.,-1.8);upper=vec3f(1.755,2.09,1.26);}
+    if(era==5.){lower.x=-4.1;upper=vec3f(6.98,3.19,3.38);}
+    if(era==9.){lower=vec3f(-4.34,0.,-2.4);upper=vec3f(4.34,4.49,3.92);}
+    if(era==10.){lower=vec3f(-1.755,0.,-1.8);upper=vec3f(1.755,2.09,1.26);}
     let theta:f32=(st.x-.5)*6.2831853;
     let phi:f32=(.5-st.y)*3.14159265;
     let ray:vec3f=vec3f(sin(theta)*cos(phi),sin(phi),-cos(theta)*cos(phi));
@@ -565,19 +573,20 @@ fn jarTransmission(pos:vec3f,toFire:vec3f)->f32 {
 // Finite display apertures in the plane of the installed receiver.
 // Coordinates match the glass in stereo.rs, independent of the camera.
 fn dialLight(p:vec3f,n:vec3f,v:vec3f)->vec3f {
+    let era=roomEra();
     let offset:vec3f=p-scene.rack.xyz;
     if(scene.rack.w<=0. || dot(offset,offset)>.81){return vec3f(0.);}
     var front:vec3f=vec3f(0.,0.,-1.);
     var aperture:vec2f=vec2f(.300,.0813);
     var tint:vec3f=vec3f(1.,.51,.137);
-    if(scene.media.x==6.){front.z=1.;aperture=vec2f(.094,.146);}
-    if(scene.media.x==7.){aperture=vec2f(.240,.0787);}
-    if(scene.media.x==8.){aperture=vec2f(.250,.0705);}
-    if(scene.media.x==10.){front=vec3f(-1.,0.,0.);aperture=vec2f(.224,.058);}
-    let digital:bool=scene.media.x==7. || scene.media.x==10.;
+    if(era==6.){front.z=1.;aperture=vec2f(.094,.146);}
+    if(era==7.){aperture=vec2f(.240,.0787);}
+    if(era==8.){aperture=vec2f(.250,.0705);}
+    if(era==10.){front=vec3f(-1.,0.,0.);aperture=vec2f(.224,.058);}
+    let digital:bool=era==7. || era==10.;
     if(digital){tint=vec3f(.38,.8,.98);}
     var projection:f32=.002;
-    if(scene.media.x==6.){projection=.015;}
+    if(era==6.){projection=.015;}
     let depth:f32=dot(offset,front)-projection;
     if(depth<=0.){return vec3f(0.);}
     let centre:vec3f=front*projection+vec3f(0.,aperture.y,0.)-offset;
@@ -1278,17 +1287,14 @@ fn bodyReturn(surface:vec4f,cosine:f32)->vec3f {
     return vec4f(0.);
 }
 
-// The Penthouse has no cinema projection or other rooms' materials.
-// Specialize only those invariants. Camera, lights, film and time stay live.
-override PENTHOUSE:bool=false;
 @fragment fn fs(i:Vertex)->@location(0) vec4f {
     var houseLamp=localBulb(i);
-    if(scene.media.x==5. && i.ledFlux.w>0. && houseLamp.w>0.){
+    if(roomEra()==5. && i.ledFlux.w>0. && houseLamp.w>0.){
         let linear=filterFixture(i.p.xyz,vec3f(i.p.w,i.n.w,i.uv.z),i.ledFlux.w);
         houseLamp=vec4f(sqrt(max(vec3f(0.),linear)/max(.0000001,houseLamp.w)),houseLamp.w);
     }
     let p=i.p.xyz;let uv=i.uv.xy;let m=i.materialBatch.x;let batchId=u32(i.materialBatch.y);
-    let polished=batchId>=8u && scene.media.x==10.;
+    let polished=batchId>=8u && roomEra()==10.;
     let lookingGlass=batchId>=8u && !polished;
     var observer=scene.eye.xyz;
     let mirrorY=.731+.004*step(.133,p.x);
@@ -1296,9 +1302,10 @@ override PENTHOUSE:bool=false;
     if(lookingGlass){observer.x=2.*(-7.621)-observer.x;}
     var n=normalize(i.n.xyz);let v=normalize(observer-p);
     let tint=houseLamp.rgb*houseLamp.rgb;let level=houseLamp.w;
+    let crt=hasPhosphor();
     let cinema=!PENTHOUSE && scene.effects.z>.5;
     let hasPicture=scene.media.y>.5;
-    let era=select(i32(scene.media.x),10,PENTHOUSE);
+    let era=i32(roomEra());
     var a=i.base;var rough=.61;var shine=.046;
     var emission=vec3f(0.);
     let pitch=max(.00001,length(vec2f(dpdx(uv.y),dpdy(uv.y))));
@@ -2587,7 +2594,7 @@ override PENTHOUSE:bool=false;
             spillMask=outer*smoothstep(.001,.021,max(border.x,border.y))*sqrt(scene.effects.w);
         }
         var bounce=vec4f(0.);
-        if scene.media.w>.5 && scene.stripBox.z>0. && !cinema && scene.phosphor[1].w==0. &&
+        if scene.media.w>.5 && scene.stripBox.z>0. && !cinema && !crt &&
             (hasPicture || spillMask>0.) && (finish==0 || (finish>=195 && finish<=200) || finish>=220) {
             bounce=wallBounce(p,n,cs,sn,hasPicture,i.edgeLight);
         }
@@ -2598,7 +2605,6 @@ override PENTHOUSE:bool=false;
         if(era==10){refArea=1.5698;}
         var pictureLight=i.screenFlux.rgb*scene.effects.w*min(1.3,panelArea/refArea)
                          *(10.8-5.53*i.screenFlux.a);
-        let crt=scene.phosphor[1].w>0.;
         var tubeLight=vec3f(0.);
         var tubeSpec=vec3f(0.);
         var highlight=vec3f(0.);
@@ -2650,7 +2656,7 @@ override PENTHOUSE:bool=false;
             // separately. Release the fixed-cabinet shadow as the set
             // turns and keep the six moving source normals authoritative.
             let fixedView=1.-smoothstep(.0,.64,abs(scene.eye.w));
-            let den=1.-step(.5,abs(scene.media.x-5.));
+            let den=1.-step(.5,abs(roomEra()-5.));
             let shadow=mix(1.,min(1.,indirect.z),den*fixedView);
             let returnLight=mix(.83*min(1.,indirect.z)+.16*min(1.,indirect.w),
                 15.6*min(.124,indirect.w),den);
@@ -3209,7 +3215,7 @@ override PENTHOUSE:bool=false;
             }
         }
 
-        if(finish==255 && scene.media.x==10. && abs(p.x)<1.106 && p.z< -1.414 && p.z> -1.716 && p.y<.662 && p.y>.476){
+        if(finish==255 && roomEra()==10. && abs(p.x)<1.106 && p.z< -1.414 && p.z> -1.716 && p.y<.662 && p.y>.476){
             // Six flush walnut fronts, recessed finger pull, bookmatched
             // veneer and a rounded brass reveal. Dimensions in metres.
             let leaf:f32=(p.x+1.105)*6./2.21;
@@ -3773,7 +3779,7 @@ override PENTHOUSE:bool=false;
     var lipGlow=0.;
     // The inner lip sees the nearby phosphor through the edge of the glass.
     // Measure from the face in cabinet space, including the asymmetric bezel.
-    if (batchId==1u && (hasPicture || scene.media.z>.5) && scene.media.w>.5 && scene.phosphor[1].w>0.) {
+    if (batchId==1u && (hasPicture || scene.media.z>.5) && scene.media.w>.5 && crt) {
         let d=p-vec3f(0.,.722,cabinetZ());
         let local=vec3f(cs*d.x-sn*d.z,d.y,sn*d.x+cs*d.z)-scene.panelBox.xyz;
         let size=vec2f(scene.panelBox.w,-scene.panelBox.w*scene.aperture.x/scene.aperture.y);

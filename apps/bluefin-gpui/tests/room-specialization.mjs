@@ -35,18 +35,21 @@ try {
         let x=f32(id.x%16u)/15.; let y=f32(id.x/16u)/15.;
         let p=vec3f((x-.5)*8.,y*3.,(y-.5)*6.);
         let uv=parallaxUV(p,vec3f(.2,1.,-.3),vec2f(x,y));
-        checks[id.x*3u]=vec4f(roomEra(),cabinetZ(),rackWeight(p),0.);
+        checks[id.x*3u]=vec4f(roomEra(),cabinetZ(),rackWeight(p),select(0.,1.,hasPhosphor()));
         checks[id.x*3u+1u]=vec4f(uv,0.,0.);
         checks[id.x*3u+2u]=vec4f(dialLight(p,vec3f(0.,0.,1.),normalize(vec3f(.3,1.,1.))),0.);
       }`
     async function pipeline(source, constants) {
-      if (!source.includes('fn roomEra()')) source += '\nfn roomEra()->f32 {return scene.media.x;}\n'
       const module = device.createShaderModule({code:source+probe})
       const errors=(await module.getCompilationInfo()).messages.filter(m=>m.type==='error')
       if (errors.length) throw Error(errors.map(e=>`${e.lineNum}: ${e.message}`).join('\n'))
       return device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'check',constants}})
     }
-    const before=await pipeline(baseline,{}), generic=await pipeline(candidate,{}), specialized=await pipeline(candidate,candidate.includes('fn roomEra()')?{PENTHOUSE:1}:{})
+    // An older reference shader read these fields inline.
+    if (!baseline.includes('fn roomEra()')) baseline += '\nfn roomEra()->f32 {return scene.media.x;}\n'
+    if (!baseline.includes('fn hasPhosphor()')) baseline += '\nfn hasPhosphor()->bool {return scene.phosphor[1].w>0.;}\n'
+    const before=await pipeline(baseline,{}), generic=await pipeline(candidate,{})
+    const specialized=await pipeline(candidate,{PENTHOUSE:1})
     // The browser specializes only the color fragment, keeping one vertex transform.
     const roomModule=device.createShaderModule({code:candidate})
     const formats=['float32x3','float32x3','float32x2','float32','float32x3',
@@ -129,13 +132,21 @@ try {
     for (const era of [5,6,7,8,9,10]) {
       const values=new Float32Array(size/4)
       values.set([era,1,0,1],offsets.media)
+      const tube=era<=6
+      values[offsets.phosphor+7]=tube ? .1 : 0
       values.set([.1,.8,0,0],offsets.receiver)
       values.set([.1,.4,-.2,1],offsets.rack)
       values.set([0,.7,0,0],offsets.transport)
       const expected=await run(before,values)
-      if(expected[0]!==era || Math.abs(expected[1]-(era===5?-2.118:-1.59))>1e-5)
+      if(expected[0]!==era || expected[3]!==Number(tube) || Math.abs(expected[1]-(era===5?-2.118:-1.59))>1e-5)
         throw Error('Probe did not return the requested room uniforms')
       for(const pipeline of era===10?[generic,specialized]:[generic]) {
+        if (pipeline===specialized) {
+          // Deliberately conflict with the override. This catches helpers
+          // silently falling back to the generic room and CRT uniforms.
+          values[offsets.media]=5
+          values[offsets.phosphor+7]=.1
+        }
         const actual=await run(pipeline,values)
         for(let i=0;i<actual.length;i++) {
           const error=Math.abs(actual[i]-expected[i]);maxError=Math.max(maxError,error)

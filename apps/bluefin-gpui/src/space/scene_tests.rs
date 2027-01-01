@@ -87,7 +87,11 @@ fn decoded_media_and_all_receiver_variants_share_valid_walkable_geometry() {
                 assert!(vertices().any(|v| float(&v[12 + axis * 4..]) > 0.99));
                 assert!(vertices().any(|v| float(&v[12 + axis * 4..]) < -0.99));
             }
+            // The material shader uses the phosphor area to detect a CRT.
+            // The specialized Penthouse pipeline always takes the OLED path.
+            assert!(mesh.phosphor[1][3] >= 0.);
             if id == 5 {
+                assert_eq!(mesh.phosphor[1][3], 0.);
                 let mut depths = vertices()
                     .filter(|v| float(&v[32..]) == 53.)
                     .map(|v| float(v).to_bits())
