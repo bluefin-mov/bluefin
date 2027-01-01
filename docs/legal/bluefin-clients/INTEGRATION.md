@@ -206,3 +206,7 @@ The existing eight Apple indexes retain earlier rows and add ZIP9.9.0 and typed-
 ## Android native EPUB source supplement · 2027-01-01
 
 All three Android ABI indexes retain their earlier Rust and Maven entries and add ZIP9.9.0 and typed-path0.13.0 using existing SHA-deduplicated original license text. quick-xml0.42.0 was already indexed; escape-html adds no dependency. nix0.32.0 is locked but outside the selected Android normal-runtime graphs. third-party/native-epub-android-20270101.json records source and lock hashes, archive checksums, target-specific package/features and coverage. This supplement changes no Apple notices or indexes and establishes source notice coverage only.
+
+## Arm64 Mac Catalyst native Remote source supplement · 2027-01-01
+
+The native-remote feature selects bluefin-native-remote and its bluefin-remote-mac-capture dependency for arm64 Mac Catalyst. The existing arm64 Catalyst index now explicitly names these two first-party GPL crates and references the unchanged first-party license. The other347 selected normal-runtime packages were already covered. third-party/native-remote-macabi-20270101.json records the locked exact-revision source graph. This supplement adds no third-party dependency or notice text and does not qualify an application link or physical screen capture.

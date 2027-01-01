@@ -28,7 +28,19 @@ struct LibraryNavigationUITestFixture: UIViewControllerRepresentable {
 
     @MainActor static func makeStore() -> LibraryStore {
         let store = LibraryStore(loadSession: { nil })
-        store.explore()
+        // A UI-only guest must never depend on a simulator's saved pairing or
+        // on Keychain entitlements in an unsigned test runner.
+        store.preview = true
+        store.home = .init(resume: [], latest: MediaItem.preview, nextUp: [])
+        // Publish before attaching the SwiftUI host. viewDidLoad runs during
+        // a rendering pass and must not mutate the observed playback state.
+        if let url = MediaItem.previewAudio.previewURL {
+            do {
+                store.playback = try PlaybackController(item: .previewAudio, url: url, plan: nil, session: nil)
+            } catch {
+                store.error = error.localizedDescription
+            }
+        }
         return store
     }
 
@@ -71,18 +83,12 @@ struct LibraryNavigationUITestFixture: UIViewControllerRepresentable {
         status.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(status)
 
-        do {
-            guard store.preview, store.session == nil else {
-                throw BluefinError.message("The fixture requires an eligible guest lifetime")
-            }
-            guard let url = MediaItem.previewAudio.previewURL else {
-                throw BluefinError.message("The bundled preview audio is unavailable")
-            }
-            let playback = try PlaybackController(item: .previewAudio, url: url, plan: nil, session: nil)
-            self.playback = playback
-            store.playback = playback
-        } catch {
-            failure = error.localizedDescription
+        if !store.preview || store.session != nil {
+            failure = "The fixture requires an eligible guest lifetime"
+        } else if let original = store.playback {
+            playback = original
+        } else {
+            failure = store.error ?? "The bundled preview audio is unavailable"
         }
 
         let host = UIHostingController(rootView: AnyView(

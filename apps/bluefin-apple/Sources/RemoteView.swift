@@ -170,6 +170,9 @@ struct RemoteVideoPacket {
 }
 
 struct RemoteView: View {
+    #if os(iOS)
+    @State private var showAlternatives = false
+    #endif
     @ObservedObject private var deviceLinks = BluefinDeviceLinks.shared
     #if BLUEFIN_NATIVE_REMOTE && BLUEFIN_NATIVE_PERSONAL_REMOTE && os(iOS)
     @State private var hasMembership: Bool?
@@ -239,10 +242,22 @@ struct RemoteView: View {
             #else
             linkedDevices
             #endif
-            DisclosureGroup("Other Remote connections") {
-                otherConnections
+            // Keep the button's identifier off its children. A grouped
+            // container can mask each alternative for Voice Control.
+            Button { showAlternatives.toggle() } label: {
+                HStack {
+                    Text("Other Remote connections").multilineTextAlignment(.leading)
+                    Spacer(minLength: 8)
+                    Image(systemName: showAlternatives ? "chevron.up" : "chevron.down")
+                        .accessibilityHidden(true)
+                }
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .accessibilityIdentifier("alternateRemoteConnections")
+            .accessibilityValue(showAlternatives ? "Expanded" : "Collapsed")
+            if showAlternatives { otherConnections }
             #else
             otherConnections
             #endif

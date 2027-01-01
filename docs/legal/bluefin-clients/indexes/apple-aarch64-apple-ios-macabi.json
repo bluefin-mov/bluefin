@@ -4630,6 +4630,22 @@
         "../third-party/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt"
       ],
       "reference": "https://crates.io/crates/typed-path/0.13.0"
+    },
+    {
+      "package": "bluefin-native-remote",
+      "version": "0.1.0",
+      "texts": [
+        "../first-party/LICENSE"
+      ],
+      "reference": "https://github.com/bluefin-mov/bluefin"
+    },
+    {
+      "package": "bluefin-remote-mac-capture",
+      "version": "0.1.0",
+      "texts": [
+        "../first-party/LICENSE"
+      ],
+      "reference": "https://github.com/bluefin-mov/bluefin"
     }
   ],
   "mesh_source_supplement": "../third-party/mesh-protocol-sources-20261201.json",
@@ -4648,5 +4664,6 @@
     "combined_notice": "../third-party/texts/fa3e1d232edd7124e4512acdba1abcb55d1ad55222e1c8e6b5a1e45eb59a904d.txt",
     "evidence": "../third-party/game-runtime-20261227.json"
   },
-  "native_epub_source_supplement": "../third-party/native-epub-20270101.json"
+  "native_epub_source_supplement": "../third-party/native-epub-20270101.json",
+  "native_remote_catalyst_source_supplement": "../third-party/native-remote-macabi-20270101.json"
 }
