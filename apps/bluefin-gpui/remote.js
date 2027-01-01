@@ -557,9 +557,10 @@ const styles = [
  * @param {GatewayReview | null} review
  * @param {'view' | 'share' | 'gateway'} mode
  * @param {string} key
+ * @param {(() => void) | null} repaint
  * @returns {boolean}
  */
-export function openRemote(start, hosted, review, mode, key) {
+export function openRemote(start, hosted, review, mode, key, repaint) {
   if (!remoteAvailable() || active || document.hidden || document.querySelector('dialog[open]')) return false
   let label = deviceName(key)
   const gateway = mode === 'gateway'
@@ -1018,6 +1019,9 @@ export function openRemote(start, hosted, review, mode, key) {
       if (!track) return previewUnavailable()
       awaitPreview()
       void encodeVideo(track, canvas, saveData).catch(previewUnavailable)
+      // captureStream observes new paints. An idle GPUI window has parked
+      // its frame loop, so request one paint after the reader is attached.
+      repaint?.()
     } catch { previewUnavailable() }
   }
   /** @param {MediaStreamTrack} screen @param {HTMLCanvasElement} [surface] */

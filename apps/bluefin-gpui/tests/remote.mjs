@@ -36,6 +36,7 @@ async function fixture(native = false) {
     window.calls = []
     window.stopped = 0
     window.bluefinRemote = {active:true}
+    window.previewPaints = 0
     window.openPanel = (hosted = false, url = '', review = null, mode = url || review ? 'gateway' : 'view') => {
       meta.content = url
       return openRemote(mode === 'gateway' ? null : event => {
@@ -44,7 +45,10 @@ async function fixture(native = false) {
         window.readyLink = (intent = 'preview') => event('ready', intent, () => { window.wakes++ }, () => !window.retired)
         calls.push(mode)
         return () => { window.stopped++ }
-      }, hosted, review, mode, 'a1b2c3d4'.repeat(16))
+      }, hosted, review, mode, 'a1b2c3d4'.repeat(16), mode === 'share' ? () => {
+        window.previewPaints++
+        if (window.previewStream?.active) window.redraw?.('#1dddaa')
+      } : null)
     }
     window.RTCPeerConnection = class extends RTCPeerConnection {
       constructor(options) {
@@ -203,6 +207,7 @@ async function appPreview(saveData = false) {
     await appHost.getByRole('button', {name}).evaluate(el => el.click())
   }
   assert.equal(await appHost.evaluate(() => window.previewArgs), undefined)
+  assert.equal(await appHost.evaluate(() => previewPaints), 0)
   assert.deepEqual(await appHost.evaluate(() => [wakes, !!window.previewStream, picks]), [0,false,0])
   const quality = appHost.getByRole('checkbox',{name:'Use less data for the preview'})
   assert.equal(await quality.isChecked(), false)
@@ -210,7 +215,7 @@ async function appPreview(saveData = false) {
   await click(appHost, 'Show Bluefin preview')
   assert(await quality.isDisabled())
   assert.deepEqual(await appHost.evaluate(() => window.previewArgs), [])
-  await appHost.evaluate(() => redraw('#1dddaa'))
+  assert.equal(await appHost.evaluate(() => previewPaints), 1)
   await appHost.waitForFunction(() => wakes >= 2)
   assert(await drain(appHost, phone))
   await phone.getByText('Live Bluefin preview', {exact:true}).waitFor()

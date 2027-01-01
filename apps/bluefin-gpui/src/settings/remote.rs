@@ -47,6 +47,7 @@ extern "C" {
         review: &JsValue,
         mode: &str,
         key: &str,
+        repaint: &JsValue,
     ) -> Result<bool, JsValue>;
 }
 
@@ -97,6 +98,7 @@ pub fn open() -> bool {
             review.as_ref(),
             "gateway",
             "",
+            &JsValue::NULL,
         )
         .unwrap_or(false)
     })
@@ -157,7 +159,11 @@ pub fn listen(cx: &mut gpui::Context<super::Bluefin>) {
             }
         }
     });
+    let preview_app = cx.to_async();
     wasm_bindgen_futures::spawn_local(async move {
+        // Retain one local repaint callback for the listener's lifetime.
+        // It cannot navigate the host or grant control to the viewer.
+        let repaint = Closure::<dyn Fn()>::new(move || preview_app.refresh());
         let _ = bluefin_universal::web_client::device_links_restore().await;
         RemoteTarget::listen(accepting, prove, platform, identified, |incoming| {
             let send = send.clone();
@@ -165,7 +171,7 @@ pub fn listen(cx: &mut gpui::Context<super::Bluefin>) {
             let begin = Closure::once(move |callback: Function| {
                 start(Request::Incoming(incoming, send), callback)
             });
-            let _ = open_remote(begin.as_ref(), false, &JsValue::NULL, "share", &key);
+            let _ = open_remote(begin.as_ref(), false, &JsValue::NULL, "share", &key, repaint.as_ref());
         }).await;
     });
 }
@@ -219,7 +225,7 @@ pub fn linked(target: RemoteTarget) -> bool {
         return false;
     };
     let begin = Closure::once(move |callback: Function| start(Request::View(route, peer), callback));
-    open_remote(begin.as_ref(), false, &JsValue::NULL, "view", &key).unwrap_or(false)
+    open_remote(begin.as_ref(), false, &JsValue::NULL, "view", &key, &JsValue::NULL).unwrap_or(false)
 }
 
 struct PendingAction {
