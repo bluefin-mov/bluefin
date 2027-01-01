@@ -385,6 +385,92 @@ try {
         if (v.ended) v.currentTime = 0.1
       })
       await page.waitForFunction(v => !v.ended && !v.seeking && v.readyState >= 2, decoder)
+      // A native fullscreen player can enter PiP without using our PiP
+      // button. Replay both sides of WebKit's endfullscreen notification.
+      const handoff = await decoder.evaluate(async v => {
+        const room = document.querySelector('#bf-room')
+        const src = v.currentSrc
+        const emit = name => v.dispatchEvent(new Event(name))
+        let mode = 'inline', hidden = false
+        const visible = value => {
+          hidden = !value
+          document.dispatchEvent(new Event('visibilitychange'))
+        }
+        const set = value => {
+          mode = value
+          emit('webkitpresentationmodechanged')
+        }
+        const results = []
+        Object.defineProperty(document,'hidden',{configurable:true,get:()=>hidden})
+        Object.defineProperties(v,{
+          webkitPresentationMode:{configurable:true,get:()=>mode},
+          webkitEnterFullscreen:{configurable:true,value(){
+            mode = 'fullscreen'
+            emit('webkitbeginfullscreen')
+            emit('webkitpresentationmodechanged')
+          }},
+          webkitSetPresentationMode:{configurable:true,value:set}
+        })
+        try {
+          for (const order of ['hidden-first','pip-first','end-first','standard-first']) {
+            room.querySelector('[data-key=expand]').click()
+            const enabled = mode === 'fullscreen' && !v.hasAttribute('disablepictureinpicture')
+            if (order === 'hidden-first') visible(false)
+            if (order === 'end-first') {
+              emit('webkitendfullscreen')
+              await new Promise(resolve => setTimeout(resolve, 60))
+            }
+            if (order === 'standard-first') emit('enterpictureinpicture')
+            set('picture-in-picture')
+            if (order !== 'end-first') emit('webkitendfullscreen')
+            visible(false)
+            const kept = enabled && mode === 'picture-in-picture' && !v.hasAttribute('disablepictureinpicture') &&
+              v.dataset.nativePlayer === 'pip' && v.dataset.bluefinPip === 'active'
+            visible(true)
+            set('inline')
+            emit('leavepictureinpicture')
+            results.push(kept && v.hasAttribute('disablepictureinpicture') && !v.hasAttribute('data-native-player') &&
+              v.isConnected && !v.srcObject && v.currentSrc === src && room === document.querySelector('#bf-room'))
+          }
+          // TV, Done, then the room PiP button. An end event before
+          // inline must not consume the new gesture. While hidden, mode
+          // changes belong to the original PiP presentation.
+          for (const order of ['end-first','leave-first','begin-first','hidden-restore']) {
+            room.querySelector('[data-key=expand]').click()
+            if (order === 'end-first') emit('webkitendfullscreen')
+            set('inline')
+            if (order !== 'end-first') emit('webkitendfullscreen')
+            room.querySelector('[data-key=pip]').click()
+            const started = mode === 'picture-in-picture' && v.dataset.nativePlayer === 'pip'
+            visible(false)
+            if (order === 'leave-first') emit('leavepictureinpicture')
+            if (order === 'begin-first') emit('webkitbeginfullscreen')
+            set('fullscreen')
+            const kept = mode === 'fullscreen' && v.dataset.nativePlayer === 'pip' &&
+              !v.hasAttribute('disablepictureinpicture') && v.dataset.bluefinPip === 'active'
+            if (order !== 'hidden-restore') set('picture-in-picture')
+            visible(true)
+            if (order === 'hidden-restore') {
+              await new Promise(resolve => setTimeout(resolve, 300))
+            } else {
+              if (order === 'leave-first') emit('leavepictureinpicture')
+              if (order === 'begin-first') emit('webkitbeginfullscreen')
+              set('fullscreen')
+            }
+            results.push(started && kept && mode === 'inline' && v.hasAttribute('disablepictureinpicture') &&
+              !v.hasAttribute('data-native-player') && !v.hasAttribute('data-bluefin-pip') &&
+              v.isConnected && !v.srcObject && v.currentSrc === src && v.paused &&
+              room === document.querySelector('#bf-room'))
+          }
+        } finally {
+          delete document.hidden
+          delete v.webkitPresentationMode
+          delete v.webkitEnterFullscreen
+          delete v.webkitSetPresentationMode
+        }
+        return results
+      })
+      assert.deepEqual(handoff,Array(8).fill(true))
       // Simulate a host ignoring the opt-out on app switch, then an
       // intentional PiP request on the same, genuinely decoded video.
       const pip = await decoder.evaluate(v => {
@@ -409,7 +495,6 @@ try {
         v.dispatchEvent(new Event('webkitpresentationmodechanged'))
         result.push(mode)
         document.querySelector('#bf-room [data-key=pip]').click()
-        mode = 'picture-in-picture'
         document.dispatchEvent(new Event('visibilitychange'))
         result.push(mode)
         result.push(disabled())
@@ -444,6 +529,20 @@ try {
       })
       assert.deepEqual(native,[true,true,true,true,true])
       if (roomFrames) {
+        // Explicit fixture and TV lighting belong to the profile, not the
+        // lifetime of the canvas or a transient playback fade.
+        await page.evaluate(() => {
+          const set = (id,value) => {
+            const el = document.getElementById(id)
+            el.value = value
+            for (const type of ['input','change']) el.dispatchEvent(new Event(type,{bubbles:true}))
+          }
+          document.querySelector('#bf-room [data-key=lighting]').click()
+          set('bulb-level',43)
+          set('bf-screen-light',71)
+          document.querySelector('#bf-room [data-key=panel-done]').click()
+        })
+        assert.equal(await page.evaluate(() => bluefinPreferences.getItem('bluefin.gpui.auto-dim.v1')), 'off')
         // Paused presentations cannot rely on the next timeupdate for their toolbar.
         const pausedAt = await decoder.evaluate(v => v.currentTime)
         await decoder.evaluate(v => v.dispatchEvent(new Event('volumechange')))
@@ -456,6 +555,11 @@ try {
         await page.locator('#bf-rooms .room-mode [data-action=rooms-on]').click()
         await page.waitForSelector('#bf-room[data-ready]', {timeout:45000})
         assert.equal(await page.evaluate(() => bluefinPreferences.getItem('bluefin.gpui.rooms')), 'on')
+        await page.locator('#bf-room [data-key=lighting]').evaluate(el => el.click())
+        assert.equal(await page.locator('#bf-room [data-key=fade]').getAttribute('aria-pressed'), 'false')
+        assert.equal(await page.locator('#bulb-level').inputValue(), '43')
+        assert.equal(await page.locator('#bf-screen-light').inputValue(), '71')
+        await page.locator('#bf-room [data-key=panel-done]').first().evaluate(el => el.click())
         assert(await decoder.evaluate(v => v.isConnected && v.paused && !v.hasAttribute('data-bluefin-direct')))
         assert(Math.abs(await decoder.evaluate(v => v.currentTime) - pausedAt) < 0.05)
       }

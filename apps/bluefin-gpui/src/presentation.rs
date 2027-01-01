@@ -21,9 +21,14 @@ fn mode(video: &HtmlVideoElement) -> Option<String> {
 const PIP: &str = "data-bluefin-pip";
 const DISABLE_PIP: &str = "disablepictureinpicture";
 const FLOATING: &str = "picture-in-picture";
+// WebKit can transition directly from the system player to PiP on app
+// switch. Only a user-opened native decoder may carry this permission.
+const FROM_FULLSCREEN: &str = "fullscreen";
+const PIP_EXIT: &str = "data-pip-exit";
 const PIP_RETURN: &str = "data-pip-return";
 
 pub(crate) fn inline_only(video: &HtmlVideoElement) {
+    let _ = video.remove_attribute(PIP_EXIT);
     let _ = video.remove_attribute(PIP);
     if video.get_attribute(NATIVE).as_deref() == Some("pip") {
         let _ = video.remove_attribute(NATIVE);
@@ -61,7 +66,9 @@ fn can_pop_out(video: &HtmlVideoElement) -> bool {
 }
 
 pub(crate) fn request_pip(video: &HtmlVideoElement, failed: impl FnOnce() + 'static) {
-    if video.has_attribute(PIP) {
+    // Done can arrive before the final inline mode notification. An
+    // explicit tap supersedes the short automatic handoff window.
+    if video.get_attribute(PIP).is_some_and(|ticket| !ticket.starts_with("handoff-")) {
         return;
     }
     if !can_pop_out(video) {
@@ -77,6 +84,9 @@ pub(crate) fn request_pip(video: &HtmlVideoElement, failed: impl FnOnce() + 'sta
     super::television::hide(video);
     clear_tube(video);
     let _ = video.set_attribute(NATIVE, "pip");
+    // Commit the intrinsic video box before WebKit snapshots the layer.
+    // This one layout read stays inside the gesture, never on the frame loop.
+    let _ = video.offset_width();
     // Safari's presentation API must run in this gesture. Falling back to it
     // after a rejected Promise can lose the browser's user activation.
     let webkit = mode(video).is_some()
@@ -125,30 +135,68 @@ pub(crate) fn request_pip(video: &HtmlVideoElement, failed: impl FnOnce() + 'sta
     }
 }
 
+fn finish_pip(video: &HtmlVideoElement) {
+    inline_only(video);
+    // On a real restore WebKit may offer the fullscreen surface. Return
+    // to the mounted room only after the page is in the foreground.
+    if mode(video).as_deref() == Some("fullscreen") {
+        let _ = video.set_attribute(PIP_RETURN, "");
+        let _ = method(video, "webkitSetPresentationMode")
+            .and_then(|set| set.call1(video, &"inline".into()).ok());
+    }
+}
+
+fn check_pip_exit(video: &HtmlVideoElement) {
+    // The leave, beginfullscreen and mode events can straddle a switch
+    // to another app. Do not project the decoder back onto a hidden room.
+    let token = now().to_string();
+    let _ = video.set_attribute(PIP_EXIT, &token);
+    if video.owner_document().is_none_or(|doc| doc.hidden()) {
+        return;
+    }
+    let video = video.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        delay(180).await;
+        if video.get_attribute(PIP_EXIT) == Some(token)
+            && video.is_connected()
+            && video.owner_document().is_some_and(|doc| !doc.hidden())
+        {
+            finish_pip(&video);
+        }
+    });
+}
+
 pub(crate) fn pip_event(video: &HtmlVideoElement, kind: &str) {
     match kind {
-        "leavepictureinpicture" | "emptied" | "ended" | "error" => return inline_only(video),
-        "enterpictureinpicture" => (),
-        "webkitpresentationmodechanged" if mode(video).as_deref() == Some(FLOATING) => (),
-        // Safari can restore its PiP window as native fullscreen when the
-        // application is selected again. Restore the mounted room instead.
-        "webkitpresentationmodechanged"
-            if mode(video).as_deref() == Some("fullscreen")
-                && video.get_attribute(NATIVE).as_deref() == Some("pip") =>
-        {
-            let _ = video.set_attribute(PIP_RETURN, "");
-            inline_only(video);
-            let _ = method(video, "webkitSetPresentationMode")
-                .and_then(|set| set.call1(video, &"inline".into()).ok());
+        "emptied" | "ended" | "error" => return inline_only(video),
+        "visibilitychange" | "pageshow" if video.has_attribute(PIP_EXIT) => {
+            if mode(video).as_deref() == Some(FLOATING) {
+                let _ = video.remove_attribute(PIP_EXIT);
+            } else {
+                check_pip_exit(video);
+            }
             return;
         }
-        "webkitpresentationmodechanged"
-            if video.get_attribute(PIP).as_deref() == Some("active") =>
+        "enterpictureinpicture" => (),
+        "webkitpresentationmodechanged" if mode(video).as_deref() == Some(FLOATING) => (),
+        "leavepictureinpicture" | "webkitpresentationmodechanged"
+            if video.get_attribute(NATIVE).as_deref() == Some("pip") =>
         {
-            return inline_only(video);
+            let state = mode(video);
+            if state.is_none() {
+                return inline_only(video);
+            }
+            if video.owner_document().is_some_and(|doc| !doc.hidden())
+                && video.paused() && state.as_deref() != Some(FLOATING)
+            {
+                return finish_pip(video);
+            }
+            return check_pip_exit(video);
         }
+        "leavepictureinpicture" => return inline_only(video),
         _ => return,
     }
+    let _ = video.remove_attribute(PIP_EXIT);
     if video.has_attribute(PIP)
         && video.ready_state() >= 2
         && video.video_width() > 0
@@ -156,7 +204,13 @@ pub(crate) fn pip_event(video: &HtmlVideoElement, kind: &str) {
         && !video.ended()
         && video.error().is_none()
     {
+        // Promote the ticket before retiring fullscreen so cancel does
+        // not restore the inline opt-out during an active native handoff.
         let _ = video.set_attribute(PIP, "active");
+        if video.get_attribute(NATIVE).as_deref() != Some("pip") {
+            cancel(video);
+            let _ = video.set_attribute(NATIVE, "pip");
+        }
         return;
     }
     inline_only(video);
@@ -183,7 +237,10 @@ pub(crate) fn pip_event(video: &HtmlVideoElement, kind: &str) {
 }
 
 pub(super) fn cancel(video: &HtmlVideoElement) {
-    for name in [NATIVE, INTENT, RETURN, REQUEST, PIP_RETURN] {
+    if video.get_attribute(PIP).as_deref() == Some(FROM_FULLSCREEN) {
+        inline_only(video);
+    }
+    for name in [NATIVE, INTENT, RETURN, REQUEST, PIP_RETURN, PIP_EXIT] {
         let _ = video.remove_attribute(name);
     }
 }
@@ -215,6 +272,14 @@ fn begin(video: &HtmlVideoElement) {
 }
 
 pub(super) fn event(video: &HtmlVideoElement, kind: &str) {
+    // A PiP restore can also send beginfullscreen first. Let pip_event
+    // settle the transition before allowing fullscreen to own the video.
+    if matches!(kind, "webkitbeginfullscreen" | "fullscreenchange" | "webkitfullscreenchange"
+        | "webkitpresentationmodechanged")
+        && video.get_attribute(NATIVE).as_deref() == Some("pip")
+    {
+        return;
+    }
     if video.has_attribute(PIP_RETURN) {
         if mode(video).as_deref() == Some("inline")
             || matches!(kind, "ended" | "error" | "emptied")
@@ -264,6 +329,22 @@ pub(super) fn event(video: &HtmlVideoElement, kind: &str) {
         && video.get_attribute(INTENT).is_some_and(|intent| {
             intent == "playing" || intent.parse::<f64>().is_ok_and(|at| now() - at <= 450.)
         });
+    // WebKit may send endfullscreen before the PiP notification. Keep
+    // permission briefly while the mode is changing or the tab is hidden.
+    if video.get_attribute(PIP).as_deref() == Some(FROM_FULLSCREEN)
+        && (mode(video).as_deref() != Some("inline")
+            || video.owner_document().is_some_and(|d| d.hidden()))
+    {
+        let token = format!("handoff-{}", now());
+        let _ = video.set_attribute(PIP, &token);
+        let pending = video.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            delay(1200).await;
+            if pending.get_attribute(PIP) == Some(token) {
+                inline_only(&pending);
+            }
+        });
+    }
     cancel(video);
     inline(video);
     if !resume {
@@ -305,6 +386,10 @@ pub(crate) fn open(video: &HtmlVideoElement) {
     // Reveal the original decoder in the activation callback. The room
     // may be drawing video into a mesh or projecting a DOM video plane.
     begin(video);
+    if can_pop_out(video) && mode(video).is_some() {
+        let _ = video.set_attribute(PIP, FROM_FULLSCREEN);
+        let _ = video.remove_attribute(DISABLE_PIP);
+    }
     let ticket = now().to_string();
     let _ = video.set_attribute(REQUEST, &ticket);
     video.set_controls(true);

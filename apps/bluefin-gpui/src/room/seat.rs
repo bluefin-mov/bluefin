@@ -128,6 +128,7 @@ impl Bluefin {
                 .set(f32::from(case.bottom()) / f32::from(size.height).max(1.));
             base = base.child(self.backlight(fixture, cx));
         }
+        let fixed_tv = ready.is_some();
         let tube = ready.is_some() && matches!(index, 0 | 5 | 6 | 7 | 8);
         let options = host::television::Options {
             lines: self.room.lines,
@@ -149,6 +150,7 @@ impl Bluefin {
                         host::television::hide(&video);
                         return;
                     }
+                    host::television::flag(&video, "data-fixed-tv", fixed_tv);
                     host::place_video(&video, screen, 0.);
                     if tube {
                         let raster = options.lines.then(|| {

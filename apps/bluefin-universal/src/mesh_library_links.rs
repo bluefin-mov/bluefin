@@ -2290,9 +2290,9 @@ pub(crate) async fn change_access(
     profile: &Profile,
     peer: Peer,
     route: &str,
-    collection: Option<Collection>,
+    review: Option<(Collection, &str)>,
 ) -> Result<()> {
-    let grant = collection.is_some();
+    let grant = review.is_some();
     if !profile.peers.contains(&peer) || !valid_id(route) || profile.mesh_paused {
         return Err("This device is unavailable.".into());
     }
@@ -2301,8 +2301,16 @@ pub(crate) async fn change_access(
     if permission(&store.journal, peer, route) != Some(grant) {
         return Err("Sharing changed. Review the current access.".into());
     }
-    if let Some(choice) = collection {
+    if let Some((choice, selection)) = review {
         let owner = sharing_owner(route).await?;
+        let choices = share_choices(route).await?;
+        let key = crate::connect::access_key(&peer, route, true);
+        if consent_epoch() != stamp
+            || choices.selection != viewer_selection(&owner, stamp)
+            || choices.grant_selection(&key, choice).as_deref() != Some(selection)
+        {
+            return Err("The device, library or permissions changed. Review sharing again.".into());
+        }
         let installation = DeviceIdentity::from_seed(profile.seed)
             .map_err(|_| failure())?
             .listener_endpoint_id()
@@ -2504,9 +2512,7 @@ pub(crate) async fn panel(state: &Value) -> Result<(Value, Vec<crate::connect::D
                     {
                         continue;
                     }
-                    let key = hex(&Sha256::digest(format!(
-                        "bluefin-access/{id}/{route}/{grant}"
-                    )));
+                    let key = crate::connect::access_key(&linked, route, grant);
                     device.access.push(crate::connect::Access {
                         key,
                         label: label.into(),

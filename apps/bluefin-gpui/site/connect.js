@@ -797,6 +797,7 @@ export function closeConnect() {
   text('review','')
   get('recovery').open = false
   text('backup-note','')
+  shareDraft = undefined
   state = lastPeers = justLinked = undefined
   linked = false
 }
@@ -813,6 +814,9 @@ function element(tag, value) {
   return node
 }
 
+// Connect and its settings sheet can both show the same review. Peer activity
+// redraws both lists. Only keep choices for this exact menu, never a new one.
+let shareDraft
 function deviceRow(device, share, statusOnly = false) {
   const row = document.createElement('article')
   row.className = 'peer'
@@ -876,19 +880,42 @@ function deviceRow(device, share, statusOnly = false) {
         const mode = select('Access',share.allowFriend ?
           [['friend','Friend'],['read','Read only']] : [['read','Read only']])
         const info = element('p','')
+        const draft = shareDraft ??= {
+          folder: folder.value, mode: mode.value, submitted: false, controls: new Map()
+        }
+        const current = () => draft === shareDraft && confirm.isConnected &&
+          !draft.submitted && !receiveOnly() && !changingLinks(state)
+        const sync = () => {
+          for (const [button,render] of draft.controls) {
+            if (button.isConnected) render()
+            else draft.controls.delete(button)
+          }
+        }
         const confirm = button('Confirm sharing', () => {
-          if (confirm.disabled || !folder.value) return
-          confirm.disabled = true
-          send('grant', JSON.stringify([access.key, Number(folder.value), mode.value === 'friend']))
+          if (!current() || confirm.disabled || !draft.folder ||
+              folder.value !== draft.folder || mode.value !== draft.mode) return
+          draft.submitted = true
+          sync()
+          send('grant', JSON.stringify([access.key, Number(draft.folder), draft.mode === 'friend', share.id]))
         })
         confirm.className = 'primary'
         const explain = () => {
-          confirm.disabled = !folder.value
+          folder.value = draft.folder
+          mode.value = draft.mode
+          confirm.disabled = draft.submitted || !folder.value
+          folder.disabled = mode.disabled = draft.submitted
           info.textContent = mode.value === 'friend' ?
             'Browse, stream with server conversion and invite read-only viewers. Requests and private storage depend on server settings. The library owner can see requests. No Remote or machine access.' :
             'Browse and play compatible files directly. No requests, server conversion, storage, further sharing or Remote.'
         }
-        folder.onchange = mode.onchange = explain
+        folder.onchange = mode.onchange = () => {
+          if (!current()) return
+          draft.folder = folder.value
+          draft.mode = mode.value
+          sync()
+        }
+        sync()
+        draft.controls.set(confirm,explain)
         explain()
         actions.append(info, cancel, confirm)
         return
@@ -971,6 +998,9 @@ function renderViewer(next) {
 
 function renderConnect(next) {
   const opening = !dialog.open
+  if (opening || !next.share || JSON.stringify(next.share) !== JSON.stringify(state?.share)) {
+    shareDraft = undefined
+  }
   const view = s => JSON.stringify([s?.viewer,s?.shareable,s?.libraries])
   if (opening || view(next) !== view(state)) renderViewer(next)
   const hasQR = !!get('link').value && next.issuing

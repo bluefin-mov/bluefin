@@ -1414,6 +1414,9 @@ impl Scene {
                         self.sync_led();
                         self.wake();
                     }
+                    if kind == "change" && self.party.borrow().is_none() {
+                        lights.save();
+                    }
                 }
                 return;
             }
@@ -1557,7 +1560,14 @@ impl Scene {
                 if kind == "pointerup" || kind == "pointercancel" {
                     self.drag.set(None);
                     if self.tap.replace(false) && kind == "pointerup" {
-                        let hit = self.device_hit(x, y);
+                        // Touch selects the object under the initial contact.
+                        // A permitted thumb roll can finish just outside the glass
+                        // or start on the wall and end over the screen.
+                        let hit = if e.pointer_type() == "touch" {
+                            self.device_hit(ax, ay)
+                        } else {
+                            self.device_hit(x, y)
+                        };
                         if !self.screen
                             && self.receiver.get()
                             && !self.follower()
@@ -1777,6 +1787,9 @@ impl Scene {
                 "quieter" => send(Command::Volume(-0.1)),
                 _ => self.shared(k),
             }
+            if matches!(k, "fade" | "power" | "dim" | "bright" | "auto" | "color") {
+                self.save_auto_dim();
+            }
         }
         if matches!(kind.as_str(), "wheel" | "keydown" | "click") {
             self.mark_camera();
@@ -1929,7 +1942,7 @@ impl Gallery {
             dirty: Cell::new(true),
             closed: Cell::new(false),
             profiles: RefCell::default(),
-            bulbs: RefCell::default(),
+            bulbs: RefCell::new(controls::fixtures()),
             fixture_fades: Default::default(),
             rendered_bulbs: Cell::new(Default::default()),
             manual_fade: Default::default(),
@@ -1938,7 +1951,7 @@ impl Gallery {
             lamp: Cell::new(ui.room.lamp()),
             leds: Cell::new(ui.room.leds),
             faded: Cell::new(ui.room.lamp()[3]),
-            auto_dim: Cell::new(true),
+            auto_dim: Cell::new(controls::auto_dim()),
             auto_white: Cell::new(ui.room.auto_white),
             entered: Cell::new(0.),
             on_demand: screen && song.is_none() && ui.playing.as_ref()?.shelf != Shelf::Live,
@@ -2302,6 +2315,8 @@ impl Bluefin {
             self.playing.as_ref().is_some_and(Tile::screen_media) || self.sing.has_screen();
         let record = self.music.expanded();
         let (tx, mut rx) = mpsc::unbounded();
+        self.room.restore_lamp();
+        self.room.refresh_light(cx);
         let Some(gallery) = Gallery::new(self, media.clone(), screen, record, primary, tx, cx)
         else {
             flag(&media, "data-plain-player", true);
@@ -2351,6 +2366,9 @@ impl Bluefin {
                             )),
                             Command::Light(key) => {
                                 ui.room.adjust(key);
+                                if scene.party.borrow().is_none() {
+                                    ui.room.save_lamp();
+                                }
                                 ui.room.refresh_light(cx);
                                 scene.lamp.set(ui.room.lamp());
                                 scene.auto_white.set(ui.room.auto_white);

@@ -801,6 +801,20 @@ impl Controls {
                     } else if panel.has_attribute("data-edit") {
                         tray(&panel, "playback");
                         idle.reveal(&panel, &v);
+                    } else if !super::direct(&v)
+                        && v.has_attribute("data-fixed-tv")
+                        && event.dyn_ref::<web_sys::MouseEvent>().is_some_and(|click| {
+                            // The fallback's transparent button covers the entire
+                            // room. Only the actual TV should open the decoder.
+                            let screen = v.get_bounding_client_rect();
+                            let x = f64::from(click.client_x());
+                            let y = f64::from(click.client_y());
+                            x >= screen.left() && x < screen.right()
+                                && y >= screen.top() && y < screen.bottom()
+                        })
+                    {
+                        presentation::open(&v);
+                        let _ = tx.unbounded_send(Update::State);
                     } else if panel.has_attribute("data-away") {
                         idle.reveal(&panel, &v);
                     } else {

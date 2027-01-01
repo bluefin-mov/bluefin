@@ -35,6 +35,7 @@ pub(super) struct Browser {
     share: Option<Share>,
     viewer: Option<Share>,
     choice_id: u32,
+    share_id: u32,
 }
 
 struct Share {
@@ -168,12 +169,12 @@ impl Bluefin {
                     return;
                 };
                 let (key, selection) = if kind == "grant" {
-                    let Ok((key, index, friend)) =
-                        serde_json::from_str::<(String, usize, bool)>(&value)
+                    let Ok((key, index, friend, review_id)) =
+                        serde_json::from_str::<(String, usize, bool, u32)>(&value)
                     else {
                         return;
                     };
-                    (key, Some((index, friend)))
+                    (key, Some((index, friend, review_id)))
                 } else {
                     (value, None)
                 };
@@ -190,6 +191,7 @@ impl Bluefin {
                 };
                 let panel = &mut self.settings.web_pair;
                 if kind == "choose" && access.grant {
+                    panel.share_id = panel.share_id.wrapping_add(1);
                     panel.share = Some(Share {
                         key,
                         loading: Some(instance::run(connect::share_choices(access.route.clone()))),
@@ -200,7 +202,7 @@ impl Bluefin {
                     return;
                 }
                 let collection = match selection {
-                    Some((index, friend)) if access.grant => {
+                    Some((index, friend, id)) if access.grant && id == panel.share_id => {
                         let Some(choices) = panel
                             .share
                             .as_ref()
@@ -216,7 +218,11 @@ impl Bluefin {
                             return;
                         }
                         choice.friend_access = friend;
-                        Some(choice)
+                        let Some(selection) = choices.grant_selection(&key, choice) else {
+                            self.settings.note = "Review the library and access level again.".into();
+                            return;
+                        };
+                        Some((choice, selection))
                     }
                     None if kind == "access" && !access.grant => None,
                     _ => return,
@@ -495,7 +501,7 @@ impl Bluefin {
             }
         }
         let share = panel.share.as_ref().map(|s| json!({
-            "key": s.key, "loading": s.loading.is_some(), "error": s.error,
+            "id": panel.share_id, "key": s.key, "loading": s.loading.is_some(), "error": s.error,
             "allowFriend": s.choices.as_ref().is_some_and(|c| c.allow_friend),
             "folders": s.choices.iter().flat_map(|c| c.folders.iter().map(|(_,label)|label)).collect::<Vec<_>>(),
         }));

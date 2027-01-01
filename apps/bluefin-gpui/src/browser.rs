@@ -540,8 +540,14 @@ impl Checkpoint {
             let _ = media.add_event_listener_with_callback(kind, listener.as_ref().unchecked_ref());
         }
         if let Some(w) = web_sys::window() {
-            let _ =
-                w.add_event_listener_with_callback("pagehide", listener.as_ref().unchecked_ref());
+            for kind in ["pagehide", "pageshow"] {
+                let _ = w.add_event_listener_with_callback(kind, listener.as_ref().unchecked_ref());
+            }
+        }
+        if let Some(doc) = media.owner_document() {
+            let _ = doc.add_event_listener_with_callback(
+                "visibilitychange", listener.as_ref().unchecked_ref(),
+            );
         }
         Some(Self {
             _controls: controls,
@@ -576,8 +582,16 @@ impl Checkpoint {
                 .remove_event_listener_with_callback(kind, self.listener.as_ref().unchecked_ref());
         }
         if let Some(w) = web_sys::window() {
-            let _ = w.remove_event_listener_with_callback(
-                "pagehide",
+            for kind in ["pagehide", "pageshow"] {
+                let _ = w.remove_event_listener_with_callback(
+                    kind,
+                    self.listener.as_ref().unchecked_ref(),
+                );
+            }
+        }
+        if let Some(doc) = media.owner_document() {
+            let _ = doc.remove_event_listener_with_callback(
+                "visibilitychange",
                 self.listener.as_ref().unchecked_ref(),
             );
         }

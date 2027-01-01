@@ -222,6 +222,30 @@ impl Default for VideoLeds {
     }
 }
 impl VideoLeds {
+    #[cfg(target_family = "wasm")]
+    const KEY: &str = "bluefin.gpui.tv-backlights.v1";
+
+    #[cfg(target_family = "wasm")]
+    pub(super) fn restore(&mut self) {
+        if let Ok(s) = host::store()
+            && let Ok(Some(raw)) = s.get_item(Self::KEY)
+            && raw.len() <= 128
+            && let Ok(level) = serde_json::from_str::<[u8; 11]>(&raw)
+            && level.iter().all(|v| (1..=100).contains(v))
+        {
+            self.level = level;
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(super) fn save(self) {
+        if let Ok(s) = host::store()
+            && let Ok(raw) = serde_json::to_string(&self.level)
+        {
+            let _ = s.set_item(Self::KEY, &raw);
+        }
+    }
+
     pub(super) fn level(self, tv: usize) -> u8 {
         self.level[tv]
     }
@@ -331,6 +355,36 @@ pub(crate) enum Light {
     Auto,
 }
 impl Room {
+    #[cfg(target_family = "wasm")]
+    const LAMP: &str = "bluefin.gpui.house-light.v1";
+
+    #[cfg(target_family = "wasm")]
+    pub(super) fn save_lamp(&self) {
+        let controls = (self.level, self.previous, self.hue, self.auto_white);
+        if let Ok(s) = host::store()
+            && let Ok(v) = serde_json::to_string(&controls)
+        {
+            let _ = s.set_item(Self::LAMP, &v);
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(super) fn restore_lamp(&mut self) {
+        self.leds.restore();
+        if let Ok(s) = host::store()
+            && let Ok(Some(v)) = s.get_item(Self::LAMP)
+            && v.len() < 64
+            && let Ok((level, previous, hue, auto)) =
+                serde_json::from_str::<(u8, u8, usize, bool)>(&v)
+            && level <= 5 && (1..=5).contains(&previous) && hue < HUES.len()
+        {
+            self.level = level;
+            self.previous = previous;
+            self.hue = hue;
+            self.auto_white = auto;
+        }
+    }
+
     pub(crate) fn adjust(&mut self, key: Light) {
         match key {
             Light::Power => {

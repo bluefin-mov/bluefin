@@ -1,3 +1,14 @@
+/* WebKit can hand the inline layer to the system window. Keep its box
+   at the movie's intrinsic ratio during PiP, including a change of orientation.
+   Both the mini player and the 3D TV use the same live decoder. */
+body > video[data-native-player=pip]:not([hidden]) {
+ position:fixed!important;inset:0!important;margin:auto!important;display:block!important;
+ width:auto!important;height:auto!important;max-width:100%!important;max-height:100%!important;
+ aspect-ratio:auto!important;object-fit:contain!important;transform:none!important;translate:none!important;
+ opacity:1!important;visibility:visible!important;clip-path:none!important;filter:none!important;
+ border-radius:0!important;background:transparent!important;pointer-events:none!important;
+ z-index:34!important;transition:none!important
+}
 :is(#bf-tv,#bf-room) {--bf-player-brand:#8088a5;--bf-player-selection:rgba(128,136,165,.43);--bf-player-edge:rgba(167,175,206,.52);--bf-player-glass:rgba(4,8,16,.63);--bf-glass-filter:blur(16px) saturate(.90);color-scheme:dark;font:600 13px/1.15 Inter,system-ui,sans-serif;color:#f5f6fa;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
 :is(#bf-tv,#bf-room) button {all:unset;box-sizing:border-box;display:flex;align-items:center;justify-content:center;cursor:pointer;pointer-events:auto;touch-action:manipulation;text-align:center}
 :is(#bf-tv,#bf-room) button:focus-visible {outline:none;box-shadow:inset 0 0 0 1px var(--bf-player-edge)}

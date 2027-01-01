@@ -1028,15 +1028,16 @@ impl Owner {
                     ref route,
                     grant,
                     collection,
+                    ref selection,
                     ..
                 } = command
                 {
-                    if grant != collection.is_some() {
+                    if grant != collection.is_some() || grant != selection.is_some() {
                         return Err(
                             "Choose one library and review its access before sharing.".into()
                         );
                     }
-                    crate::mesh::library_links::change_access(&next, peer, route, collection)
+                    crate::mesh::library_links::change_access(&next, peer, route, collection.zip(selection.as_deref()))
                         .await?;
                 } else {
                     crate::mesh::library_links::stop_sharing(peer).await?;
@@ -1107,6 +1108,7 @@ enum Command {
         route: String,
         grant: bool,
         collection: Option<crate::library_handoff::Collection>,
+        selection: Option<String>,
     },
     StopSharing {
         id: String,

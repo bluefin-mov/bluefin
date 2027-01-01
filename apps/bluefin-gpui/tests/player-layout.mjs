@@ -53,6 +53,35 @@ try {
       }, id)
       await checkLayout(retired)
     }
+    // Capture the layer that WebKit would hand off after exiting fullscreen.
+    // A poster supplies intrinsic video dimensions without a codec dependency.
+    for (const [w,h] of [[640,360],[640,480],[360,640]]) {
+      await page.evaluate(([w,h]) => {
+        const canvas = document.createElement('canvas')
+        canvas.width = w
+        canvas.height = h
+        const decoder = document.createElement('video')
+        decoder.poster = canvas.toDataURL()
+        decoder.style.cssText = 'position:absolute;width:1024px;height:1024px;opacity:0;transform:scale(0);clip-path:circle(10%)'
+        decoder.setAttribute('data-room-plane','')
+        decoder.dataset.nativePlayer = 'pip'
+        document.body.append(decoder)
+      },[w,h])
+      for (const [width,height] of [[390,844],[844,390]]) {
+        await page.setViewportSize({width,height})
+        await page.waitForFunction(([w,h]) => {
+          const v = document.querySelector('video[data-native-player=pip]')
+          const box = v.getBoundingClientRect()
+          const style = getComputedStyle(v)
+          return box.width > 0 && box.height > 0 &&
+            box.width <= innerWidth + 1 && box.height <= innerHeight + 1 &&
+            Math.abs(box.width/box.height-w/h)<.01 && style.pointerEvents==='none' &&
+            style.opacity==='1' && style.visibility==='visible' &&
+            style.transform==='none' && style.clipPath==='none'
+        }, [w,h], {timeout:3000})
+      }
+      await page.evaluate(() => document.querySelector('video[data-native-player=pip]').remove())
+    }
     async function checkLayout(retired) {
       for (const [width,height] of viewports) {
         await page.setViewportSize({width,height})

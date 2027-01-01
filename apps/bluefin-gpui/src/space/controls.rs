@@ -5,6 +5,35 @@ use geometry::fixtures::{Bulb, COUNTS, names};
 #[derive(Default, Clone)]
 pub(super) struct Groups([Vec<(String, u32)>; 6]);
 const GROUP_KEY: &str = "bluefin.gpui.light-groups.v1";
+const DIM_KEY: &str = "bluefin.gpui.auto-dim.v1";
+
+// A presentation (or a new episode) may create another Scene. Save only
+// deliberate local changes, never a transient fade or a party command.
+pub(super) fn auto_dim() -> bool {
+    host::store().ok().and_then(|s| s.get_item(DIM_KEY).ok().flatten()).as_deref() != Some("off")
+}
+
+fn fixture_key(room: usize) -> String {
+    format!("bluefin.gpui.fixtures.v1.{room}")
+}
+
+type FixtureRow = [(Option<u32>, u16, u8); 30];
+
+pub(super) fn fixtures() -> [geometry::fixtures::Settings; 6] {
+    let Ok(store) = host::store() else { return Default::default() };
+    std::array::from_fn(|i| {
+        store.get_item(&fixture_key(i)).ok().flatten()
+            .filter(|raw| raw.len() <= 4096)
+            .and_then(|s| serde_json::from_str::<FixtureRow>(&s).ok())
+            .map(|row| row.map(|(color, kelvin, dimmed)| Bulb { color, kelvin, dimmed }))
+            .filter(|row| row.iter().all(|b| {
+                b.dimmed <= 100 && (b.kelvin == 0 || (1800..=9000).contains(&b.kelvin))
+                    && b.color.is_none_or(|rgb| rgb <= 0xffffff && b.kelvin == 0)
+            }))
+            .unwrap_or_default()
+    })
+}
+
 impl Groups {
     pub(super) fn load() -> Self {
         host::store()
@@ -15,6 +44,12 @@ impl Groups {
     }
 }
 impl Scene {
+    pub(super) fn save_auto_dim(&self) {
+        if self.party.borrow().is_none() && let Ok(s) = host::store() {
+            let _ = s.set_item(DIM_KEY, if self.auto_dim.get() { "on" } else { "off" });
+        }
+    }
+
     fn lamp_mask(&self) -> u32 {
         let n = COUNTS[self.room_id()];
         match self.selected_bulb.get() {
@@ -275,13 +310,10 @@ impl Scene {
         let mask = self.lamp_mask();
         let input = target.dyn_ref::<web_sys::HtmlInputElement>();
         let mut bulbs = self.bulbs.borrow_mut();
-        let automatic = self.auto_dim.replace(false);
+        self.auto_dim.set(false);
         for (i, b) in bulbs[room][..COUNTS[room]].iter_mut().enumerate() {
             if mask & (1 << i) == 0 {
-                if automatic {
-                    b.dimmed = 100
-                        - ((100 - b.dimmed) as f32 * self.faded.get().clamp(0., 1.)).round() as u8;
-                }
+                // A playback fade is not a manual change to the other fixtures.
                 continue;
             }
             if key == "bulb-reset" {
@@ -299,6 +331,15 @@ impl Scene {
                     }
                     _ => (),
                 }
+            }
+        }
+        if kind != "input" && self.party.borrow().is_none() {
+            self.save_auto_dim();
+            let row: FixtureRow = bulbs[room].map(|b| (b.color, b.kelvin, b.dimmed));
+            if let Ok(s) = host::store()
+                && let Ok(row) = serde_json::to_string(&row)
+            {
+                let _ = s.set_item(&fixture_key(room), &row);
             }
         }
         drop(bulbs);

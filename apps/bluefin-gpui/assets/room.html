@@ -21,7 +21,7 @@ video[data-room-plane]:not(:fullscreen):not([data-native-player]) {
 video[data-room-plane][data-edge-light][data-edge-filter]:not(:fullscreen):not([data-native-player]) {filter:url(#bf-video-spill)!important}
 /* The same decoder owns native playback, even when a browser silently
    declines video fullscreen. Never leave its controls under the canvas. */
-video[data-native-player]:not([data-native-player=inline]) {
+video[data-native-player]:not([data-native-player=inline],[data-native-player=pip]) {
  position:fixed!important;inset:0!important;display:block!important;width:100%!important;height:100%!important;
  max-width:none!important;max-height:none!important;object-fit:contain!important;background:#000!important;
  transform:none!important;translate:none!important;clip-path:none!important;filter:none!important;
@@ -29,9 +29,6 @@ video[data-native-player]:not([data-native-player=inline]) {
 }
 #bf-room [data-key=back-to-room] {display:none}
 body:has(video[data-native-player]:not([data-native-player=pip])) #bf-room {visibility:hidden;pointer-events:none}
-/* PiP owns the decoder, while the room and its controls remain available
-   in the page. Do not put the inline decoder over the room's controls. */
-video[data-native-player=pip] {pointer-events:none!important;z-index:34!important}
 body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
  display:flex;position:absolute;top:max(12px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));
  align-items:center;visibility:visible;pointer-events:auto;color:white;background:#101a2ab8;backdrop-filter:blur(16px);

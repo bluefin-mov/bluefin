@@ -246,7 +246,7 @@ try {
   await devices.getByRole('button',{name:'Share Original library'}).tap()
   assert.deepEqual(await page.evaluate(()=>actions.at(-1)),['choose','one'])
   await page.evaluate(() => {
-    window.choices = {key:'one',folders:['Cinema','Albums'],allowFriend:true}
+    window.choices = {id:17,key:'one',folders:['Cinema','Albums'],allowFriend:true}
     update({...existing,share:{key:'one',loading:true}})
     update({...existing,share:choices})
   })
@@ -254,14 +254,42 @@ try {
   assert(await confirm.isDisabled())
   await devices.getByLabel('Library',{exact:true}).selectOption({label:'Albums'})
   assert(await confirm.isEnabled())
+  const mode = devices.getByLabel('Access',{exact:true})
+  await mode.selectOption('read')
+  // A routine peer update must not silently widen the selected role back
+  // to Friend, discard the selected folder or revive a detached form.
+  const grants = () => page.evaluate(()=>actions.filter(([kind])=>kind==='grant').length)
+  const before = await grants()
+  await confirm.evaluate(b=>{window.oldConfirm=b})
+  await page.evaluate(()=>{
+    update({...existing,share:choices,devices:[{...existing.devices[0],files:1}]})
+  })
+  assert.equal(await mode.inputValue(),'read')
+  assert.equal(await devices.getByLabel('Library',{exact:true}).inputValue(),'1')
+  await page.evaluate(()=>window.oldConfirm.click())
+  assert.equal(await grants(),before)
+  await mode.selectOption('friend')
   assert((await devices.innerText()).includes('owner can see requests'))
   await confirm.tap()
-  assert.deepEqual(await page.evaluate(()=>actions.at(-1)),['grant','["one",1,true]'])
-  await page.evaluate(()=>update({...existing,share:{...choices,allowFriend:false,folders:['Albums']}}))
+  assert.deepEqual(await page.evaluate(()=>actions.at(-1)),['grant','["one",1,true,17]'])
+  // The most common single-library case stays read-only through a
+  // status refresh and submits only once for the current review.
+  await page.evaluate(()=>update({...existing,share:{...choices,id:20,folders:['Cinema']}}))
+  await mode.selectOption('read')
+  await page.evaluate(()=>update({...existing,share:{...choices,id:20,folders:['Cinema']},
+    devices:[{...existing.devices[0],files:2}]}))
+  assert.equal(await mode.inputValue(),'read')
+  await confirm.tap()
+  assert.deepEqual(await page.evaluate(()=>actions.at(-1)),['grant','["one",0,false,20]'])
+  assert(await confirm.isDisabled())
+  // A new review starts with no old collection selection.
+  await page.evaluate(()=>update({...existing,share:{...choices,id:18}}))
+  assert(await confirm.isDisabled())
+  await page.evaluate(()=>update({...existing,share:{...choices,id:19,allowFriend:false,folders:['Albums']}}))
   assert.equal(await devices.getByLabel('Access',{exact:true}).locator('option').count(),1)
   assert.equal(await devices.getByLabel('Access',{exact:true}).inputValue(),'read')
   await confirm.tap()
-  assert.deepEqual(await page.evaluate(()=>actions.at(-1)),['grant','["one",0,false]'])
+  assert.deepEqual(await page.evaluate(()=>actions.at(-1)),['grant','["one",0,false,19]'])
   await page.evaluate(()=>update({...existing,message:'Confirm request on the trusted host'}))
   assert.match(await page.locator('#pair-message').innerText(),/Confirm request/)
   await page.evaluate(()=>{

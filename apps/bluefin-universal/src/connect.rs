@@ -11,15 +11,92 @@ use zeroize::Zeroizing;
 
 #[cfg(target_arch = "wasm32")]
 pub use crate::web_device_links::remote::HostWindow;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 pub use crate::library_handoff::Collection;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 pub struct ShareChoices {
     pub folders: Vec<(Collection, String)>,
     pub allow_friend: bool,
     pub selection: String,
 }
+// The UI row follows both saved peer pins. A replacement certificate must
+// retire any picker still displayed for the previous link.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn access_key(peer: &mesh_connect::device_link::Peer, route: &str, grant: bool) -> String {
+    let digest = Sha256::new()
+        .chain_update(b"bluefin/access/v2\0")
+        .chain_update(peer.endpoint_id)
+        .chain_update(peer.certificate_sha256)
+        .chain_update([u8::from(grant)])
+        .chain_update(route.as_bytes())
+        .finalize();
+    crate::device_link_journal::hex(&digest)
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl ShareChoices {
+    // This value detects a stale review. The server still independently
+    // authorizes the sponsor, collection and role at the point of use.
+    pub fn grant_selection(&self, key: &str, choice: Collection) -> Option<String> {
+        if choice.folder_id.is_nil() || (choice.friend_access && !self.allow_friend) {
+            return None;
+        }
+        let mut selected = self.folders.iter().filter(|(c, _)| c.folder_id == choice.folder_id);
+        let (_, label) = selected.next()?;
+        if selected.next().is_some() {
+            return None;
+        }
+        let digest = Sha256::new()
+            .chain_update(b"bluefin/grant-selection/v1\0")
+            .chain_update(key.as_bytes())
+            .chain_update(self.selection.as_bytes())
+            .chain_update(choice.folder_id.as_bytes())
+            .chain_update([u8::from(choice.friend_access)])
+            .chain_update(label.as_bytes())
+            .finalize();
+        Some(crate::device_link_journal::hex(&digest))
+    }
+}
+
+#[test]
+fn paired_grant_rechecks_both_pins_owner_collection_and_role() {
+    let mut peer = mesh_connect::device_link::Peer {
+        endpoint_id: [1; 32],
+        certificate_sha256: [2; 32],
+    };
+    let read = Collection { folder_id: uuid::Uuid::from_u128(1), friend_access: false };
+    let friend = Collection { friend_access: true, ..read };
+    let mut menu = ShareChoices {
+        folders: vec![(read, "Cinema".into())],
+        allow_friend: true,
+        selection: "first session".into(),
+    };
+    let key = access_key(&peer, "route", true);
+    let reviewed = menu.grant_selection(&key, read).unwrap();
+    let unchanged = |menu: &ShareChoices, row: &str, choice| {
+        menu.grant_selection(row, choice).as_ref() == Some(&reviewed)
+    };
+    assert!(unchanged(&menu, &key, read));
+    assert!(!unchanged(&menu, &key, friend));
+    assert!(!unchanged(&menu, &access_key(&peer, "other", true), read));
+    assert!(!unchanged(&menu, &access_key(&peer, "route", false), read));
+    peer.certificate_sha256[31] ^= 1;
+    assert!(!unchanged(&menu, &access_key(&peer, "route", true), read));
+    menu.allow_friend = false;
+    assert!(menu.grant_selection(&key, friend).is_none());
+    assert!(unchanged(&menu, &key, read));
+    menu.selection = "new session".into();
+    assert!(!unchanged(&menu, &key, read));
+    menu.selection = "first session".into();
+    menu.folders[0].1 = "Different".into();
+    assert!(!unchanged(&menu, &key, read));
+    menu.folders.push((read, "Cinema".into()));
+    assert!(menu.grant_selection(&key, read).is_none());
+    menu.folders.clear();
+    assert!(menu.grant_selection(&key, read).is_none());
+}
+
 #[cfg(target_arch = "wasm32")]
 pub async fn share_choices(route: String) -> Result<ShareChoices> {
     crate::mesh::library_links::share_choices(&route).await
@@ -63,7 +140,7 @@ pub enum Action {
     #[cfg(target_arch = "wasm32")]
     StopSharing(String),
     #[cfg(target_arch = "wasm32")]
-    LibraryAccess(String, String, Option<Collection>),
+    LibraryAccess(String, String, Option<(Collection, String)>),
     #[cfg(target_arch = "wasm32")]
     AutomaticSharing(String, bool),
     #[cfg(target_arch = "wasm32")]
@@ -473,8 +550,10 @@ impl Devices {
             Action::AutomaticSharing(route, enabled) => {
                 json!({"operation":"automaticSharing","route":route,"enabled":enabled})
             }
-            Action::LibraryAccess(id, route, collection) => {
-                json!({"operation":"libraryAccess","id":id,"route":route,"grant":collection.is_some(),"collection":collection})
+            Action::LibraryAccess(id, route, review) => {
+                let (collection, selection) = review.unzip();
+                json!({"operation":"libraryAccess","id":id,"route":route,"grant":collection.is_some(),
+                    "collection":collection,"selection":selection})
             }
             Action::StopSharing(id) => json!({"operation":"stopSharing","id":id}),
             Action::ShowViewer(seconds, route, collection, selection) => {
