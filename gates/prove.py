@@ -10,6 +10,7 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 CLIENTS = ("playback", "music", "remote", "screen", "games", "game-controllers", "connect")
 SERVER = ("server-actions",)
+CONNECT_MODELS = ("Connect", "Membership", "Receiver")
 # Require every backend expected for this suite, even if a child returns
 # successfully after writing only the first of its receipts.
 BACKENDS = {
@@ -20,7 +21,7 @@ BACKENDS = {
     "games": ("kani",),
     "server-actions": ("kani",),
     "game-controllers": ("kani",),
-    "connect": ("kani", "tlc", "tlc"),
+    "connect": ("kani",) + ("tlc",) * len(CONNECT_MODELS),
 }
 
 
@@ -64,11 +65,12 @@ def verify_receipt(name, data, archive_hash):
     check(tuple(o['kind'] for o in obligations) == BACKENDS[name],
           f'Incomplete or unexpected {name} proof set')
     if name == 'connect':
-        # Both proofs use TLC. Replaying either one twice must fail.
-        for proof, model in zip(data['proofs'][1:], ('Connect', 'Membership'), strict=True):
+        # Check model identity separately. Backend counts alone allow replay.
+        for proof, model in zip(data['proofs'][1:], CONNECT_MODELS, strict=True):
             files = proof['contract']['inputs']
-            check(f'{model}.tla' in files and f'{model}.cfg' in files,
-                  f'Missing {model} model proof')
+            model_files = {key for key in files if key.endswith(('.tla', '.cfg'))}
+            check(model_files == {f'{model}.tla', f'{model}.cfg'},
+                  f'Missing or ambiguous {model} model proof')
     return obligations
 
 

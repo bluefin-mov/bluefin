@@ -62,7 +62,7 @@ class ProofBatch(unittest.TestCase):
             contract = dict(inputs={'source.sha256': prove.sha(prove.fingerprint(sources).encode())},
                             obligation={'kind': kind})
             if driver.parent.name == 'connect' and kind == 'tlc':
-                model = 'Connect' if len(report['proofs']) == 1 else 'Membership'
+                model = ('Connect', 'Membership', 'Receiver')[len(report['proofs']) - 1]
                 contract['inputs'].update({model + ext: 'fixture' for ext in ('.tla', '.cfg')})
             proof = dict(contract=contract, receipt={'contract_sha256': prove.fingerprint(contract)})
             report['proofs'].append(proof)
@@ -83,14 +83,32 @@ class ProofBatch(unittest.TestCase):
             self.assertEqual(report['gates'][gate]['receipt_sha256'],
                              prove.digest(self.out / (gate + '-proofs.json')))
 
-    def test_both_connect_models_are_required(self):
-        def duplicate(report):
-            if self.calls[-1] == 'connect':
-                report['proofs'][2] = report['proofs'][1]
-        self.change = duplicate
-        with self.assertRaisesRegex(ValueError, 'Missing Membership'):
-            prove.run(self.out, self.archive)
-        self.assertFalse((self.out / 'proofs.json').exists())
+    def test_each_connect_model_is_required_once(self):
+        # A stale three-proof fixture must fail even if every child exits zero.
+        self.assertEqual(prove.BACKENDS['connect'], ('kani', 'tlc', 'tlc', 'tlc'))
+        for i, model in enumerate(('Connect', 'Membership', 'Receiver'), 1):
+            for fault in ('omit', 'replay', 'ambiguous'):
+                with self.subTest(model=model, fault=fault):
+                    self.out = self.work / f'{model}-{fault}'
+
+                    def corrupt(report):
+                        if self.calls[-1] != 'connect':
+                            return
+                        proofs = report['proofs']
+                        if fault == 'omit':
+                            proofs.pop(i)
+                        elif fault == 'replay':
+                            proofs[i] = proofs[i % 3 + 1]
+                        else:
+                            proof = proofs[i]
+                            proof['contract']['inputs']['other.tla'] = 'fixture'
+                            proof['receipt']['contract_sha256'] = prove.fingerprint(proof['contract'])
+
+                    self.change = corrupt
+                    error = 'Incomplete' if fault == 'omit' else f'ambiguous {model}'
+                    with self.assertRaisesRegex(ValueError, error):
+                        prove.run(self.out, self.archive)
+                    self.assertFalse((self.out / 'proofs.json').exists())
 
     def test_checkout_requires_server_and_refuses_repeat(self):
         prove.run(self.out)

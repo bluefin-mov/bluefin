@@ -30,11 +30,11 @@ def fingerprint(data):
 sources = {"gates/" + name + "/verify.py": digest(Path(__file__).read_bytes())}
 proofs = []
 kinds = {"playback": ["kani", "verus", "tlc"], "music": ["kani", "verus"], "remote": ["kani", "verus"]}
-kinds["connect"] = ["kani", "tlc", "tlc"]
+kinds["connect"] = ["kani", "tlc", "tlc", "tlc"]
 for kind in kinds.get(name, ["kani"]):
     contract = dict(inputs={"source.sha256": digest(fingerprint(sources).encode())}, obligation={"kind": kind})
     if name == "connect" and kind == "tlc":
-        model = "Connect" if len(proofs) == 1 else "Membership"
+        model = ("Connect", "Membership", "Receiver")[len(proofs) - 1]
         contract["inputs"].update({model + ext: "fixture" for ext in (".tla", ".cfg")})
     proofs.append(dict(contract=contract, receipt=dict(contract_sha256=fingerprint(contract))))
 with open(sys.argv[sys.argv.index("--out") + 1], "x") as receipt:
