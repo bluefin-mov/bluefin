@@ -498,11 +498,46 @@ impl Service {
         self.receiver.as_ref().is_some_and(|r| r.current().is_ok())
     }
 
-    /// End even idle or backpressured sessions when the snapshot retires.
-    pub(crate) async fn wait_for_retirement(&self, peer: &[u8], session: Option<&str>) {
+    /// Subscribe before authorizing the first request. A withdrawal that
+    /// commits while the response drains must also wake the next idle read.
+    pub(crate) fn observe_revocations(&self) -> tokio::sync::watch::Receiver<()> {
+        self.revocations.subscribe()
+    }
+
+    /// Receivers retire on a signed snapshot change. An ordinary issuer
+    /// rechecks its own durable grant only on a committed revocation. One
+    /// lookup covers any number of coalesced changes, including descendants.
+    pub(crate) async fn wait_for_retirement(
+        &self,
+        peer: &[u8],
+        grant: Option<(&str, &mut tokio::sync::watch::Receiver<()>)>,
+    ) {
         let Some(receiver) = &self.receiver else {
-            return std::future::pending().await;
+            let Some((session, changes)) = grant else {
+                return std::future::pending().await;
+            };
+            while changes.changed().await.is_ok() {
+                let instant = now();
+                let active = sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM BluefinVerifiedSessions
+                     WHERE Id=? AND DevicePublicKey=? AND LiveEpoch=? AND AuthorityId=?
+                     AND ValidFrom<=? AND ValidUntil>?)",
+                )
+                .bind(session)
+                .bind(peer)
+                .bind(self.epoch.as_slice())
+                .bind(self.authority.as_slice())
+                .bind(instant)
+                .bind(instant)
+                .fetch_one(self.db.pool())
+                .await;
+                if !matches!(active, Ok(true)) {
+                    break;
+                }
+            }
+            return;
         };
+        let session = grant.map(|(session, _)| session);
         while let Ok(snapshot) = receiver.current() {
             let Some((_, grants)) = snapshot.members.get(peer) else {
                 break;

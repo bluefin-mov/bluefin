@@ -1954,11 +1954,11 @@ async fn actual_binary_device_approval_enrolls_and_recovers_without_passkey_prof
     let me_us = start.elapsed().as_micros();
     let start = Instant::now();
     let revoked = revoke(&endpoint, &address, session).await;
-    live.send(&request).await.unwrap();
+    // Do not send another message to prompt the server to check authority.
     let result = tokio::time::timeout(Duration::from_secs(5), live.receive::<Value>()).await;
     assert!(
         matches!(result, Ok(Err(MeshError::Closed | MeshError::Network))),
-        "a retired session must close on the next operation"
+        "an idle session must close after withdrawal without a new request"
     );
     println!(
         "connect_loopback direct_reconnect_us={connect_us} live_me_us={me_us} revoke_through_close_us={}",

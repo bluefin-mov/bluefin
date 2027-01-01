@@ -244,9 +244,19 @@ async fn serve_connection(
         .to_vec();
     service.authenticate_channel(connection).await?;
     let origin = format!("iroh:{}", connection.remote_endpoint());
+    let mut changes = service.observe_revocations();
+    let mut last_session: Option<String> = None;
     for _ in 0..4096 {
         require_network(&state)?;
-        let request: Value = connection.receive().await.map_err(transport)?;
+        let request: Value = if let Some(session) = last_session.as_deref() {
+            tokio::select! {
+                biased;
+                () = service.wait_for_retirement(&peer, Some((session, &mut changes))) => return Err(denied()),
+                received = connection.receive() => received.map_err(transport)?,
+            }
+        } else {
+            connection.receive().await.map_err(transport)?
+        };
         let kind = request
             .get("body")
             .and_then(|v| v.get("type"))
@@ -267,7 +277,7 @@ async fn serve_connection(
             tokio::pin!(path);
             loop {
                 tokio::select! {
-                    () = service.wait_for_retirement(&peer, Some(&session_id)) => return Err(denied()),
+                    () = service.wait_for_retirement(&peer, Some((&session_id, &mut changes))) => return Err(denied()),
                     result = &mut path => return result.map_err(transport),
                     _ = tokio::time::sleep(Duration::from_secs(15)) => {
                         require_network(&state)?;
@@ -326,9 +336,10 @@ async fn serve_connection(
             let session_id = request.body.session_id.clone();
             tokio::select! {
                 biased;
-                () = service.wait_for_retirement(&peer, Some(&session_id)) => return Err(denied()),
+                () = service.wait_for_retirement(&peer, Some((&session_id, &mut changes))) => return Err(denied()),
                 result = forward(connection, &state, &service, &peer, &origin, &app, request.body) => result?,
             }
+            last_session = Some(session_id);
         } else {
             let native_options = kind == Some("passkey_options");
             let request_id = request

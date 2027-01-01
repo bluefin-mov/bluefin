@@ -72,6 +72,7 @@ impl Service {
             .await
             .map_err(storage)?;
         tx.commit().await.map_err(storage)?;
+        self.revocations.send_replace(());
         // Cleanup retries need no duplicate bearer in the receipt.
         self.close_device_sessions(state, user, &device_id).await?;
         Ok(response)
@@ -139,6 +140,7 @@ impl Service {
                 .map_err(storage)?;
         }
         tx.commit().await.map_err(storage)?;
+        self.revocations.send_replace(());
         // Security state is terminal before any fallible playback cleanup.
         // The owner gate prevents an authorization request racing a remint.
         for bearer in &bearers {

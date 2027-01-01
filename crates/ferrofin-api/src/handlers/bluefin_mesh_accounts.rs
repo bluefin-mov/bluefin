@@ -280,6 +280,8 @@ pub struct Service {
     gate: Mutex<()>,
     operations: Semaphore,
     library_returns: tokio::sync::Notify,
+    // A coalescing wakeup, never an authorization decision or session cache.
+    revocations: tokio::sync::watch::Sender<()>,
     approval_return_identity: bluefin_mesh_connect::native::DeviceIdentity,
     // Test-only observation of the completed pre-store checks; no release hook.
     #[cfg(test)]
@@ -451,6 +453,7 @@ impl Service {
             gate: Mutex::new(()),
             operations: Semaphore::new(16),
             library_returns: tokio::sync::Notify::new(),
+            revocations: tokio::sync::watch::Sender::new(()),
             approval_return_identity,
             #[cfg(test)]
             relay_precheck: std::sync::Mutex::new(None),

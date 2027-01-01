@@ -45,7 +45,7 @@ impl Service {
             device_fingerprint: digest(peer),
         }))
         .map_err(storage)?;
-        let response = if let Some(row) = row {
+        let (response, retired) = if let Some(row) = row {
             if row.get::<Vec<u8>, _>("DevicePublicKey") != peer
                 || row.get::<Vec<u8>, _>("RequestHash") != request_hash
             {
@@ -57,9 +57,12 @@ impl Service {
         } else {
             self.cancel_unissued_enrollment(&mut tx, peer, request, &rejection)
                 .await?;
-            rejection
+            (rejection, false)
         };
         tx.commit().await.map_err(storage)?;
+        if retired {
+            self.revocations.send_replace(());
+        }
         Ok(response)
     }
 
@@ -145,7 +148,7 @@ impl Service {
         request: &Request,
         saved: Value,
         rejection: Value,
-    ) -> Result<Value, ApiError> {
+    ) -> Result<(Value, bool), ApiError> {
         let typed: Envelope<Response> = serde_json::from_value(saved.clone()).map_err(storage)?;
         typed.require_version().map_err(|_| failed())?;
         if typed
@@ -154,7 +157,7 @@ impl Service {
             .map_err(|_| failed())?
         {
             Self::require_no_enrollment_grant(tx, peer, request.request_id()).await?;
-            return Ok(saved);
+            return Ok((saved, false));
         }
         let Response::FinishResult {
             request_id,
@@ -173,7 +176,7 @@ impl Service {
         let row = sqlx::query(
             "SELECT UserId,Revoked,Expires,EXISTS(SELECT 1 FROM BluefinCurrentSessions c WHERE c.Id=s.Id AND c.Shared=0) AS Enrolled FROM BluefinMeshSessions s WHERE Id=? AND DevicePublicKey=?",
         ).bind(id).bind(peer).fetch_optional(&mut **tx).await.map_err(storage)?;
-        if let Some(row) = row
+        let retired = if let Some(row) = row
             && row.get::<i64, _>("Revoked") == 0
         {
             let user: String = row.get("UserId");
@@ -188,7 +191,7 @@ impl Service {
                 .bind(i32::from(PermissionKind::EnableRemoteAccess))
                 .fetch_one(&mut **tx).await.map_err(storage)?;
             if row.get::<bool, _>("Enrolled") && row.get::<i64, _>("Expires") > now() && allowed {
-                return Ok(saved);
+                return Ok((saved, false));
             }
             // Expiry or proven account denial cannot revive after a clock or
             // permission change. Keep the original positive receipt untouched.
@@ -200,9 +203,12 @@ impl Service {
             .execute(&mut **tx)
             .await
             .map_err(storage)?;
-        }
+            true
+        } else {
+            false
+        };
         Self::require_no_enrollment_grant(tx, peer, request.request_id()).await?;
-        Ok(rejection)
+        Ok((rejection, retired))
     }
 
     async fn require_no_enrollment_grant(

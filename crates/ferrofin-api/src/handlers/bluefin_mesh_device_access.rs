@@ -725,6 +725,9 @@ impl Service {
             return Err(failed());
         }
         tx.commit().await.map_err(storage)?;
+        if target.is_some() {
+            self.revocations.send_replace(());
+        }
         for bearer in &bearers {
             state.devices.delete_device(bearer).await?;
         }
