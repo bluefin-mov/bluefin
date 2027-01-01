@@ -487,6 +487,21 @@ impl Snapshot {
     }
 }
 
+// A response can finish while the database is checking a withdrawal.
+// Keep the original cursor pending if select! cancels that check. Only
+// acknowledge the observed version, including when another change races us.
+async fn check_revocation(
+    changes: &mut tokio::sync::watch::Receiver<()>,
+    active: impl std::future::Future<Output = bool>,
+) -> bool {
+    let mut observed = changes.clone();
+    if observed.changed().await.is_err() || !active.await {
+        return false;
+    }
+    *changes = observed;
+    true
+}
+
 impl Service {
     /// A provisioned listener cannot also act as an enrollment authority.
     pub fn receiver_only(&self) -> bool {
@@ -516,7 +531,7 @@ impl Service {
             let Some((session, changes)) = grant else {
                 return std::future::pending().await;
             };
-            while changes.changed().await.is_ok() {
+            while check_revocation(changes, async {
                 let instant = now();
                 let active = sqlx::query_scalar::<_, bool>(
                     "SELECT EXISTS(SELECT 1 FROM BluefinVerifiedSessions
@@ -531,10 +546,10 @@ impl Service {
                 .bind(instant)
                 .fetch_one(self.db.pool())
                 .await;
-                if !matches!(active, Ok(true)) {
-                    break;
-                }
-            }
+                matches!(active, Ok(true))
+            })
+            .await
+            {}
             return;
         };
         let session = grant.map(|(session, _)| session);
@@ -602,6 +617,32 @@ mod tests {
         device_link_journal::Profile,
         native::DeviceIdentity,
     };
+
+    #[tokio::test]
+    async fn a_cancelled_or_superseded_recheck_never_acknowledges_a_withdrawal() {
+        let (tx, mut changes) = tokio::sync::watch::channel(());
+        tx.send_replace(());
+        tokio::select! {
+            biased;
+            _ = check_revocation(&mut changes, std::future::pending()) => panic!("unexpected completion"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(changes.has_changed().unwrap());
+        let valid = check_revocation(&mut changes, async {
+            tx.send_replace(());
+            true
+        })
+        .await;
+        assert!(valid);
+        assert!(changes.has_changed().unwrap());
+        assert!(check_revocation(&mut changes, std::future::ready(true)).await);
+        assert!(!changes.has_changed().unwrap());
+        tx.send_replace(());
+        assert!(!check_revocation(&mut changes, std::future::ready(false)).await);
+        let mut changes = tx.subscribe();
+        drop(tx);
+        assert!(!check_revocation(&mut changes, std::future::ready(true)).await);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn mesh_signed_browser_admission_pins_session_scope_and_retires_on_change() {
