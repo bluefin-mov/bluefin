@@ -27,6 +27,53 @@ struct PublicPlaybackProgress {
     func clear(_ item: MediaItem) { preferences.removeObject(forKey: key(item)) }
 }
 
+/// Local native playback observations supersede stale browse snapshots until
+/// a later successful server refresh acknowledges them. One account owns it.
+struct NativeResumeOverlay {
+    private struct Entry { let ticks: Int64; let completed: Bool; let revision: UInt64 }
+    private var entries: [String: Entry] = [:]
+    private(set) var revision: UInt64 = 0
+    var isEmpty: Bool { entries.isEmpty }
+
+    mutating func observe(_ item: MediaItem, ticks: Int64, event: UInt32) {
+        guard ticks >= 0, event <= 1, !item.isContainer,
+              !["Audio", "TvChannel", "LiveTvChannel"].contains(item.Type ?? "") else { return }
+        revision += 1
+        entries[MediaItem.identityKey(item.Id)] = Entry(ticks: ticks, completed: event == 1, revision: revision)
+        if entries.count > 64, let oldest = entries.min(by: { $0.value.revision < $1.value.revision })?.key {
+            entries.removeValue(forKey: oldest)
+        }
+    }
+
+    func completed(_ item: MediaItem) -> Bool {
+        entries[MediaItem.identityKey(item.Id)]?.completed == true
+    }
+
+    func applying(to item: MediaItem) -> MediaItem {
+        var result = item
+        let identity = MediaItem.identityKey(item.Id)
+        if let entry = entries[identity] {
+            if result.UserData == nil { result.UserData = UserData() }
+            result.UserData?.PlaybackPositionTicks = entry.completed ? 0 : entry.ticks
+            result.UserData?.Played = entry.completed
+        }
+        return result
+    }
+
+    mutating func reconcile(_ fresh: [MediaItem], issuedAt: UInt64, keeping: String?) {
+        let active = keeping.map(MediaItem.identityKey)
+        var seen = Set<String>()
+        for row in fresh where row.UserData != nil {
+            let key = MediaItem.identityKey(row.Id)
+            guard seen.insert(key).inserted, let entry = entries[key], entry.revision <= issuedAt, key != active else { continue }
+            guard let data = row.UserData, data.PlaybackPositionTicks != nil || data.Played == true else { continue }
+            revision += 1
+            entries[key] = Entry(ticks: max(0, data.PlaybackPositionTicks ?? 0),
+                completed: data.Played == true, revision: revision)
+        }
+    }
+}
+
 @MainActor final class LibraryStore: ObservableObject {
     @Published var session: AccountSession? = nil
     @Published private(set) var requiresNativeReconnect = false
@@ -122,7 +169,48 @@ struct PublicPlaybackProgress {
     var supportsExplicitSearchSort: Bool {
         preview || (librarySearchCapabilityContext == accountContext && librarySearchCapability?.supported == true)
     }
-    private var accountGeneration = UUID() { didSet { playbackNotice = nil } }
+    private var accountGeneration = UUID() { didSet {
+        playbackNotice = nil
+        nativeResume = NativeResumeOverlay()
+        pendingResumeStops.removeAll()
+        nativeResumeOwner = nil
+    } }
+    private var nativeResume = NativeResumeOverlay()
+    private var pendingResumeStops = Set<UUID>()
+    private var nativeResumeOwner: UUID?
+    // Use the account's existing reads. A response started before the last
+    // observation or during teardown cannot supersede that observation.
+    private func observedRows(_ rows: [MediaItem], issuedAt: UInt64?, resume: Bool = false) -> [MediaItem] {
+        guard !nativeResume.isEmpty else { return rows }
+        if let issuedAt, pendingResumeStops.isEmpty {
+            nativeResume.reconcile(rows, issuedAt: issuedAt, keeping: playback?.item.Id)
+        }
+        return rows.compactMap { row in
+            let updated = nativeResume.applying(to: row)
+            if resume && nativeResume.completed(row) { return nil }
+            return updated
+        }
+    }
+    private func projectNativeResume(_ item: MediaItem) {
+        func project(_ rows: [MediaItem]) -> [MediaItem] {
+            rows.map { MediaItem.matchesID($0.Id, item.Id) ? nativeResume.applying(to: $0) : $0 }
+        }
+        if home.resume.contains(where: { MediaItem.matchesID($0.Id, item.Id) }) {
+            home.resume = project(home.resume).filter {
+                !MediaItem.matchesID($0.Id, item.Id) || $0.UserData?.Played != true
+            }
+        } else {
+            let updated = nativeResume.applying(to: item)
+            if updated.resumeTicks > 0 && updated.UserData?.Played != true { home.resume.insert(updated, at: 0) }
+        }
+        if home.latest.contains(where: { MediaItem.matchesID($0.Id, item.Id) }) { home.latest = project(home.latest) }
+        if home.nextUp.contains(where: { MediaItem.matchesID($0.Id, item.Id) }) { home.nextUp = project(home.nextUp) }
+        if home.recommendations.contains(where: { $0.items.contains(where: { MediaItem.matchesID($0.Id, item.Id) }) }) {
+            home.recommendations = home.recommendations.map { row in
+                var row = row; row.items = project(row.items); return row
+            }
+        }
+    }
     private var refreshID: UUID?
     private var pendingPreparation: PendingPlayback?
     private var playbackRevision = UUID()
@@ -504,6 +592,7 @@ struct PublicPlaybackProgress {
         guard let session, !preview else { return }
         let generation = accountGeneration
         let request = UUID()
+        let resumeRevision = pendingResumeStops.isEmpty ? nativeResume.revision : nil
         let revision = homeRevision
         refreshID = request
         recommendationRequest = request
@@ -541,9 +630,9 @@ struct PublicPlaybackProgress {
                 case .success(.items(let page)):
                     libraryResponded = true
                     switch section {
-                    case "homeResume": home.resume = page.Items
-                    case "homeLatest": home.latest = page.Items; homeFromCatalog = false
-                    case "homeNextUp": home.nextUp = page.Items
+                    case "homeResume": home.resume = observedRows(page.Items, issuedAt: resumeRevision, resume: true)
+                    case "homeLatest": home.latest = observedRows(page.Items, issuedAt: resumeRevision); homeFromCatalog = false
+                    case "homeNextUp": home.nextUp = observedRows(page.Items, issuedAt: resumeRevision)
                     default: libraries = page.Items
                     }
                     if section != "libraries" { initialHomeLoaded = true; home.boundRecommendations() }
@@ -590,7 +679,11 @@ struct PublicPlaybackProgress {
     }
 
     private func applyHomeRecommendations(_ page: HomeRecommendationsPage) {
-        home.recommendations = page.recommendations
+        home.recommendations = page.recommendations.map { row in
+            var row = row
+            row.items = observedRows(row.items, issuedAt: nil)
+            return row
+        }
         home.boundRecommendations()
         searchHistoryGeneration = page.searchHistorySupported ? page.searchHistoryGeneration : nil
         prefetchHomeArtwork()
@@ -826,9 +919,10 @@ struct PublicPlaybackProgress {
     func detail(_ item: MediaItem) async throws -> MediaItem {
         guard !preview, let session else { return item }
         let generation = accountGeneration
+        let resumeRevision = pendingResumeStops.isEmpty ? nativeResume.revision : nil
         let detail: MediaItem = try await RustBridge.call("item", session: session, fields: ["itemId": item.Id])
         guard accountGeneration == generation else { throw CancellationError() }
-        return detail
+        return observedRows([detail], issuedAt: resumeRevision).first ?? detail
     }
 
     func drainRoomPlayback() async throws {
@@ -836,11 +930,14 @@ struct PublicPlaybackProgress {
         try Task.checkCancellation()
     }
 
-    func play(_ item: MediaItem, fromBeginning: Bool = false, startAtTicks: Int64? = nil,
+    func play(_ selection: MediaItem, fromBeginning: Bool = false, startAtTicks: Int64? = nil,
               queueIndex: Int? = nil, videoOptions: VideoOptionSelection? = nil, publicSample: Bool = false,
               freeLibrary: FreeLibraryItem? = nil, freeAudioQueue: [FreeLibraryItem]? = nil,
               freeAudioBook: FreeLibraryItem? = nil, fromGPUI: Bool = false, recovering: Bool = false, recoveryBitrate: Int? = nil) async {
         guard !startingPlayback, !signingOut else { return }
+        let item = !preview && session != nil && !fromBeginning && startAtTicks == nil && !recovering
+            && !publicSample && freeLibrary == nil && !["Audio", "TvChannel", "LiveTvChannel"].contains(selection.Type ?? "")
+            ? nativeResume.applying(to: selection) : selection
         observeStartup(.entered)
         startFailure = nil
         playbackNotice = nil
@@ -1081,6 +1178,14 @@ struct PublicPlaybackProgress {
                 try pending.transfer()
                 controller.remux = remux
                 remux = nil
+                if item.Type != "Audio", item.Type != "TvChannel", item.Type != "LiveTvChannel" {
+                    nativeResumeOwner = controller.id
+                    controller.onLocalProgress = { [weak self, weak controller] ticks, event in
+                        guard let self, let controller, self.accountGeneration == generation,
+                              self.playback === controller else { return }
+                        self.nativeResume.observe(controller.item, ticks: ticks, event: event)
+                    }
+                }
                 publish(controller)
                 observeStartup(.published)
                 controller.loadSkipSegments(for: session)
@@ -1550,8 +1655,16 @@ struct PublicPlaybackProgress {
         let generation = accountGeneration
         let revision = playbackRevision
         let channel = ["TvChannel", "LiveTvChannel"].contains(playback.item.Type ?? "")
+        let stoppedID = playback.id
+        let observesResume = nativeResumeOwner == stoppedID
+        nativeResumeOwner = nil
+        if observesResume { pendingResumeStops.insert(stoppedID) }
         let stopping = playback.stop()
+        if observesResume { projectNativeResume(playback.item) }
         let cleanup = Task { [weak self] in
+            defer {
+                if let self, self.accountGeneration == generation { self.pendingResumeStops.remove(stoppedID) }
+            }
             do { try await stopping.value }
             catch is PlaybackReporter.HistoryFailure {
                 guard let self, self.accountGeneration == generation, self.playbackRevision == revision else { return }

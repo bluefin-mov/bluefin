@@ -1800,3 +1800,41 @@ import CryptoKit
         return rooms
     }
 }
+
+final class NativeResumeOverlayTests: XCTestCase {
+    func testStaleSelectionAndInFlightReadsCannotUndoStopOrManualRewind() {
+        let id = UUID()
+        var item = MediaItem(Id: id.uuidString, Type: "Episode")
+        item.UserData = UserData(PlaybackPositionTicks: 110_000_000, IsFavorite: true)
+        var progress = NativeResumeOverlay()
+        let requested = progress.revision
+        progress.observe(item, ticks: 270_000_000, event: 0)
+        progress.reconcile([item], issuedAt: requested, keeping: nil)
+        XCTAssertEqual(progress.applying(to: item).resumeTicks, 270_000_000)
+        XCTAssertEqual(progress.applying(to: item).UserData?.IsFavorite, true)
+        let alias = MediaItem(Id: MediaItem.identityKey(id.uuidString), Type: "Episode")
+        progress.observe(alias, ticks: 90_000_000, event: 0)
+        XCTAssertEqual(progress.applying(to: item).resumeTicks, 90_000_000)
+        progress.reconcile([item], issuedAt: progress.revision, keeping: item.Id)
+        XCTAssertEqual(progress.applying(to: alias).resumeTicks, 90_000_000)
+        progress.observe(item, ticks: 300_000_000, event: 1)
+        XCTAssertEqual(progress.applying(to: item).resumeTicks, 0)
+        XCTAssertEqual(progress.applying(to: item).UserData?.Played, true)
+    }
+
+    func testFreshServerPositionAndIncompleteResponses() {
+        var item = MediaItem(Id: UUID().uuidString, Type: "Movie")
+        var overlay = NativeResumeOverlay()
+        overlay.observe(item, ticks: 100_000_000, event: 0)
+        let requested = overlay.revision
+        item.UserData = UserData(IsFavorite: true)
+        overlay.reconcile([item], issuedAt: requested, keeping: nil)
+        XCTAssertEqual(overlay.applying(to: item).resumeTicks, 100_000_000)
+        item.UserData?.PlaybackPositionTicks = 200_000_000
+        overlay.reconcile([item], issuedAt: requested, keeping: nil)
+        item.UserData?.PlaybackPositionTicks = 150_000_000
+        overlay.reconcile([item], issuedAt: requested, keeping: nil)
+        XCTAssertEqual(overlay.applying(to: item).resumeTicks, 200_000_000)
+        XCTAssertEqual(NativeResumeOverlay().applying(to: item).resumeTicks, 150_000_000)
+    }
+}

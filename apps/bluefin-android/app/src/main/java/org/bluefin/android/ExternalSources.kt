@@ -115,8 +115,8 @@ internal fun freeLibraryRequestFields(operation: String, fields: JSONObject): JS
         "freeLibraryResource" -> setOf("sourceId", "itemId", "country", "enabled", "freeLibrariesEnabled", "action")
         "externalSourceResource" -> setOf("sourceId", "itemId", "country", "enabled", "freeLibrariesEnabled", "action", "source", "cursor")
         "publicLiveGuide" -> setOf("channelIds")
-        "publicLiveDirectoryBrowse" -> setOf("providerId", "enabled", "freeTVEnabled", "country", "query", "cursor")
-        "publicLiveDirectoryPlan" -> setOf("providerId", "enabled", "freeTVEnabled", "country", "channelId")
+        "publicLiveDirectoryBrowse" -> setOf("providerId", "enabled", "freeTVEnabled", "country", "preferredCountry", "extraChecks", "query", "cursor")
+        "publicLiveDirectoryPlan" -> setOf("providerId", "enabled", "freeTVEnabled", "country", "extraChecks", "channelId")
         "freeLibraryCancel" -> setOf("requestId")
         else -> error("Unsupported public-source operation.")
     }
