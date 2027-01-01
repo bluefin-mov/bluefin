@@ -1021,7 +1021,7 @@ impl CategoryClasses {
         // OTA XMLTV commonly uses the singular category. Accept it with
         // default lists (including previously saved defaults) while keeping
         // the provider's wire representation and custom filters unchanged.
-        let mut sports = pick(&provider.sports_categories, &defaults.sports_categories);
+        let mut sports: Vec<String> = pick(&provider.sports_categories, &defaults.sports_categories);
         if provider.sports_categories.is_none()
             || provider.sports_categories == defaults.sports_categories
         {
