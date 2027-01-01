@@ -220,6 +220,26 @@ impl Camera {
         theta: f32,
         close: bool,
     ) -> Option<Target> {
+        // Both seats can see the screen. Some rooms have no stereo at all.
+        if let Some(local) = self.receiver_hit(room, uv, close) {
+            return Some(Target::Receiver(local));
+        }
+        if room == 1 {
+            return None; // Audio-only parlor.
+        }
+        let [x, y, z, w, h] = plane;
+        let (sn, cs) = theta.sin_cos();
+        let screen = [
+            cs * x + sn * z,
+            0.722 + y,
+            self.cabinet + cs * z - sn * x,
+            w,
+            h,
+        ];
+        self.hit(uv, screen, theta).map(|_| Target::Television)
+    }
+
+    fn receiver_hit(&self, room: usize, uv: [f32; 2], close: bool) -> Option<[f32; 2]> {
         let receiver = super::geometry::Receiver::for_room(room)?;
         let mut face = receiver.face;
         if !close {
@@ -238,22 +258,7 @@ impl Camera {
             }
             face[4] = height;
         }
-        if let Some(local) = self.hit(uv, face, receiver.angle) {
-            return Some(Target::Receiver(local));
-        }
-        if !close || room == 1 {
-            return None;
-        }
-        let [x, y, z, w, h] = plane;
-        let (sn, cs) = theta.sin_cos();
-        let screen = [
-            cs * x + sn * z,
-            0.722 + y,
-            self.cabinet + cs * z - sn * x,
-            w,
-            h,
-        ];
-        self.hit(uv, screen, theta).map(|_| Target::Television)
+        self.hit(uv, face, receiver.angle)
     }
     fn hit(&self, [u, v]: [f32; 2], [x, y, z, w, h]: [f32; 5], angle: f32) -> Option<[f32; 2]> {
         let p = self.projection;

@@ -1004,6 +1004,24 @@ fn room_rotation_is_rigid_and_seated_lens_keeps_the_screen_in_frame() {
                 }
                 let front = cam([0., 0.]);
                 let [x, y, z, w, h] = mesh.plane;
+                // Project the real picture and pick it again from the couch,
+                // including rooms without a receiver and asymmetric safe areas.
+                let mut seated = front.clone();
+                seated.viewport([480., 760.], [32., 60., 432., 676.]);
+                for offset in [0., 0.42, -0.42, 0.55] {
+                    let [a, b, depth] = seated.project(
+                        [x + offset * w, 0.722 + y, z + geometry::cabinet_z(id)],
+                        1.,
+                        1.,
+                    );
+                    assert!(depth > 0.);
+                    assert_eq!(
+                        seated.device(id, [a / depth, b / depth], mesh.plane, 0., false)
+                            == Some(camera::Target::Television),
+                        offset.abs() < 0.5,
+                        "screen pick for room {id}, kind {kind}, aspect {aspect}, offset {offset}"
+                    );
+                }
                 // The expanded picture uses the available rectangle even
                 // with different amounts of scenery behind each toolbar.
                 let mut close = cam([0., 0.]);

@@ -515,7 +515,12 @@ async function receive(name, code, count, issuer) {
 
 async function issue(page, name) {
   stage = name + ' QR issuance'
-  if (!await page.locator('#connect-dialog').isVisible()) await page.touchscreen.tap(307, 29) // Connect in the phone toolbar
+  // A verified media read can finish before the launch surface has let
+  // go of the phone toolbar. Never send the only tap into that overlay.
+  if (!await page.locator('#connect-dialog').isVisible()) {
+    await page.locator('#gate').waitFor({state:'detached',timeout:10000})
+    await page.touchscreen.tap(307, 29)
+  }
   if (await page.locator('#pair-another').isVisible()) await page.locator('#pair-another').tap()
   await page.locator('#pair-show').waitFor({timeout:10000})
   // Keep both screens at phone size through the comparison and library review.

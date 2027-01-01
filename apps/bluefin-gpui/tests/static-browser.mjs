@@ -214,6 +214,21 @@ try {
       await page.waitForSelector('#bf-room[data-ready]', {timeout:45000})
       const decoder = await clip.elementHandle()
       if (roomFrames) {
+        // Tap the rendered screen itself. Invoking the native button would
+        // skip the camera hit test and miss regressions in the seated view.
+        const scene = await page.locator('#bf-room').elementHandle()
+        const beforeNative = await decoder.evaluate(v => ({url:v.currentSrc, time:v.currentTime}))
+        const display = await page.locator('#bf-room canvas').boundingBox()
+        await page.touchscreen.tap(display.x + display.width / 2, display.y + display.height / 2)
+        await page.waitForFunction(v => document.fullscreenElement === v, decoder)
+        await page.waitForFunction(([v,t]) => v.currentTime > t + 1, [decoder,beforeNative.time])
+        const nativeTime = await decoder.evaluate(v => v.currentTime)
+        await page.evaluate(() => document.exitFullscreen())
+        await page.waitForFunction(([v,t]) => !v.hasAttribute('data-native-player')
+          && !v.paused && v.currentTime > t + 1, [decoder,nativeTime])
+        assert(await scene.evaluate(e => e === document.getElementById('bf-room')))
+        assert(await decoder.evaluate((v,url) => v.isConnected && v.currentSrc === url,beforeNative.url))
+        console.log('TV tap entered native fullscreen and returned to the same playing decoder and room.')
         const counts = await decoder.evaluate(async video => {
           const canvas = document.querySelector('#bf-room canvas')
           const queue = GPUQueue.prototype
