@@ -187,6 +187,20 @@ import UIKit
             let selected = app.buttons["sidebar-category-0"]
             XCTAssertTrue(selected.waitForExistence(timeout: 15))
             XCTAssertTrue(selected.isSelected)
+            // Home omits the title in landscape. The utility group must
+            // remain at the trailing safe edge even with no title view.
+            let window = app.windows.firstMatch
+            let connect = app.buttons["connect"].firstMatch
+            let settings = app.buttons["openAccount"].firstMatch
+            let search = app.buttons["openSearch"].firstMatch
+            XCTAssertTrue(connect.waitForExistence(timeout: 5))
+            XCTAssertTrue(settings.isHittable && search.isHittable && connect.isHittable)
+            XCTAssertLessThan(search.frame.midX, settings.frame.midX)
+            XCTAssertLessThan(settings.frame.midX, connect.frame.midX)
+            let trailingGap = window.frame.maxX - connect.frame.maxX
+            XCTAssertGreaterThanOrEqual(trailingGap, 0)
+            XCTAssertLessThan(trailingGap, window.frame.width * 0.18)
+            let initialControls = connect.frame
             let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
             attachment.name = "Phone\(name)"
             attachment.lifetime = .keepAlways
@@ -194,6 +208,8 @@ import UIKit
             let rail = app.scrollViews["navigationSidebar"]
             if rail.exists {
                 rail.swipeUp()
+                XCTAssertEqual(connect.frame.midX, initialControls.midX, accuracy: 1)
+                XCTAssertEqual(connect.frame.midY, initialControls.midY, accuracy: 1)
                 let bottom = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
                 bottom.name = "Scrolled\(name)"
                 bottom.lifetime = .keepAlways

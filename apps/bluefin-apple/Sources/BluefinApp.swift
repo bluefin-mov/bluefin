@@ -1966,6 +1966,8 @@ struct CatalogHeader<Title: View>: View {
             .padding(.horizontal, 4)
             .modifier(BluefinGlassSurface(overArtwork: true))
         }
+        // Wide Home has no title view to push the controls to the edge.
+        .frame(maxWidth: .infinity, alignment: .trailing)
         .buttonStyle(.plain)
         .padding(.horizontal, actions.wide ? 12 : 16)
         .padding(.vertical, actions.wide ? 2 : 6)
