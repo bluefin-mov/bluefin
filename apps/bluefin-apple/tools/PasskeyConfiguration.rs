@@ -64,6 +64,57 @@ mod tests {
         }
     }
 
+    // Each case runs in an isolated process so concurrent tests never see
+    // another profile's domain, identity or signing configuration.
+    #[test]
+    fn personal_remote_never_selects_a_browser_or_an_rp() {
+        use std::process::Command;
+        if let Ok(case) = std::env::var("BLUEFIN_TEST_PERSONAL_PROFILE") {
+            for mac in [true, false] {
+                let mut cmd = Command::new("xcodebuild");
+                let result = super::configure_remote(&mut cmd, mac);
+                if case != "valid" {
+                    assert!(result.is_err());
+                    continue;
+                }
+                result.unwrap();
+                let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+                let swift = args
+                    .iter()
+                    .find(|a| a.starts_with("OTHER_SWIFT_FLAGS="))
+                    .unwrap();
+                assert!(swift.contains("-DBLUEFIN_NATIVE_PERSONAL_REMOTE "));
+                assert!(swift.contains("-Xcc -DBLUEFIN_NATIVE_PERSONAL_REMOTE=1"));
+                assert!(!swift.contains("BLUEFIN_BROWSER_REMOTE"));
+                assert!(args.iter().any(|a| a == "BLUEFIN_REMOTE_DOMAIN="));
+                assert!(args.iter().any(|a| a == "BLUEFIN_REMOTE_BROWSER_DOMAIN="));
+                assert!(args.iter().any(|a| a == "BLUEFIN_REMOTE_OWNER_KEY="));
+            }
+            return;
+        }
+        for (name, setting, value) in [
+            ("valid", "BLUEFIN_NATIVE_REMOTE", "1"),
+            ("invalid", "BLUEFIN_NATIVE_PERSONAL_REMOTE", "yes"),
+            ("no_engine", "BLUEFIN_NATIVE_REMOTE", "0"),
+            ("browser", "BLUEFIN_REMOTE_BROWSER_DOMAIN", "example.org"),
+            ("owner", "BLUEFIN_REMOTE_OWNER_KEY", "abc"),
+            ("domain", "BLUEFIN_PASSKEY_RP_ID", "example.org"),
+            ("distribution", "BLUEFIN_APP_PROFILE", "provisioned"),
+        ] {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .arg("personal_remote_never_selects_a_browser_or_an_rp")
+                .env_clear()
+                .env("BLUEFIN_TEST_PERSONAL_PROFILE", name)
+                .env("BLUEFIN_APP_PROFILE", "personal")
+                .env("BLUEFIN_NATIVE_REMOTE", "1")
+                .env("BLUEFIN_NATIVE_PERSONAL_REMOTE", "1")
+                .env(setting, value)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{name}");
+        }
+    }
+
     #[test]
     fn validates_distribution_domain_without_accepting_build_or_url_injection() {
         assert!(valid_rp_id("accounts.example"));
@@ -120,11 +171,38 @@ fn valid_owner_key(value: &str) -> bool {
             .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
         && value.bytes().any(|v| v != b'0')
 }
+// Personal membership is a distinct verification path. A missing or failed
+// membership check must never fall back to browser approval or a shared login.
+fn personal_config() -> Result<bool, Box<dyn Error>> {
+    match env::var("BLUEFIN_NATIVE_PERSONAL_REMOTE").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("0") => return Ok(false),
+        Ok("1") => {}
+        _ => return Err("Set BLUEFIN_NATIVE_PERSONAL_REMOTE to 0 or 1".into()),
+    }
+    if env::var("BLUEFIN_APP_PROFILE").as_deref() != Ok("personal")
+        || env::var("BLUEFIN_NATIVE_REMOTE").as_deref() != Ok("1")
+        || [
+            "BLUEFIN_PASSKEY_RP_ID",
+            "BLUEFIN_REMOTE_OWNER_KEY",
+            "BLUEFIN_REMOTE_BROWSER_DOMAIN",
+        ]
+        .iter()
+        .any(|name| env::var_os(name).is_some())
+    {
+        return Err(
+            "Use personal account custody alone with the personal native Remote build".into(),
+        );
+    }
+    Ok(true)
+}
+
 pub fn configure_remote(
     command: &mut std::process::Command,
     mac: bool,
 ) -> Result<(), Box<dyn Error>> {
-    if let Some((domain, key)) = browser_config()? {
+    let personal = personal_config()?;
+    let browser = browser_config()?;
+    if personal || browser.is_some() {
         if !mac && let Some(value) = env::var_os("BLUEFIN_REMOTE_IOS_BUNDLE") {
             let bundle = value.into_string().map_err(|_| "Invalid personal bundle")?;
             if !valid_rp_id(&bundle) || bundle == "mov.bluefin.app.mac" {
@@ -132,12 +210,20 @@ pub fn configure_remote(
             }
             command.arg(format!("BLUEFIN_PERSONAL_IOS_BUNDLE={bundle}"));
         }
-        command.arg(format!("BLUEFIN_REMOTE_BROWSER_DOMAIN={domain}"))
-            .arg(format!("BLUEFIN_REMOTE_OWNER_KEY={key}"))
-            .arg("BLUEFIN_REMOTE_DOMAIN=")
-            .arg("SWIFT_ACTIVE_COMPILATION_CONDITIONS=")
-            .arg("OTHER_SWIFT_FLAGS=$(inherited) -DBLUEFIN_NATIVE_REMOTE -DBLUEFIN_BROWSER_REMOTE -Xcc -DBLUEFIN_NATIVE_REMOTE=1")
-            .arg(if mac {"BLUEFIN_MAC_ENTITLEMENTS=Mac/BrowserRemote.entitlements"} else {"BLUEFIN_IOS_ENTITLEMENTS=PersonalTeam.entitlements"});
+        command.arg("BLUEFIN_REMOTE_DOMAIN=").arg(if mac {
+            "BLUEFIN_MAC_ENTITLEMENTS=Mac/BrowserRemote.entitlements"
+        } else {
+            "BLUEFIN_IOS_ENTITLEMENTS=PersonalTeam.entitlements"
+        });
+        if let Some((domain, key)) = browser {
+            command.arg(format!("BLUEFIN_REMOTE_BROWSER_DOMAIN={domain}"))
+                .arg(format!("BLUEFIN_REMOTE_OWNER_KEY={key}"))
+                .arg("SWIFT_ACTIVE_COMPILATION_CONDITIONS=")
+                .arg("OTHER_SWIFT_FLAGS=$(inherited) -DBLUEFIN_NATIVE_REMOTE -DBLUEFIN_BROWSER_REMOTE -Xcc -DBLUEFIN_NATIVE_REMOTE=1");
+        } else {
+            command.args(["BLUEFIN_REMOTE_BROWSER_DOMAIN=", "BLUEFIN_REMOTE_OWNER_KEY=",
+                "OTHER_SWIFT_FLAGS=$(inherited) -DBLUEFIN_NATIVE_REMOTE -DBLUEFIN_NATIVE_PERSONAL_REMOTE -Xcc -DBLUEFIN_NATIVE_REMOTE=1 -Xcc -DBLUEFIN_NATIVE_PERSONAL_REMOTE=1"]);
+        }
     } else {
         if from_env(true)?.as_deref() != Some("bluefin.mov") {
             return Err("Native Remote requires the matching bluefin.mov passkey identity".into());
@@ -152,7 +238,8 @@ pub fn configure_remote(
 /// Signing a development pair is separate from distribution and from simulator builds.
 pub fn configure_remote_signing(command: &mut std::process::Command) -> Result<(), Box<dyn Error>> {
     if env::var("BLUEFIN_NATIVE_REMOTE").as_deref() != Ok("1")
-        || (browser_config()?.is_none()
+        || (!personal_config()?
+            && browser_config()?.is_none()
             && (from_env(true)?.as_deref() != Some("bluefin.mov")
                 || !matches!(
                     env::var("BLUEFIN_APP_PROFILE").as_deref(),

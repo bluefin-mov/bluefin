@@ -196,10 +196,60 @@ pub unsafe extern "C" fn bf_native_run_authorized(
     service: Option<extern "C" fn(*mut c_void, i64, *const u8, usize) -> bool>,
     browser: bool,
 ) -> bool {
-    catch_unwind(|| {
+    if seed.is_null() || key.is_null() { return false; }
+    let identity = unsafe { RunIdentity::Legacy { seed: Zeroizing::new(*seed), key: Zeroizing::new(*key), browser } };
+    unsafe { run_identity(call, identity, route, len, relays, n, fps, ctx,
+                          bound, ready, decode, flags, service) }
+}
+
+enum RunIdentity {
+    Legacy { seed: Zeroizing<[u8; 32]>, key: Zeroizing<[u8; 32]>, browser: bool },
+    #[cfg(feature = "apple-core")]
+    Personal(Owner),
+}
+
+/// # Safety
+/// The call, approval, route, relay list and callback context remain live until
+/// return. Approval is claimed before other input validation; a failed attempt
+/// consumes it too. Authority is moved into the worker, never borrowed there.
+/// Approval must originate in protected native custody.
+/// This entry point never enrolls an account or creates a screen/control grant.
+#[cfg(feature = "apple-core")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_run_personal(
+    call: *const Arc<Call>, approval: *const personal_review::NativeApproval,
+    route: *const u8, len: usize, relays: *const u8, n: usize, fps: u32,
+    ctx: *mut c_void, bound: Option<Bound>, ready: Option<Feedback>,
+    decode: Option<Decode>, flags: u8,
+    service: Option<extern "C" fn(*mut c_void, i64, *const u8, usize) -> bool>,
+) -> bool {
+    let Some(approval) = (unsafe { approval.as_ref() }) else { return false; };
+    let Ok(owner) = approval.claim() else { return false; };
+    unsafe { run_identity(call, RunIdentity::Personal(owner), route, len, relays,
+                          n, fps, ctx, bound, ready, decode, flags, service) }
+}
+
+/// # Safety
+/// Free exactly once, after the blocking call and its capture workers finish.
+/// Dropping an unused approval cancels it; freeing null is allowed.
+#[cfg(feature = "apple-core")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_personal_free(approval: *mut personal_review::NativeApproval) {
+    if !approval.is_null() { drop(unsafe { Box::from_raw(approval) }); }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_identity(
+    call: *const Arc<Call>, identity: RunIdentity,
+    route: *const u8, len: usize, relays: *const u8, n: usize, fps: u32,
+    ctx: *mut c_void, bound: Option<Bound>, ready: Option<Feedback>,
+    decode: Option<Decode>, flags: u8,
+    service: Option<extern "C" fn(*mut c_void, i64, *const u8, usize) -> bool>,
+) -> bool {
+    // Authority is consumed and discarded on unwind. No ledger mutation or
+    // partially approved handle is returned to the platform.
+    catch_unwind(std::panic::AssertUnwindSafe(|| {
         if call.is_null()
-            || seed.is_null()
-            || key.is_null()
             || route.is_null()
             || relays.is_null()
             || !(1..=8192).contains(&len)
@@ -209,11 +259,9 @@ pub unsafe extern "C" fn bf_native_run_authorized(
         {
             return false;
         }
-        let (c, seed, key, bytes, approved) = unsafe {
+        let (c, bytes, approved) = unsafe {
             (
                 &*call,
-                &*seed,
-                &*key,
                 slice::from_raw_parts(route, len),
                 slice::from_raw_parts(relays, n),
             )
@@ -246,24 +294,22 @@ pub unsafe extern "C" fn bf_native_run_authorized(
                     let Ok(urls) = serde_json::from_slice::<Vec<String>>(approved) else {
                         return false;
                     };
-                    let Ok(owner) = DeviceIdentity::from_seed(*seed).and_then(|d| {
-                        if browser {
-                            Owner::browser(d, *key)
-                        } else {
-                            Owner::new(d, Zeroizing::new(*key))
-                        }
-                    }) else {
-                        return false;
+                    let Some(rights) = Permissions::new(flags) else { return false; };
+                    #[cfg(feature = "apple-core")]
+                    let role = if fps == 0 { ScreenRole::View } else { ScreenRole::Share };
+                    let owner = match identity {
+                        RunIdentity::Legacy { seed, key, browser } => DeviceIdentity::from_seed(*seed)
+                            .and_then(|d| if browser { Owner::browser(d, *key) } else { Owner::new(d, key) }),
+                        #[cfg(feature = "apple-core")]
+                        RunIdentity::Personal(owner) => personal_review::NativeApproval::validate(owner, peer.peer, role, rights),
                     };
+                    let Ok(owner) = owner else { return false; };
                     #[cfg(feature = "apple-core")]
                     let Ok(runtime) = mesh_connect::account::compat::runtime() else {
                         return false;
                     };
                     #[cfg(not(feature = "apple-core"))]
                     let Some(runtime) = standalone_runtime() else {
-                        return false;
-                    };
-                    let Some(rights) = Permissions::new(flags) else {
                         return false;
                     };
                     if ((fps == 0 && rights.audio()) || (fps != 0 && rights.input()))
@@ -324,7 +370,7 @@ pub unsafe extern "C" fn bf_native_run_authorized(
                 })
                 .is_ok_and(|worker| worker.join().unwrap_or(false))
         })
-    })
+    }))
     .unwrap_or(false)
 }
 

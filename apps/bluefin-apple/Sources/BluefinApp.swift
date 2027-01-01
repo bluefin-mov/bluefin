@@ -105,7 +105,13 @@ struct RootView: View {
             #endif
         }
         .bluefinScreenSurface()
-        #if BLUEFIN_NATIVE_REMOTE && targetEnvironment(macCatalyst)
+        #if BLUEFIN_NATIVE_REMOTE && BLUEFIN_NATIVE_PERSONAL_REMOTE && os(iOS)
+        .onChange(of: accountContext) { _ in BluefinDeviceLinks.shared.stopPersonalRemote() }
+        .onChange(of: store.signingOut) { leaving in
+            if leaving { BluefinDeviceLinks.shared.stopPersonalRemote() }
+        }
+        #endif
+        #if BLUEFIN_NATIVE_REMOTE && !BLUEFIN_NATIVE_PERSONAL_REMOTE && targetEnvironment(macCatalyst)
         .safeAreaInset(edge: .top) { SavedShareStatus() }
         #endif
         #if os(iOS) && !targetEnvironment(macCatalyst)

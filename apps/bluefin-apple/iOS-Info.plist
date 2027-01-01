@@ -71,6 +71,8 @@
 	<string>Scan Bluefin invitation QR codes. Camera images stay on this device.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Find nearby Bluefin devices to compare connection codes.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Confirm your identity before viewing or sharing a desktop in Bluefin Remote.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Connect to media servers and personal computers you choose on your local network.</string>
 	<key>NSMicrophoneUsageDescription</key>

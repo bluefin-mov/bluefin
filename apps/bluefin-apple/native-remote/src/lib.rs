@@ -1199,3 +1199,9 @@ mod personal_tests;
 
 #[cfg(feature = "apple-core")]
 pub mod personal_review;
+
+#[cfg(all(test, feature = "apple-core"))]
+mod personal_abi_tests;
+
+#[cfg(feature = "apple-core")]
+pub mod personal_custody;

@@ -15,6 +15,17 @@ struct NativeRemoteRights: OptionSet, Sendable {
     static let sound = Self(rawValue: 2)
 }
 
+#if BLUEFIN_NATIVE_PERSONAL_REMOTE
+// Only the native Rust custody adapter supplies this handle after protected
+// key access, verified membership and exact foreground review. It contains no
+// serializable credential and must never be passed through web content.
+final class NativePersonalRemoteApproval: @unchecked Sendable {
+    let handle: OpaquePointer
+    init(adopting handle: OpaquePointer) { self.handle = handle }
+    deinit { bf_native_personal_free(handle) }
+}
+#endif
+
 // Each call owns one Rust connection. A caller must keep this value alive on
 // both serial queues. Stop immediately on authorization or display withdrawal.
 final class NativeRemoteVideo: @unchecked Sendable {
@@ -57,7 +68,49 @@ final class NativeRemoteVideo: @unchecked Sendable {
     }
 
     deinit { bf_native_free(handle) }
-    func stop() { bf_native_stop(handle) }
+    #if BLUEFIN_NATIVE_PERSONAL_REMOTE && os(iOS)
+    private let personalLock = NSLock()
+    private weak var personalLease: PersonalRemoteLease?
+    private var retired = false
+    private var hostRelays: Data?
+
+    func attachPersonal(_ lease: PersonalRemoteLease, hostRelays: Data?) -> Bool {
+        personalLock.lock()
+        defer { personalLock.unlock() }
+        guard !retired, personalLease == nil else { return false }
+        personalLease = lease
+        self.hostRelays = hostRelays
+        return true
+    }
+
+    private func personalVideoBound() {
+        personalLock.lock()
+        defer { personalLock.unlock() }
+        if !retired, let hostRelays {
+            personalLease?.didBind(video: self, relays: hostRelays)
+            self.hostRelays = nil
+        }
+    }
+
+    func detachPersonal() {
+        personalLock.lock()
+        personalLease = nil
+        hostRelays = nil
+        retired = true
+        personalLock.unlock()
+    }
+    #endif
+
+    func stop() {
+        #if BLUEFIN_NATIVE_PERSONAL_REMOTE && os(iOS)
+        personalLock.lock()
+        let active = personalLease
+        retired = true
+        personalLock.unlock()
+        active?.retire()
+        #endif
+        bf_native_stop(handle)
+    }
 
     func input(_ bytes: [UInt8]) -> Bool {
         bytes.withUnsafeBufferPointer { bf_native_input(handle, $0.baseAddress, $0.count) }
@@ -69,7 +122,41 @@ final class NativeRemoteVideo: @unchecked Sendable {
 
     // Blocking. Only use on a dedicated worker, never the main thread.
     func run(seed: Data, proofKey: Data, route: Data, approvedRelays: Data, fps: UInt32, browser: Bool = false) -> Bool {
-        guard seed.count == 32, proofKey.count == 32, (fps == 0) == (present != nil) else { return false }
+        guard seed.count == 32, proofKey.count == 32 else { return false }
+        return runCallbacks(fps: fps) { context, bound, ready, render, service in
+            seed.withUnsafeBytes { a in proofKey.withUnsafeBytes { b in
+                route.withUnsafeBytes { r in approvedRelays.withUnsafeBytes { l in
+                    bf_native_run_authorized(handle, a.bindMemory(to: UInt8.self).baseAddress,
+                        b.bindMemory(to: UInt8.self).baseAddress,
+                        r.bindMemory(to: UInt8.self).baseAddress, r.count,
+                        l.bindMemory(to: UInt8.self).baseAddress, l.count, fps,
+                        context, bound, ready, render, offered.rawValue, service, browser)
+                }}
+            }}
+        }
+    }
+
+    #if BLUEFIN_NATIVE_PERSONAL_REMOTE
+    // Uses the same hardware decoder, presentation, sound and input callbacks
+    // as existing Remote. No provider login, proof-root cache or JS authority.
+    // Rust consumes the approval and refuses peer, role or rights substitution.
+    func runPersonal(approval: NativePersonalRemoteApproval, route: Data, approvedRelays: Data, fps: UInt32) -> Bool {
+        withExtendedLifetime(approval) {
+            runCallbacks(fps: fps) { context, bound, ready, render, service in
+                route.withUnsafeBytes { r in approvedRelays.withUnsafeBytes { l in
+                    bf_native_run_personal(handle, approval.handle,
+                        r.bindMemory(to: UInt8.self).baseAddress, r.count,
+                        l.bindMemory(to: UInt8.self).baseAddress, l.count, fps,
+                        context, bound, ready, render, offered.rawValue, service)
+                }}
+            }
+        }
+    }
+    #endif
+
+    private func runCallbacks(fps: UInt32,
+        invoke: (UnsafeMutableRawPointer, BFRoute, BFReady, BFRender?, BFService?) -> Bool) -> Bool {
+        guard (fps == 0) == (present != nil) else { return false }
         let render: BFRender = { ctx, pts, sps, ns, pps, np, packet, count in
             guard let ctx, let packet else { return false }
             let link = Unmanaged<NativeRemoteVideo>.fromOpaque(ctx).takeUnretainedValue()
@@ -83,26 +170,24 @@ final class NativeRemoteVideo: @unchecked Sendable {
             let link = Unmanaged<NativeRemoteVideo>.fromOpaque(ctx).takeUnretainedValue()
             return link.receive?(pts, Data(bytes: data, count: count)) ?? false
         }
+        let bound: BFRoute = { ctx, data, count in
+            guard let ctx, let data else { return }
+            let video = Unmanaged<NativeRemoteVideo>.fromOpaque(ctx).takeUnretainedValue()
+            #if BLUEFIN_NATIVE_PERSONAL_REMOTE && os(iOS)
+            video.personalVideoBound()
+            #endif
+            video.bound(Data(bytes: data, count: count))
+        }
+        let ready: BFReady = { ctx, relay, micros in
+            guard let ctx else { return }
+            Unmanaged<NativeRemoteVideo>.fromOpaque(ctx).takeUnretainedValue().ready(relay, micros)
+        }
         return withExtendedLifetime(self) {
-            seed.withUnsafeBytes { a in proofKey.withUnsafeBytes { b in
-                route.withUnsafeBytes { r in approvedRelays.withUnsafeBytes { l in
-                    bf_native_run_authorized(handle, a.bindMemory(to: UInt8.self).baseAddress,
-                        b.bindMemory(to: UInt8.self).baseAddress,
-                        r.bindMemory(to: UInt8.self).baseAddress, r.count,
-                        l.bindMemory(to: UInt8.self).baseAddress, l.count, fps,
-                        Unmanaged.passUnretained(self).toOpaque(),
-                        { ctx, data, count in
-                            guard let ctx, let data else { return }
-                            Unmanaged<NativeRemoteVideo>.fromOpaque(ctx).takeUnretainedValue()
-                                .bound(Data(bytes: data, count: count))
-                        }, { ctx, relay, micros in
-                            guard let ctx else { return }
-                            Unmanaged<NativeRemoteVideo>.fromOpaque(ctx).takeUnretainedValue().ready(relay, micros)
-                        }, present == nil ? nil : render, offered.rawValue, receive == nil ? nil : service, browser)
-                }}
-            }}
+            invoke(Unmanaged.passUnretained(self).toOpaque(), bound, ready,
+                   present == nil ? nil : render, receive == nil ? nil : service)
         }
     }
+
 }
 
 private final class NativeRemoteDecoder {

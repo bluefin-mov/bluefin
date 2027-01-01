@@ -13,7 +13,7 @@ enum PersonalRemote {
 // Presentation availability only. This never authorizes capture, sound or input.
 // A missing native engine/configuration must not silently become a web login.
 enum RemoteEntryMode: Equatable {
-    case native, browserApproval, unavailable
+    case native, personal, browserApproval, unavailable
     static func resolve(nativeCompiled: Bool, browserApprovalCompiled: Bool,
                         relyingParty: String?) -> Self {
         guard nativeCompiled else { return .unavailable }
@@ -171,6 +171,9 @@ struct RemoteVideoPacket {
 
 struct RemoteView: View {
     @ObservedObject private var deviceLinks = BluefinDeviceLinks.shared
+    #if BLUEFIN_NATIVE_REMOTE && BLUEFIN_NATIVE_PERSONAL_REMOTE && os(iOS)
+    @State private var hasMembership: Bool?
+    #endif
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     #if !os(tvOS)
@@ -210,11 +213,29 @@ struct RemoteView: View {
             #endif
             #if os(iOS)
             #if BLUEFIN_NATIVE_REMOTE
-            if entryMode != .unavailable {
-                NativeRemoteDevices()
-            } else {
-                linkedDevices
+            #if BLUEFIN_NATIVE_PERSONAL_REMOTE
+            Group {
+                if hasMembership == true {
+                    NativeRemoteDevices()
+                    manageDevices
+                } else if hasMembership == false {
+                    linkedDevices
+                } else {
+                    ProgressView("Checking your devices…")
+                }
             }
+            .task(id: phase) {
+                guard phase == .active else { return }
+                let service = BluefinKeychainServices.service("identity.personal.v1")
+                let registered = await Task.detached {
+                    PersonalRemoteAccount.registrationAvailable(service: service)
+                }.value
+                if !Task.isCancelled { hasMembership = registered }
+            }
+            #else
+            if entryMode != .unavailable { NativeRemoteDevices() }
+            else { linkedDevices }
+            #endif
             #else
             linkedDevices
             #endif
@@ -233,6 +254,9 @@ struct RemoteView: View {
 
     #if os(iOS)
     private var entryMode: RemoteEntryMode {
+        #if BLUEFIN_NATIVE_REMOTE && BLUEFIN_NATIVE_PERSONAL_REMOTE
+        return .personal
+        #else
         #if BLUEFIN_NATIVE_REMOTE
         let nativeCompiled = true
         #else
@@ -246,6 +270,17 @@ struct RemoteView: View {
         return .resolve(nativeCompiled: nativeCompiled,
                         browserApprovalCompiled: browserApprovalCompiled,
                         relyingParty: Bundle.main.object(forInfoDictionaryKey: "BluefinPasskeyRelyingPartyID") as? String)
+        #endif
+    }
+
+    private var manageDevices: some View {
+        NavigationLink {
+            MeshConnectionsView()
+        } label: {
+            Label(deviceLinks.peers.isEmpty ? "Link a device" : "Devices & sharing", systemImage: "point.3.connected.trianglepath.dotted")
+        }
+        .bluefinActionStyle()
+        .accessibilityIdentifier("remoteLinkedDevices")
     }
 
     private var linkedDevices: some View {
@@ -258,17 +293,19 @@ struct RemoteView: View {
             ForEach(deviceLinks.peers) { peer in
                 RemoteLinkedDeviceSummary(peer: peer)
             }
-            NavigationLink {
-                MeshConnectionsView()
-            } label: {
-                Label(deviceLinks.peers.isEmpty ? "Link a device" : "Devices & sharing", systemImage: "point.3.connected.trianglepath.dotted")
-            }
-            .bluefinActionStyle()
-            .accessibilityIdentifier("remoteLinkedDevices")
-            Text("This build can manage links. Screen sharing needs a separate Remote approval and a compatible viewer.")
+            manageDevices
+            Text(availabilityMessage)
                 .font(.subheadline).foregroundStyle(.secondary)
                 .accessibilityIdentifier("remoteNativeUnavailable")
         }
+    }
+
+    private var availabilityMessage: String {
+        #if BLUEFIN_NATIVE_REMOTE && BLUEFIN_NATIVE_PERSONAL_REMOTE
+        "This device needs approval from your personal Bluefin account before you can view a desktop. Sharing a library keeps your screens private."
+        #else
+        "This build can manage links. Screen sharing needs a separate Remote approval and a compatible viewer."
+        #endif
     }
     #endif
 

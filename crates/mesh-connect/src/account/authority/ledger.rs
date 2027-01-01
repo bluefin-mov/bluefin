@@ -313,6 +313,20 @@ impl Ledger {
             channel,
         )
     }
+    /// Native owner consent only. A separate, bounded domain prevents this
+    /// receipt from becoming an enrollment, recovery or operation signature.
+    /// Both current personal-member and installation possession are required.
+    pub fn sign_personal_screen_receipt(&self, installation: &DeviceIdentity, payload: &[u8]) -> Result<Vec<u8>> {
+        require(!payload.is_empty() && payload.len() <= 16384
+            && self.account.personal_installation(self.device_id()?, installation))?;
+        let message = [SCREEN_RECEIPT, payload].concat();
+        let install = installation.sign_hybrid(&message)?;
+        let member = self.device.sign_hybrid(&message)?;
+        let mut proof = self.device_id()?.to_vec();
+        proof.extend((install.len() as u32).to_be_bytes());
+        proof.extend(install); proof.extend(member); Ok(proof)
+    }
+
     /// The caller obtains local user verification before approving this exact action.
     pub fn approve(&self, action: Action) -> Result<Change> {
         self.account.approve(&self.device, action)

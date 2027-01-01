@@ -35,23 +35,37 @@ impl PersonalReview {
         role: ScreenRole,
         requested: Permissions,
     ) -> Result<Self> {
-        if peer.endpoint_id == [0; 32]
+        let ledger = Arc::new(Ledger::open(path, key, current, &device)?);
+        Self::from_existing(device, ledger, current, policy, peer, role, requested)
+    }
+
+    /// Reuse an existing platform custody adapter's verified ledger and
+    /// independently protected checkpoint. This avoids a parallel key store
+    /// or passing wrapping keys through C/Swift. The caller has already verified
+    /// the foreground person and retains its normal journal/process lease.
+    /// A pairing profile or NAS library session cannot produce this value.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_existing(
+        device: DeviceIdentity,
+        ledger: Arc<Ledger>,
+        current: Checkpoint,
+        policy: tokio::sync::watch::Receiver<Policy>,
+        peer: Peer,
+        role: ScreenRole,
+        requested: Permissions,
+    ) -> Result<Self> {
+        if ledger.checkpoint() != current
+            || peer.endpoint_id == [0; 32]
             || peer.certificate_sha256 == [0; 32]
             || peer.endpoint_id == device.listener_endpoint_id()?
             || peer.certificate_sha256 == device.certificate_sha256()
         {
             return Err(Error::Authentication);
         }
-        let ledger = Arc::new(Ledger::open(path, key, current, &device)?);
         let owner = Owner::personal(device, ledger, policy)?;
         Ok(Self {
             owner,
-            details: Details {
-                current,
-                peer,
-                role,
-                requested,
-            },
+            details: Details { current, peer, role, requested },
         })
     }
 
@@ -78,6 +92,47 @@ impl PersonalReview {
         *review = Some(self.details);
         Ok((owner, self.details))
     }
+}
+
+/// Single-use native call authority. Constructed by the protected Rust custody
+/// adapter after native user verification and exact foreground review. Neither
+/// a Swift login token, Connect pairing seed nor browser JavaScript can create it.
+/// Keep this handle alive until the blocking native call returns.
+pub struct NativeApproval(Mutex<Option<Owner>>);
+
+impl NativeApproval {
+    pub fn confirm(review: PersonalReview, confirmed: Details) -> Result<Box<Self>> {
+        let (owner, _) = review.confirm(confirmed)?;
+        Ok(Box::new(Self(Mutex::new(Some(owner)))))
+    }
+
+    /// Claim immediately on entering the native ABI, before parsing arguments
+    /// or scheduling work. A malformed attempt consumes foreground consent too.
+    /// The worker owns its authority; it never borrows the opaque Swift handle.
+    pub(super) fn claim(&self) -> Result<Owner> {
+        self.0.lock().map_err(|_| Error::Authentication)?
+            .take().ok_or(Error::Authentication)
+    }
+
+    pub(super) fn validate(owner: Owner, peer: Peer, role: ScreenRole, rights: Permissions) -> Result<Owner> {
+        if !owner.matches_review(peer, role, rights) {
+            return Err(Error::Authentication);
+        }
+        let Authority::Personal { ledger, policy, review: Some(_) } = &owner.authority else {
+            return Err(Error::Authentication);
+        };
+        if ledger.checkpoint() != policy.borrow().current
+            || !matches!(policy.has_changed(), Ok(false)) {
+            return Err(Error::Authentication);
+        }
+        Ok(owner)
+    }
+
+    #[cfg(test)]
+    fn take(&self, peer: Peer, role: ScreenRole, rights: Permissions) -> Result<Owner> {
+        Self::validate(self.claim()?, peer, role, rights)
+    }
+
 }
 
 #[cfg(test)]
@@ -271,5 +326,73 @@ mod tests {
         assert!(ledger.checkpoint() == current);
         drop(ledger);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    fn fixture(bits: u8) -> (Box<NativeApproval>, tokio::sync::watch::Sender<Policy>, Peer, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("bf-native-approval-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let device = DeviceIdentity::generate().unwrap();
+        let remote = DeviceIdentity::generate().unwrap();
+        let peer = Peer { endpoint_id: remote.listener_endpoint_id().unwrap(), certificate_sha256: remote.certificate_sha256() };
+        let key = VaultKey::generate().unwrap();
+        let saved = Zeroizing::new(*key.for_storage());
+        let path = dir.join("membership");
+        let (ledger, _) = Ledger::create(&path, key, &device).unwrap();
+        let current = ledger.checkpoint(); drop(ledger);
+        let (publisher, policy) = tokio::sync::watch::channel(Policy { current, grants: vec![] });
+        let review = PersonalReview::reopen(device, &path, VaultKey::from_bytes(saved).unwrap(), current,
+            policy, peer, ScreenRole::View, Permissions::new(bits).unwrap()).unwrap();
+        let details = review.details();
+        let approval = NativeApproval::confirm(review, details).unwrap();
+        (approval, publisher, peer, dir)
+    }
+    #[test]
+    fn native_approval_is_exact_single_use_and_rechecks_withdrawal() {
+        for case in 0..6 {
+            let (approval, publisher, peer, dir) = fixture(0);
+            let mut used_peer = peer;
+            let mut role = ScreenRole::View;
+            let mut rights = Permissions::default();
+            match case {
+                0 => used_peer.endpoint_id[0] ^= 1,
+                1 => used_peer.certificate_sha256[0] ^= 1,
+                2 => role = ScreenRole::Share,
+                3 => rights = Permissions::new(1).unwrap(),
+                4 => rights = Permissions::new(2).unwrap(),
+                _ => { let current = publisher.borrow().current;
+                    publisher.send(Policy { current, grants: vec![] }).unwrap(); }
+            }
+            assert!(approval.take(used_peer, role, rights).is_err());
+            assert!(approval.take(peer, ScreenRole::View, Permissions::default()).is_err());
+            drop(approval); drop(publisher); std::fs::remove_dir_all(dir).unwrap();
+        }
+        let (approval, publisher, peer, dir) = fixture(3);
+        let owner = approval.take(peer, ScreenRole::View, Permissions::new(1).unwrap()).unwrap();
+        assert!(owner.matches_review(peer, ScreenRole::View, Permissions::new(1).unwrap()));
+        assert!(approval.take(peer, ScreenRole::View, Permissions::default()).is_err());
+        drop(owner); drop(approval); drop(publisher); std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn native_abi_refuses_substituted_role_before_transport_or_callbacks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLBACKS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn ready(_: *mut std::ffi::c_void, _: i32, _: u64) { CALLBACKS.fetch_add(1, Ordering::SeqCst); }
+        let (approval, publisher, peer, dir) = fixture(0);
+        let route = serde_json::to_vec(&PeerRoute { peer, relay_urls: vec![], direct_addresses: vec!["127.0.0.1:9".parse().unwrap()] }).unwrap();
+        let relays = b"[]";
+        let call = Arc::new(Call::default());
+        let result = unsafe { crate::bridge::bf_native_run_personal(&call, &*approval,
+            route.as_ptr(), route.len(), relays.as_ptr(), relays.len(), 60,
+            std::ptr::null_mut(), None, Some(ready), None, 0, None) };
+        assert!(!result);
+        assert_eq!(CALLBACKS.load(Ordering::SeqCst), 0);
+        assert!(approval.take(peer, ScreenRole::View, Permissions::default()).is_err());
+        drop(approval); drop(publisher); std::fs::remove_dir_all(dir).unwrap();
     }
 }

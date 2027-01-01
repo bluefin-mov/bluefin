@@ -102,6 +102,7 @@ targets:
         BluefinPublicCatalogOrigin: "$(BLUEFIN_PUBLIC_CATALOG_ORIGIN)"
         NSAppleMusicUsageDescription: Connect Apple Music to show your library and play the music you choose in Bluefin.
         NSBluetoothAlwaysUsageDescription: Find nearby Bluefin devices to compare connection codes.
+        NSFaceIDUsageDescription: Confirm your identity before viewing or sharing a desktop in Bluefin Remote.
         NSLocalNetworkUsageDescription: Connect to media servers and personal computers you choose on your local network.
         NSBonjourServices: ["_bluefin-mesh._udp."]
         BluefinMeshRelayAllowlist:
@@ -310,6 +311,7 @@ targets:
         BluefinConnectDirectory: "$(BLUEFIN_CONNECT_DIRECTORY_JSON)"
         BluefinPublicCatalogOrigin: "$(BLUEFIN_PUBLIC_CATALOG_ORIGIN)"
         NSAppleMusicUsageDescription: Connect Apple Music to show your library and play the music you choose in Bluefin.
+        NSFaceIDUsageDescription: Confirm your identity before viewing or sharing a desktop in Bluefin Remote.
         NSLocalNetworkUsageDescription: Connect to media servers and personal computers you choose on your local network.
         NSBonjourServices: ["_bluefin-mesh._udp."]
         BluefinMeshRelayAllowlist:

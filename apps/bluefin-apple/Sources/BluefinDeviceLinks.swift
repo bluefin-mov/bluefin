@@ -277,6 +277,10 @@ struct BluefinStorageBackup: Codable, Sendable {
         if remote?.video === video { retireRemote() }
     }
 
+    #if BLUEFIN_NATIVE_PERSONAL_REMOTE
+    func stopPersonalRemote() { retireRemote() }
+    #endif
+
     private func retireRemote() {
         let old = remote
         remote = nil

@@ -24,6 +24,7 @@ type Id = [u8; 32];
 
 const CHANGE: &[u8] = b"bluefin/connect/account/change/v1\0";
 
+const SCREEN_RECEIPT: &[u8] = b"Bluefin personal screen lease v1\0";
 const VOTE: &[u8] = b"bluefin/connect/account/recovery-vote/v1\0";
 const MAX_TRUSTEES: usize = 8;
 const MAX_ENTRIES: usize = 1024;
@@ -365,6 +366,47 @@ impl Account {
         }
         self.head = head;
     }
+    pub fn personal_installation(&self, device: Id, installation: &DeviceIdentity) -> bool {
+        let Ok(public) = PublicKey::of(installation) else { return false; };
+        self.devices.get(&device).is_some_and(|member| !member.revoked
+            && matches!(member.role, Role::Personal | Role::Administrator)
+            && member.installation == public)
+    }
+
+    /// Verify both the current personal member and its installation on a
+    /// domain-separated public consent receipt. Neither peer keys nor roles
+    /// are imported from the signed payload.
+    pub fn verify_personal_receipt(&self, endpoint: Id, payload: &[u8], proof: &[u8]) -> Result<()> {
+        require(!payload.is_empty() && payload.len() <= 16384 && (38..=16384).contains(&proof.len()))?;
+        let id = Id::try_from(&proof[..32]).map_err(|_| Error::Authentication)?;
+        let n = u32::from_be_bytes(proof[32..36].try_into().map_err(|_|Error::Authentication)?) as usize;
+        require(n > 0 && n < proof.len()-36)?;
+        let member = self.devices.get(&id).ok_or(Error::Authentication)?;
+        require(!member.revoked && matches!(member.role, Role::Personal | Role::Administrator)
+            && member.installation.ed == endpoint)?;
+        let message = [SCREEN_RECEIPT, payload].concat();
+        member.installation.verify(&message, &proof[36..36+n])?;
+        member.device.verify(&message, &proof[36+n..])
+    }
+
+    /// Used only after the caller establishes the separately pinned PQ TLS
+    /// route. The supplied proof is bound to this exact live channel exporter.
+    pub fn verify_personal_session(&self, connection: &PqcConnection, endpoint: Id, proof: &SessionProof) -> Result<()> {
+        require(!connection.is_closed())?;
+        let member = self.devices.get(&proof.device).ok_or(Error::Authentication)?;
+        require(!member.revoked && matches!(member.role, Role::Personal | Role::Administrator)
+            && member.installation.ed == endpoint)?;
+        let message = session_message(self.id(), self.head, proof.device, connection.binding());
+        member.installation.verify(&message, &proof.installation_proof)?;
+        member.device.verify(&message, &proof.device_proof)
+    }
+
+    pub fn personal_endpoint(&self, endpoint: Id) -> bool {
+        self.devices.values().filter(|member| !member.revoked
+            && matches!(member.role, Role::Personal | Role::Administrator)
+            && member.installation.ed == endpoint).count() == 1
+    }
+
     /// For a pinned outgoing channel the peer certificate is obtained from
     /// the TLS stream, while incoming channels carry an authenticated device.
     /// Both also need current membership and both proofs of key possession.

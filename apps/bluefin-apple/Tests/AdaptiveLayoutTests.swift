@@ -80,6 +80,41 @@ import SwiftUI
         }
     }
 
+    #if BLUEFIN_NATIVE_REMOTE && BLUEFIN_NATIVE_PERSONAL_REMOTE
+    func testRemoteConfirmationBindsExactHeadRoleAndEndpoint() throws {
+        let expected = try PersonalAccountHead(account: Data(repeating: 4, count: 32),
+                                                head: Data(repeating: 3, count: 32), sequence: 2)
+        let peer = BluefinDevicePeer(endpointID: .init(repeating: 9, count: 32),
+                                    certificateSHA256: .init(repeating: 7, count: 32))
+        var details = PersonalRemoteAccount.Details()
+        details.checkpoint = expected.native
+        details.peer = try PersonalRemoteAccount.pin(peer)
+        details.role = 0
+        details.rights = NativeRemoteRights.control.rawValue
+        func matches() -> Bool {
+            PersonalRemoteAccount.matches(details, trusted: expected, peer: peer, hosting: false, rights: [.control])
+        }
+        XCTAssertTrue(matches())
+        details.reserved.0 = 1
+        XCTAssertFalse(matches())
+        details.reserved.0 = 0
+        details.checkpoint.sequence += 1
+        XCTAssertFalse(matches())
+        details.checkpoint = expected.native
+        details.role = 1
+        XCTAssertFalse(matches())
+        details.role = 0
+        details.rights = 3
+        XCTAssertFalse(matches())
+        details.rights = 1
+        details.peer.endpoint_id.0 ^= 1
+        XCTAssertFalse(matches())
+        details.peer = try PersonalRemoteAccount.pin(peer)
+        details.peer.certificate_sha256.31 ^= 1
+        XCTAssertFalse(matches())
+    }
+    #endif
+
     func testRemoteRequiresACompatibleNativeClient() {
         XCTAssertEqual(RemoteEntryMode.resolve(nativeCompiled: false, browserApprovalCompiled: false, relyingParty: nil), .unavailable)
         XCTAssertEqual(RemoteEntryMode.resolve(nativeCompiled: false, browserApprovalCompiled: true, relyingParty: "bluefin.mov"), .unavailable)

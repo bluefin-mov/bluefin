@@ -178,6 +178,9 @@ private final class BrowserApproval: NSObject, ASWebAuthenticationPresentationCo
 
 private enum RemoteAuthorization: Sendable {
     case native(SymmetricKey)
+    #if BLUEFIN_NATIVE_PERSONAL_REMOTE && os(iOS)
+    case personal(PersonalRemoteLease)
+    #endif
     #if BLUEFIN_BROWSER_REMOTE && os(iOS)
     case browser(String, Data)
     #endif
@@ -211,6 +214,11 @@ extension NativeRemoteVideo {
                     var proof: Data
                     let browser: Bool
                     switch key {
+                    #if BLUEFIN_NATIVE_PERSONAL_REMOTE && os(iOS)
+                    case let .personal(lease):
+                        continuation.resume(returning: lease.run(self, link: link, fps: fps))
+                        return
+                    #endif
                     case let .native(secret):
                         proof = secret.withUnsafeBytes {Data($0)}
                         browser = false
@@ -319,6 +327,9 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
         guard !used, !retired, let link = current() else { throw CocoaError(.userCancelled) }
         used = true
         defer { stop(); video = nil; selected = nil; source = nil }
+        #if BLUEFIN_NATIVE_PERSONAL_REMOTE && os(iOS)
+        guard restored == nil, save == nil, !stayAvailable else { throw CocoaError(.featureUnsupported) }
+        #else
         let key: RemoteAuthorization
         #if BLUEFIN_BROWSER_REMOTE && os(iOS)
         guard restored == nil, save == nil else {throw CocoaError(.featureUnsupported)}
@@ -330,6 +341,7 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
             guard let controller else {throw CocoaError(.userCancelled)}
             key = try await .authorize(controller, link: link, saved: save != nil, hosting: true)
         }
+        #endif
         try Task.checkCancellation()
         guard current() == link, !retired else { throw CancellationError() }
         try await withTaskCancellationHandler {
@@ -392,6 +404,13 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
                     }
                     input = device
                 }
+                #if BLUEFIN_NATIVE_PERSONAL_REMOTE && os(iOS)
+                // Selection and system input permission precede any screen grant.
+                let lease = try await PersonalRemoteAccount.authorize(link: link, hosting: true, rights: offered) {
+                    !self.retired && current() == link && self.generation == token
+                }
+                let key = RemoteAuthorization.personal(lease)
+                #endif
                 let call = NativeRemoteVideo(offered: offered, receive: { [input] _, bytes in
                     input?.receive(bytes) ?? false
                 }, bound: { [weak self] _ in
@@ -563,7 +582,11 @@ private final class NativeRemotePlayer: ObservableObject {
         case authenticating, connecting, buffering, viewing, ended(String)
         var message: String {
             switch self {
+            #if BLUEFIN_NATIVE_PERSONAL_REMOTE
+            case .authenticating: "Verifying this device…"
+            #else
             case .authenticating: "Verifying your passkey…"
+            #endif
             case .connecting: "Connecting to your computer…"
             case .buffering: "Waiting for the first frame…"
             case .viewing: ""
@@ -588,7 +611,17 @@ private final class NativeRemotePlayer: ObservableObject {
             return
         }
         do {
+            #if BLUEFIN_NATIVE_PERSONAL_REMOTE
+            guard !saved else { throw PersonalRemoteError.changed }
+            var requested: NativeRemoteRights = requestInput ? [.control] : []
+            if sound { requested.insert(.sound) }
+            let lease = try await PersonalRemoteAccount.authorize(link: original, hosting: false, rights: requested) {
+                !self.retired && original == links.remoteLink(for: peer) && !links.hasRemoteCall
+            }
+            let key = RemoteAuthorization.personal(lease)
+            #else
             let key = try await RemoteAuthorization.authorize(controller, link: original, saved: saved, hosting: false)
+            #endif
             var retries: UInt8 = 0
             while !retired && !Task.isCancelled {
                 guard original == links.remoteLink(for: peer), !links.hasRemoteCall else {
@@ -645,7 +678,11 @@ private final class NativeRemotePlayer: ObservableObject {
                 size = .zero
             }
         } catch {
+            #if BLUEFIN_NATIVE_PERSONAL_REMOTE
+            state = .ended((error as? PersonalRemoteError)?.localizedDescription ?? "Remote approval was cancelled.")
+            #else
             state = .ended("Passkey verification didn’t finish. Use the same personal Bluefin passkey on both devices.")
+            #endif
         }
     }
 }
@@ -889,7 +926,11 @@ struct NativeRemoteDevices: View {
         let session = NativeRemoteShare()
         host = session
         links.bindShare(peer, host: session)
+        #if BLUEFIN_NATIVE_PERSONAL_REMOTE
+        notice = "Preparing screen sharing…"
+        #else
         notice = "Verifying your passkey…"
+        #endif
         Task { @MainActor in
             defer {
                 links.releaseShare(session)
@@ -901,6 +942,9 @@ struct NativeRemoteDevices: View {
                 }
                 notice = "Sharing ended."
             } catch {
+                #if BLUEFIN_NATIVE_PERSONAL_REMOTE
+                if let problem = error as? PersonalRemoteError { notice = problem.localizedDescription; return }
+                #endif
                 if !notice.hasPrefix("Control requires") {notice = "Screen sharing stopped."}
             }
         }
@@ -913,14 +957,20 @@ struct NativeRemoteDevices: View {
             } else if links.peers.isEmpty {
                 Label("Link your computer in Bluefin Connect to see it here.", systemImage: "desktopcomputer")
             } else {
+                #if BLUEFIN_NATIVE_PERSONAL_REMOTE
+                Text("Choose a computer sharing its screen with you. Bluefin verifies the connection on this device.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                #else
                 Text("View a shared screen using your personal passkey. Library access alone can’t start a session.")
                     .font(.subheadline).foregroundStyle(.secondary)
+                #endif
                 Toggle("Play shared sound", isOn: $listen)
                 Toggle("Request keyboard and pointer control", isOn: $requestInput)
+                    .accessibilityIdentifier("remoteRequestControl")
                 #if BLUEFIN_BROWSER_REMOTE
                 Text("Choose the same sound and control settings on both devices. Approve this connection in your system browser on each device.")
                     .font(.footnote).foregroundStyle(.secondary)
-                #else
+                #elseif !BLUEFIN_NATIVE_PERSONAL_REMOTE
                 Toggle("Connect to a saved Mac share", isOn: $savedViewer)
                 #endif
                 #if targetEnvironment(macCatalyst)
@@ -932,7 +982,7 @@ struct NativeRemoteDevices: View {
                                 Text("Other apps may be audible even when you share just one window. Your microphone stays off.")
                                     .font(.footnote).foregroundStyle(.secondary)
                             }
-                            #if !BLUEFIN_BROWSER_REMOTE
+                            #if !BLUEFIN_BROWSER_REMOTE && !BLUEFIN_NATIVE_PERSONAL_REMOTE
                             Toggle("Restore sharing when Bluefin opens", isOn: $saveAfterLogin)
                             if saveAfterLogin {
                                 Text("After you sign in to this Mac and open Bluefin, this entire display can be shared again with the same device. Choose a full display and turn on ‘Connect to a saved Mac share’ on the viewer. Use Stop and remove to revoke access.")
@@ -944,6 +994,9 @@ struct NativeRemoteDevices: View {
                                 Text("Keep this share open between connections. Stop sharing or leave Remote to end access.")
                                     .font(.footnote).foregroundStyle(.secondary)
                             }
+                            #elseif BLUEFIN_NATIVE_PERSONAL_REMOTE
+                            Text("This share lasts up to one hour. Stop sharing to disconnect immediately.")
+                                .font(.footnote).foregroundStyle(.secondary)
                             #endif
                             Toggle("Allow keyboard and pointer control", isOn: $allowInput)
                             if allowInput {
@@ -999,7 +1052,7 @@ private struct NativeRemoteDeviceRow: View {
             HStack {
                 Label(alias.isEmpty ? "Linked device" : alias, systemImage: "desktopcomputer")
                     .font(.headline).lineLimit(1)
-                Text(peer.id.prefix(8).uppercased()).font(.caption.monospaced()).foregroundStyle(.secondary)
+                Text(peer.id.prefix(12).uppercased()).font(.caption.monospaced()).foregroundStyle(.secondary)
                 Spacer()
                 Button {draft = alias;editing = true} label: { Image(systemName: "pencil") }
                     .accessibilityLabel("Name this device")
@@ -1089,7 +1142,11 @@ private struct NativeRemoteAttempt: View {
         }
         .task { await player.play(peer: peer, links: links, controller: controller, sound: sound, saved: saved, requestInput: requestInput) }
         .onChange(of: player.state) { _, state in
+            #if BLUEFIN_NATIVE_PERSONAL_REMOTE
+            control = state == .viewing && requestInput && player.call?.permissions.contains(.control) == true
+            #else
             if state != .viewing { control = false }
+            #endif
         }
         .onChange(of: phase) { _, phase in
             if phase == .background { player.stop(); dismiss() }
