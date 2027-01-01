@@ -8,7 +8,7 @@ const engine = process.argv[2] || 'chromium'
 const browser = await ({chromium, webkit})[engine].launch()
 const read = name => readFileSync(new URL('../' + name, import.meta.url), 'utf8')
 const css = read('site/style.css') + read('assets/media-dock.css')
-const viewports = [[390, 725], [320, 568], [430, 932], [568, 320], [667, 320], [844, 390], [1440, 900]]
+const viewports = [[390, 725], [320, 568], [430, 932], [520, 320], [568, 320], [640, 360], [651, 360], [667, 320], [844, 390], [1440, 900]]
 try {
   for (const room of [true, false]) {
     const page = await browser.newPage({reducedMotion:'reduce'})
@@ -57,6 +57,16 @@ try {
       for (const [width,height] of viewports) {
         await page.setViewportSize({width,height})
         const context = `${engine} ${id} ${retired ? "finished" : "playing"} ${width}×${height}`
+        if (!retired) {
+          const pair = await page.evaluate(() => {
+            const button = key => document.querySelector(`[data-key="${key}"], [data-action="${key}"]`)
+            const screen = button('expand'), pip = button('pip')
+            const a = screen.getBoundingClientRect(), b = pip.getBoundingClientRect()
+            return screen.nextElementSibling === pip && a.width > 0 && b.width > 0
+              && Math.abs(a.y-b.y) < 1 && a.right <= b.x + 0.1 && b.x-a.right <= 16
+          })
+          assert(pair, context + ' Full screen and Picture in Picture should be adjacent')
+        }
         const result = await page.evaluate(() => {
           const q = selector => document.querySelector(selector)
           const bounds = selector => q(selector).getBoundingClientRect().toJSON()

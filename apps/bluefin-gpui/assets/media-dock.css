@@ -344,6 +344,11 @@ body:not([data-player-docked]):has(#bf-tv[data-flat]:not([hidden])) > video[data
  :is(#bf-tv,#bf-room[data-tv]) .deck .transport {padding:0 4px;gap:0}
  :is(#bf-tv,#bf-room[data-tv]) .deck .playback-tools {padding:0 4px;gap:0}
 }
+/* On a narrow landscape phone, keep the room tools clear of both the
+   Center button and the four output controls. */
+@media (orientation:landscape) and (min-width:520px) and (max-width:650px) {
+ :is(#bf-tv,#bf-room[data-tv]) .deck:has(> :is(#room-playback,#bf-playback):not([hidden])):not(:has(#bf-guide)) .toolbar {top:54px}
+}
 @media (prefers-reduced-transparency:reduce),(prefers-contrast:more) {
  :is(#bf-tv,#bf-room[data-tv]) .deck :is(#room-playback,#bf-playback,.toolbar,.guide-actions button,.rate-choices,.local-information,.transport,.seek,.playback-tools) {
    background:#111825!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
