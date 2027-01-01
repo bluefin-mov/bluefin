@@ -188,7 +188,7 @@ import TVServices
                           preferences: preferences)
         XCTAssertNil(reader.failure)
         XCTAssertFalse(reader.loading)
-        XCTAssertTrue(try XCTUnwrap(reader.text).contains("Elizabeth"))
+        XCTAssertTrue(try XCTUnwrap(reader.text).map(\.text).joined().contains("Elizabeth"))
         reader.cancel()
         XCTAssertNil(reader.text)
 

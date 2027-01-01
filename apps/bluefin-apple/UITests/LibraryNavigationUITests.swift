@@ -219,6 +219,13 @@ import UIKit
         let personal = app.buttons["openPersonalRemote"]
         let gateway = app.buttons["openRemoteGateway"]
         let review = app.buttons["reviewRemote"]
+        let linked = app.buttons["remoteLinkedDevices"]
+        XCTAssertTrue(linked.waitForExistence(timeout: 10))
+        XCTAssertFalse(personal.isHittable)
+        let alternatives = app.buttons["alternateRemoteConnections"]
+        reveal(alternatives)
+        alternatives.tap()
+        reveal(personal)
         XCTAssertTrue(personal.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["openRemoteInBrowser"].exists)
         XCTAssertTrue(app.buttons["copyPersonalRemote"].exists)

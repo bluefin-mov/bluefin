@@ -204,7 +204,7 @@ struct BluefinGlassSurface: ViewModifier {
                 .overlay(shape.strokeBorder(BluefinStyle.controlBorder,
                                             lineWidth: contrast == .increased ? 2 : 0.5))
         } else {
-            content.background(BluefinStyle.secondaryBackground, in: shape)
+            content.background(.ultraThinMaterial, in: shape)
                 .overlay(shape.strokeBorder(contrast == .increased ? BluefinStyle.controlBorder : .clear,
                                             lineWidth: 2))
         }

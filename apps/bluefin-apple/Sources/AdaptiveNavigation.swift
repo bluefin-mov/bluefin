@@ -582,13 +582,24 @@ extension View {
 
     @ViewBuilder func bluefinNavigationChrome() -> some View {
         #if os(iOS)
+        // Leave UIKit in charge of back gestures, titles and control contrast.
+        // Both the scroll-edge and the scrolled state must let content through.
         if #available(iOS 26, *) {
-            // Let native scroll-edge chrome place the large title and glass controls.
-            self
+            self.toolbarBackground(.hidden, for: .navigationBar, .tabBar)
+                .scrollEdgeEffectHidden(true, for: .vertical)
         } else if #available(iOS 16, *) {
-            self.toolbarBackground(BluefinStyle.background, for: .navigationBar)
-                .toolbarBackground(.visible, for: .navigationBar)
+            self.toolbarBackground(.hidden, for: .navigationBar, .tabBar)
         } else { self }
+        #else
+        self
+        #endif
+    }
+
+    /// A hero owns the top pixels. Other pages keep the same floating controls
+    /// but start their first interactive row below the safe area.
+    @ViewBuilder func bluefinFullBleedHero(_ active: Bool) -> some View {
+        #if os(iOS)
+        ignoresSafeArea(.container, edges: active ? .top : [])
         #else
         self
         #endif

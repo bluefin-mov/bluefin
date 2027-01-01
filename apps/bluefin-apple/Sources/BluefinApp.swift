@@ -73,7 +73,7 @@ import UIKit
     }
     private var normalEntry: some View {
         RootView().environmentObject(store)
-            .safeAreaInset(edge: .top) { BluefinConnectProgressBanner() }
+            .safeAreaInset(edge: .top, spacing: 0) { BluefinConnectProgressBanner() }
             .foregroundStyle(BluefinStyle.text).tint(BluefinStyle.accent).preferredColorScheme(appearance == 1 ? .light : appearance == 2 ? .dark : nil)
             #if targetEnvironment(macCatalyst)
             .frame(minWidth: 680, minHeight: 480)
@@ -2104,7 +2104,7 @@ struct LibraryTabs: View {
                         if wide { miniPlayer }
                     }
             }
-            .background(BluefinStyle.background)
+            .background(BluefinBackground())
         } else if wide {
             BluefinBottomChromeLayout {
                 HStack(alignment: .top, spacing: 0) {
@@ -2423,6 +2423,12 @@ struct LibraryTabs: View {
                         .listRowBackground(BluefinStyle.listSurface)
                     }
                     addToLibraryButton
+                    Button { utility = .collections } label: {
+                        Label("Collections", systemImage: "square.stack")
+                    }.accessibilityIdentifier("openCollections")
+                    Button { utility = .rooms } label: {
+                        Label("Watch together", systemImage: "person.2")
+                    }.accessibilityIdentifier("openWatchRooms")
                     Button { utility = .remote } label: {
                         Label("Remote", systemImage: "desktopcomputer")
                     }.accessibilityIdentifier("more-remote")
@@ -2431,6 +2437,9 @@ struct LibraryTabs: View {
                     }.accessibilityIdentifier("more-settings")
                 }
                 .navigationTitle("More")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
                 .modifier(BluefinTabBarVisibility(hidden: wide))
                 .toolbar {
                     ToolbarItem(placement: .primaryAction) {
@@ -2469,19 +2478,26 @@ struct LibraryTabs: View {
         BluefinNavigation {
             #if os(tvOS)
             categoryContent(category)
+            #elseif os(iOS)
+            if category == .music {
+                // Music has its own section selector and library actions.
+                categoryContent(category)
+                    .modifier(BluefinTabBarVisibility(hidden: hideTabBar))
+                    .toolbar {
+                        if returnToMore { ToolbarItem(placement: .navigationBarLeading) { backToMore } }
+                    }
+            } else {
+                categoryContent(category)
+                    .modifier(BluefinTabBarVisibility(hidden: hideTabBar))
+                    .toolbar(.hidden, for: .navigationBar)
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        catalogHeader(category, returnToMore: returnToMore, wide: hideTabBar)
+                    }
+            }
             #else
             categoryContent(category)
                 .modifier(BluefinTabBarVisibility(hidden: hideTabBar))
                 .toolbar {
-                    #if os(iOS)
-                    if returnToMore {
-                        ToolbarItem(placement: .navigationBarLeading) {
-                            Button { select(BluefinTabLayout.more) } label: {
-                                Label("More", systemImage: "chevron.left")
-                            }.accessibilityIdentifier("backToMore")
-                        }
-                    }
-                    #endif
                     if category != .music {
                         ToolbarItemGroup(placement: .primaryAction) { utilityButtons }
                     }
@@ -2491,6 +2507,60 @@ struct LibraryTabs: View {
         .id(category == .home ? homeVisit.uuidString : category.title)
         .environment(\.bluefinCategoryIsActive, selectedTab == category.rawValue)
     }
+
+    #if os(iOS)
+    private var backToMore: some View {
+        Button { select(BluefinTabLayout.more) } label: {
+            Label("More", systemImage: "chevron.left")
+                .labelStyle(.iconOnly).frame(width: 44, height: 44).contentShape(Circle())
+        }.accessibilityIdentifier("backToMore")
+    }
+
+    private func catalogHeader(_ category: BluefinCategory, returnToMore: Bool, wide: Bool) -> some View {
+        HStack(spacing: 8) {
+            if returnToMore {
+                backToMore.modifier(BluefinGlassSurface())
+            }
+            if category == .home {
+                if !wide {
+                    Button(action: showHome) {
+                        HStack(spacing: 6) {
+                            BluefinMark().frame(width: 31, height: 31)
+                            Text("bluefin").font(.system(.title3, design: .rounded).bold())
+                                .lineLimit(1).minimumScaleFactor(0.75)
+                        }.frame(minHeight: 44)
+                    }
+                    .accessibilityLabel("Bluefin Home")
+                    .shadow(color: BluefinStyle.background.opacity(0.95), radius: 6)
+                }
+            } else {
+                Text(category.title).font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.75)
+                    .shadow(color: BluefinStyle.background.opacity(0.95), radius: 6)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            Spacer(minLength: 0)
+            HStack(spacing: 0) {
+                Button { openSearch() } label: {
+                    Image(systemName: "magnifyingglass").frame(width: 44, height: 44).contentShape(Rectangle())
+                }.accessibilityLabel("Search all media").accessibilityIdentifier("openSearch")
+                Button { utility = .account } label: {
+                    Image(systemName: "gearshape").frame(width: 44, height: 44).contentShape(Rectangle())
+                }.accessibilityLabel("Settings").accessibilityIdentifier("openAccount")
+                Button { utility = .connect } label: {
+                    Image(systemName: "qrcode").frame(width: 44, height: 44).contentShape(Rectangle())
+                }.accessibilityLabel("Bluefin Connect").accessibilityIdentifier("connect")
+            }
+            .font(.body.weight(.semibold))
+            .padding(.horizontal, 4)
+            .modifier(BluefinGlassSurface())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, wide ? 12 : 16)
+        .padding(.vertical, wide ? 2 : 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("catalogHeader")
+    }
+    #endif
 
     @ViewBuilder private func categoryContent(_ category: BluefinCategory) -> some View {
         if let section = category.section {
@@ -2540,7 +2610,7 @@ struct LibraryTabs: View {
         case .liveTV:
             LiveGuideView()
         case .music:
-            MusicHubView(openSearch: { openSearch(category: .music) }, openSettings: {
+            MusicHubView(insideCatalog: true, openSearch: { openSearch(category: .music) }, openSettings: {
                 #if os(tvOS)
                 selectedTab = Self.settingsTab
                 #else
@@ -2655,6 +2725,9 @@ struct LibraryTabs: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("sidebar-more")
             Divider().overlay(BluefinStyle.decorativeLine).padding(.vertical, compact ? 2 : 8)
+            sidebarUtility("Remote", symbol: "desktopcomputer", identifier: "sidebar-remote") {
+                utility = .remote
+            }
             sidebarUtility("Sources", symbol: "line.3.horizontal.decrease", identifier: "addToLibrary") {
                 utility = .addToLibrary
             }
@@ -2868,9 +2941,10 @@ struct HomeView: View {
                     }
                 }
                 if store.preview { HomePersonalSources() } else { HomeSourcesAndSports(sports: sports) }
-            }.padding(.vertical, 16)
+            }.padding(.bottom, 16)
         }
         }
+        .bluefinFullBleedHero(store.home.featured != nil && !store.preview)
         .background(BluefinBackground())
         .navigationTitle("Home")
         #if os(iOS)
@@ -3592,6 +3666,11 @@ struct DetailView: View {
                     SeriesContents(parent: current)
                 } else if current.isContainer {
                     MediaNavigationLink(destination: .collection(title: current.title, parent: current, types: nil)) { Label("Browse collection", systemImage: "square.grid.2x2") }.buttonStyle(.borderedProminent).tint(BluefinStyle.primaryFill).foregroundStyle(BluefinStyle.onPrimary)
+                } else if current.Type == "Book" {
+                    NavigationLink(destination: PersonalBookReader(item: current)) {
+                        Label("Read", systemImage: "book")
+                    }.buttonStyle(.borderedProminent).tint(BluefinStyle.primaryFill)
+                        .foregroundStyle(BluefinStyle.onPrimary)
                 } else { playActions }
                 if let overview {
                     Text(overview).font(.body).lineSpacing(5).fixedSize(horizontal: false, vertical: true)

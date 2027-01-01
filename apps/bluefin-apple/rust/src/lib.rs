@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 use url::Url;
+mod book_reader;
 mod catalog_library;
 mod client_platform;
 mod connected_library_device;
@@ -1184,6 +1185,9 @@ pub fn call(v: &Value) -> Result<Value> {
     } else {
         Api::new(v)?
     };
+    if op == "readPersonalBook" {
+        return book_reader::read(&api);
+    }
     if op == "musicServicesConfiguration" {
         return api.get(&["Bluefin", "MusicServices", "Configuration"], vec![]);
     }

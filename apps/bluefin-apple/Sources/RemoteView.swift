@@ -1,12 +1,25 @@
 import SwiftUI
 import Foundation
+import CryptoKit
 #if os(iOS) && !targetEnvironment(macCatalyst)
 import SafariServices
 #endif
 
-/// Public navigation only. The browser owns the passkey and linked devices.
+/// An explicit alternative for devices using the browser Remote identity.
 enum PersonalRemote {
     static let url = URL(string: "https://bluefin.mov/#remote")!
+}
+
+// Presentation availability only. This never authorizes capture, sound or input.
+// A missing native engine/configuration must not silently become a web login.
+enum RemoteEntryMode: Equatable {
+    case native, browserApproval, unavailable
+    static func resolve(nativeCompiled: Bool, browserApprovalCompiled: Bool,
+                        relyingParty: String?) -> Self {
+        guard nativeCompiled else { return .unavailable }
+        if browserApprovalCompiled { return .browserApproval }
+        return relyingParty == "bluefin.mov" ? .native : .unavailable
+    }
 }
 
 struct RemoteDestination: Identifiable {
@@ -157,6 +170,7 @@ struct RemoteVideoPacket {
 }
 
 struct RemoteView: View {
+    @ObservedObject private var deviceLinks = BluefinDeviceLinks.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     #if !os(tvOS)
@@ -194,25 +208,67 @@ struct RemoteView: View {
             Text("Scan with your phone’s camera or open this link on a computer. Personal Remote runs on that device. Apple TV has no web browser.")
             Text(verbatim: PersonalRemote.url.absoluteString).font(.headline)
             #endif
-            #if BLUEFIN_NATIVE_REMOTE && os(iOS)
-            #if BLUEFIN_BROWSER_REMOTE
-            NativeRemoteDevices()
-            #else
-            if Bundle.main.object(forInfoDictionaryKey: "BluefinPasskeyRelyingPartyID") as? String == "bluefin.mov" {
+            #if os(iOS)
+            #if BLUEFIN_NATIVE_REMOTE
+            if entryMode != .unavailable {
                 NativeRemoteDevices()
+            } else {
+                linkedDevices
             }
+            #else
+            linkedDevices
             #endif
-            #endif
-            #if BLUEFIN_NATIVE_REMOTE && os(iOS)
-            DisclosureGroup("Browser and gateway options") {
+            DisclosureGroup("Other Remote connections") {
                 otherConnections
             }
+            .accessibilityIdentifier("alternateRemoteConnections")
             #else
             otherConnections
             #endif
             Button("Done") { dismiss() }.bluefinActionStyle()
         }
     }
+
+    #if os(iOS)
+    private var entryMode: RemoteEntryMode {
+        #if BLUEFIN_NATIVE_REMOTE
+        let nativeCompiled = true
+        #else
+        let nativeCompiled = false
+        #endif
+        #if BLUEFIN_BROWSER_REMOTE
+        let browserApprovalCompiled = true
+        #else
+        let browserApprovalCompiled = false
+        #endif
+        return .resolve(nativeCompiled: nativeCompiled,
+                        browserApprovalCompiled: browserApprovalCompiled,
+                        relyingParty: Bundle.main.object(forInfoDictionaryKey: "BluefinPasskeyRelyingPartyID") as? String)
+    }
+
+    private var linkedDevices: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if deviceLinks.meshPaused {
+                Label("Bluefin Connect is paused.", systemImage: "pause.circle")
+            } else if deviceLinks.peers.isEmpty {
+                Label("Link your computer in Bluefin Connect to see it here.", systemImage: "desktopcomputer")
+            }
+            ForEach(deviceLinks.peers) { peer in
+                RemoteLinkedDeviceSummary(peer: peer)
+            }
+            NavigationLink {
+                MeshConnectionsView()
+            } label: {
+                Label(deviceLinks.peers.isEmpty ? "Link a device" : "Devices & sharing", systemImage: "point.3.connected.trianglepath.dotted")
+            }
+            .bluefinActionStyle()
+            .accessibilityIdentifier("remoteLinkedDevices")
+            Text("This build can manage links. Screen sharing needs a separate Remote approval and a compatible viewer.")
+                .font(.subheadline).foregroundStyle(.secondary)
+                .accessibilityIdentifier("remoteNativeUnavailable")
+        }
+    }
+    #endif
 
     private var otherConnections: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -245,9 +301,9 @@ struct RemoteView: View {
             guard phase == .active else { return }
             notice = safari.open() ? "" : "Couldn’t open Remote here. Try your default browser."
         } label: {
-            Label("Open personal Remote", systemImage: "safari")
+            Label("Use browser Remote", systemImage: "safari")
         }
-        .bluefinActionStyle(primary: true)
+        .bluefinActionStyle()
         .background(RemoteSafariAnchor(presenter: safari))
         .accessibilityIdentifier("openPersonalRemote")
         #endif
@@ -284,6 +340,32 @@ struct RemoteView: View {
     }
     #endif
 }
+
+#if os(iOS)
+// Display only pins already saved by native Connect. A list row is neither a
+// Remote grant nor a connection attempt. Reuse the established local alias.
+private struct RemoteLinkedDeviceSummary: View {
+    let peer: BluefinDevicePeer
+    @AppStorage private var alias: String
+    init(peer: BluefinDevicePeer) {
+        self.peer = peer
+        let key = SHA256.hash(data: Data(peer.endpointID + peer.certificateSHA256))
+        _alias = AppStorage(wrappedValue: "", "remote.name." + Data(key).base64EncodedString())
+    }
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "desktopcomputer")
+            VStack(alignment: .leading, spacing: 4) {
+                Text(alias.isEmpty ? "Linked device" : alias).font(.headline)
+                Text(peer.id.prefix(8).uppercased()).font(.caption.monospaced()).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Text("Linked").font(.caption).foregroundStyle(.secondary)
+        }
+        .padding().background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+#endif
 
 #if os(iOS) && !targetEnvironment(macCatalyst)
 // Only the anchor is a child of SwiftUI. Present Safari itself modally in

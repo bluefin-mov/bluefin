@@ -26,6 +26,52 @@ import SwiftUI
     }
 
     #if os(iOS)
+    func testCatalogScrollViewportReachesBothScreenEdges() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        defer { previous?.makeKey() }
+        func descendants(_ view: UIView) -> [UIView] {
+            guard !view.isHidden, view.alpha > 0 else { return [] }
+            return [view] + view.subviews.flatMap { descendants($0) }
+        }
+        for size in [CGSize(width: 390, height: 844), CGSize(width: 844, height: 390)] {
+            let store = LibraryStore(loadSession: { nil })
+            store.session = AccountSession(server: "http://127.0.0.1:1", token: "layout-only",
+                userId: "layout", username: "Mock", deviceId: "layout-test", allowHttp: true)
+            store.loading = true
+            let items = (0..<8).map { MediaItem(Id: "item-\($0)", Name: "Title \($0)", Type: "Movie") }
+            store.home = HomePage(resume: items, latest: items, nextUp: [])
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(origin: .zero, size: size)
+            window.traitOverrides.verticalSizeClass = size.width > size.height ? .compact : .regular
+            let host = UIHostingController(rootView: LibraryTabs().environmentObject(store))
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+            host.view.frame = window.bounds
+            try await Task.sleep(nanoseconds: 450_000_000)
+            host.view.layoutIfNeeded()
+            let scrolls = descendants(host.view).compactMap { $0 as? UIScrollView }
+            let page = try XCTUnwrap(scrolls.filter {
+                $0.bounds.width > size.width / 2 && $0.contentSize.height > $0.bounds.height
+            }.max(by: { $0.bounds.height < $1.bounds.height }))
+            let visible = page.convert(page.bounds, to: window)
+            let start = page.convert(CGPoint.zero, to: window)
+            print("catalog window=\(window.bounds) viewport=\(visible) origin=\(start) inset=\(page.adjustedContentInset)")
+            XCTAssertEqual(visible.minY, 0, accuracy: 1)
+            XCTAssertEqual(visible.maxY, size.height, accuracy: 1)
+            XCTAssertEqual(start.y, 0, accuracy: 1, "Home artwork must begin behind the floating controls")
+        }
+    }
+
+    func testRemoteRequiresACompatibleNativeClient() {
+        XCTAssertEqual(RemoteEntryMode.resolve(nativeCompiled: false, browserApprovalCompiled: false, relyingParty: nil), .unavailable)
+        XCTAssertEqual(RemoteEntryMode.resolve(nativeCompiled: false, browserApprovalCompiled: true, relyingParty: "bluefin.mov"), .unavailable)
+        XCTAssertEqual(RemoteEntryMode.resolve(nativeCompiled: true, browserApprovalCompiled: false, relyingParty: "other.example"), .unavailable)
+        XCTAssertEqual(RemoteEntryMode.resolve(nativeCompiled: true, browserApprovalCompiled: false, relyingParty: "bluefin.mov"), .native)
+        XCTAssertEqual(RemoteEntryMode.resolve(nativeCompiled: true, browserApprovalCompiled: true, relyingParty: nil), .browserApproval)
+    }
+
     func testPlayerFitsMeasuredControlsAndReservesArtwork() {
         for viewport in [CGSize(width: 284, height: 495), CGSize(width: 357, height: 665),
                          CGSize(width: 394, height: 762), CGSize(width: 618, height: 275),

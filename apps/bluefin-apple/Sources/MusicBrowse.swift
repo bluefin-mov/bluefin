@@ -39,9 +39,11 @@ struct MusicHubView: View {
     var openSearch: (() -> Void)? = nil
     var openSettings: (() -> Void)? = nil
     var bottomAccessoryHeight: CGFloat
+    private let insideCatalog: Bool
     private let closeLibrary: (() -> Void)?
 
-    init(openSearch: (() -> Void)? = nil, openSettings: (() -> Void)? = nil, startInLibrary: Bool = false, startInServices: Bool = false, bottomAccessoryHeight: CGFloat = 0, closeLibrary: (() -> Void)? = nil) {
+    init(insideCatalog: Bool = false, openSearch: (() -> Void)? = nil, openSettings: (() -> Void)? = nil, startInLibrary: Bool = false, startInServices: Bool = false, bottomAccessoryHeight: CGFloat = 0, closeLibrary: (() -> Void)? = nil) {
+        self.insideCatalog = insideCatalog
         self.closeLibrary = closeLibrary
         self.openSearch = openSearch
         self.openSettings = openSettings
@@ -54,11 +56,13 @@ struct MusicHubView: View {
         #if os(iOS)
         musicNavigation
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 0) {
-                    Color.clear.frame(height: bottomAccessoryHeight).allowsHitTesting(false)
-                    MusicSectionBar(selection: Binding(get: { destination }, set: select))
-                        .frame(height: CGFloat(Self.tabBarHeight))
-                        .accessibilityIdentifier("musicSource")
+                if !insideCatalog {
+                    VStack(spacing: 0) {
+                        Color.clear.frame(height: bottomAccessoryHeight).allowsHitTesting(false)
+                        MusicSectionBar(selection: Binding(get: { destination }, set: select))
+                            .frame(height: CGFloat(Self.tabBarHeight))
+                            .accessibilityIdentifier("musicSource")
+                    }
                 }
             }
         #else
@@ -101,32 +105,28 @@ struct MusicHubView: View {
             .background(BluefinStyle.background)
             .focusSection()
             #else
-            Group {
-                #if os(iOS)
-                if searching {
-                    HStack(spacing: 10) {
-                        Label {
-                            TextField("Search music", text: $query)
-                                .focused($searchFocused)
-                                .submitLabel(.search)
-                                .accessibilityIdentifier("musicSearchField")
-                        } icon: { Image(systemName: "magnifyingglass").accessibilityHidden(true) }
-                        .padding(10)
-                        .background(BluefinStyle.secondaryBackground, in: RoundedRectangle(cornerRadius: 12))
-                        Button("Done") { closeSearch() }
-                            .accessibilityIdentifier("dismissMusicSearch")
-                    }
-                    .onAppear { searchFocused = destination == .search }
+            #if os(iOS)
+            if searching {
+                HStack(spacing: 10) {
+                    Label {
+                        TextField("Search music", text: $query)
+                            .focused($searchFocused)
+                            .submitLabel(.search)
+                            .accessibilityIdentifier("musicSearchField")
+                    } icon: { Image(systemName: "magnifyingglass").accessibilityHidden(true) }
+                    .padding(10)
+                    .modifier(BluefinGlassSurface())
+                    Button("Done") { closeSearch() }
+                        .accessibilityIdentifier("dismissMusicSearch")
                 }
-                #else
-                musicSectionPicker
-                #endif
+                .onAppear { searchFocused = destination == .search }
+                .padding(.horizontal, 16).padding(.vertical, 6)
             }
-            .frame(maxWidth: 560)
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 8)
-            .background(BluefinStyle.background)
+            #else
+            musicSectionPicker.frame(maxWidth: 560)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 20).padding(.vertical, 8)
+            #endif
             #endif
         }
         #if os(iOS)
@@ -134,9 +134,25 @@ struct MusicHubView: View {
         #elseif !os(tvOS)
         .navigationTitle("Music")
         #endif
-        .modifier(MusicNavigationTitle(large: true))
+        .modifier(MusicNavigationTitle(large: false))
         #if !os(tvOS)
         .toolbar {
+            #if os(iOS)
+            // The catalog already has a tab bar and a mini player. Keep all
+            // five Music destinations in one glass menu in compact windows.
+            if insideCatalog {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Menu {
+                        ForEach(MusicDestination.allCases) { option in
+                            Button { select(option) } label: {
+                                Label(option.rawValue, systemImage: destination == option && !showingServices ? "checkmark" : option.symbol)
+                            }.accessibilityIdentifier("musicTab_" + option.id)
+                        }
+                    } label: { Label("Music sections", systemImage: "music.note.list") }
+                    .accessibilityIdentifier("musicSource")
+                }
+            }
+            #endif
             ToolbarItem(placement: .primaryAction) {
                 Button { showingServices.toggle() } label: {
                     Label(showingServices ? "Back to Music" : "Music services", systemImage: showingServices ? "chevron.left" : "person.crop.circle")

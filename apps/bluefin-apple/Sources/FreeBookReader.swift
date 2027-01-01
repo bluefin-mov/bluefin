@@ -3,7 +3,7 @@ import SwiftUI
 import CoreGraphics
 
 @MainActor final class FreeBookReaderModel: ObservableObject {
-    @Published private(set) var text: String?
+    @Published private(set) var text: [NativeBookSection]?
     @Published private(set) var pageImage: CGImage?
     @Published private(set) var pageNumber = 0
     @Published private(set) var pageCount = 0
@@ -41,22 +41,71 @@ import CoreGraphics
             try Task.checkCancellation()
             guard generation == token, configuration == FreeLibraryPreferences.current(in: preferences) else { throw CancellationError() }
             if mime == "text/plain" {
-                guard let content = String(data: data, encoding: .utf8), content.count <= 2_000_000 else {
+                guard let content = String(data: data, encoding: .utf8), content.count <= 2_000_000,
+                      !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw BluefinError.message("This text needs the publisher's reader.")
                 }
-                text = content
+                let sections = try await layout(content)
+                guard generation == token, configuration == FreeLibraryPreferences.current(in: preferences) else { throw CancellationError() }
+                text = sections
             } else {
                 guard let provider = CGDataProvider(data: data as CFData), let document = CGPDFDocument(provider),
                       !document.isEncrypted, (1...2000).contains(document.numberOfPages) else {
                     throw BluefinError.message("This PDF needs the publisher's reader.")
                 }
                 pdf = document; pageCount = document.numberOfPages
-                showPage(1)
+                let key = NativeBookProgress.key(scope: item.sourceId, item: item.id, kind: "pdf")
+                showPage(NativeBookProgress.position(key: key, count: pageCount) + 1)
             }
         } catch {
             if generation == token && !Task.isCancelled {
                 failure = error.localizedDescription
             }
+        }
+    }
+    private func layout(_ content: String) async throws -> [NativeBookSection] {
+        let work = Task.detached(priority: .userInitiated) { NativeBookSection.split(content) }
+        let sections = await withTaskCancellationHandler(operation: { await work.value },
+                                                        onCancel: { work.cancel() })
+        try Task.checkCancellation()
+        return sections
+    }
+
+    /// Read the selected account-authorized file directly, never through AVPlayer.
+    func loadPersonal(_ item: MediaItem, store: LibraryStore) async {
+        cancel()
+        let token = generation
+        let account = store.accountContext
+        loading = true
+        failure = nil
+        defer { if generation == token { loading = false } }
+        do {
+            guard let session = store.session, item.Type == "Book", !item.isContainer else {
+                throw BluefinError.message("Connect your library and select a book to read.")
+            }
+            let scope = OfflineLibrary.identity(session)
+            let file: PersonalBookFile = try await store.authenticated("readPersonalBook", fields: ["itemId": item.Id])
+            try Task.checkCancellation()
+            guard generation == token, store.accountContext == account else { throw CancellationError() }
+            let data = try file.content(for: item)
+            if file.mimeType == "text/plain" {
+                guard let content = String(data: data, encoding: .utf8) else {
+                    throw BluefinError.message("The book is not UTF-8 text.")
+                }
+                let sections = try await layout(content)
+                guard generation == token, store.accountContext == account else { throw CancellationError() }
+                text = sections
+            } else {
+                guard let provider = CGDataProvider(data: data as CFData), let document = CGPDFDocument(provider),
+                      !document.isEncrypted, (1...2000).contains(document.numberOfPages) else {
+                    throw BluefinError.message("This PDF needs an external reader.")
+                }
+                pdf = document; pageCount = document.numberOfPages
+                let key = NativeBookProgress.key(scope: scope, item: item.Id, kind: "pdf")
+                showPage(NativeBookProgress.position(key: key, count: pageCount) + 1)
+            }
+        } catch {
+            if generation == token && !Task.isCancelled { failure = error.localizedDescription }
         }
     }
     func showPage(_ number: Int) {
@@ -99,15 +148,10 @@ struct FreeBookReader: View {
     var body: some View {
         Group {
             if let text = model.text {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
-                        Text(item.title).font(.largeTitle.bold())
-                        Text(item.creator).font(.headline)
-                        Text(text).font(.body).lineSpacing(7)
-                        Text(item.attribution).font(.footnote)
-                    }.frame(maxWidth: 780, alignment: .leading).frame(maxWidth: .infinity)
-                        .padding(24)
-                }.accessibilityIdentifier("publicBookText")
+                NativeBookText(sections: text, title: item.title, creator: item.creator,
+                    attribution: item.attribution,
+                    progressKey: NativeBookProgress.key(scope: item.sourceId, item: item.id, kind: "text"))
+                    .accessibilityIdentifier("publicBookText")
             } else if let page = model.pageImage {
                 VStack(spacing: 16) {
                     Image(decorative: page, scale: 1).resizable().scaledToFit()
@@ -133,6 +177,14 @@ struct FreeBookReader: View {
                     #endif
                 }.padding(24)
             }
+        }
+        #if os(iOS)
+        .toolbar(.hidden, for: .tabBar)
+        #endif
+        .onChange(of: model.pageNumber) { _, page in
+            guard page > 0 else { return }
+            UserDefaults.standard.set(page - 1,
+                forKey: NativeBookProgress.key(scope: item.sourceId, item: item.id, kind: "pdf"))
         }
         .foregroundStyle(BluefinStyle.text)
         .navigationTitle(item.title).bluefinScreenSurface().bluefinBackNavigation()
