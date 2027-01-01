@@ -436,6 +436,7 @@ pub struct FrameBudget {
     samples: usize,
     tier: usize,
     last_pressure: f64,
+    last_saturation: f64,
     waiting_since: Option<f64>,
     pub moving: bool,
 }
@@ -445,9 +446,12 @@ impl FrameBudget {
     // real queue pressure here, not the frame rate of the source movie.
     pub fn saturated(&mut self, now: f64) {
         let since = *self.waiting_since.get_or_insert(now);
-        if now - since >= 48. && now - self.last_pressure >= 300. {
-            self.tier = (self.tier + 1).min(3);
-            self.last_pressure = now;
+        if now - since >= 48. {
+            self.last_saturation = now;
+            if now - self.last_pressure >= 300. {
+                self.tier = (self.tier + 1).min(3);
+                self.last_pressure = now;
+            }
         }
     }
     pub fn needs_refine(&self, now: f64) -> bool {
@@ -503,6 +507,16 @@ impl FrameBudget {
             self.moving = true;
         } else if now - self.changed >= 220. {
             self.moving = false;
+            // A brief queue stall or slow gesture must not leave a seated
+            // playing room permanently at a smaller extent. Restore one
+            // tier after a sustained quiet interval, then observe the GPU
+            // again before restoring the next. Track pressure separately
+            // from tier changes so an already saturated lowest tier cannot
+            // qualify itself for a resize while the queue remains full.
+            if self.tier > 0 && now - self.last_pressure.max(self.last_saturation) > 4500. {
+                self.tier -= 1;
+                self.last_pressure = now;
+            }
         }
         let pixels = if self.moving {
             [640_000., 384_000., 240_000., 144_000.][self.tier]

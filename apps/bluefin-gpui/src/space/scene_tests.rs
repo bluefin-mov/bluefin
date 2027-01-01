@@ -1919,3 +1919,61 @@ fn decoder_cadence_does_not_downgrade_still_rooms_but_gpu_congestion_does() {
     assert!(draw(&mut budget, 700.)[0] < size[0]);
     assert!(!budget.moving);
 }
+
+#[test]
+fn a_quiet_seated_room_recovers_full_resolution_after_congestion() {
+    let mut budget = camera::FrameBudget::default();
+    let size = [1170, 2532];
+    let draw = |b: &mut camera::FrameBudget, t| b.extent(t, size, [0.; 3], [0.; 2], 1., true);
+    assert_eq!(draw(&mut budget, 0.), size);
+    budget.saturated(600.);
+    budget.saturated(660.);
+    assert!(draw(&mut budget, 700.)[0] < size[0]);
+    assert!(!budget.moving);
+    assert!(draw(&mut budget, 5100.)[0] < size[0]);
+    assert_eq!(draw(&mut budget, 5200.), size);
+    assert_eq!(draw(&mut budget, 5217.), size);
+}
+
+#[test]
+fn sustained_gpu_pressure_prevents_quality_oscillation_and_recovers_gradually() {
+    let mut budget = camera::FrameBudget::default();
+    let size = [1170, 2532];
+    let draw = |b: &mut camera::FrameBudget, t| b.extent(t, size, [0.; 3], [0.; 2], 1., true);
+    draw(&mut budget, 0.);
+    // Fill every lower tier, then remain congested past the first possible
+    // recovery interval. Pressure must be remembered even at the last tier.
+    for time in (600..=6000).step_by(60) {
+        budget.saturated(f64::from(time));
+    }
+    let low = draw(&mut budget, 6001.);
+    assert!(low[0] < 700);
+    let held = draw(&mut budget, 10400.);
+    assert_eq!(held, low);
+    let restored = draw(&mut budget, 10600.);
+    assert!(restored[0] > low[0]);
+    assert!(restored[0] < size[0]);
+    for time in [10617., 10700., 11100., 14500.] {
+        assert_eq!(draw(&mut budget, time), restored);
+    }
+    let next = draw(&mut budget, 15200.);
+    assert!(next[0] > restored[0]);
+    assert_eq!(draw(&mut budget, 19800.), size);
+}
+
+#[test]
+fn renewed_queue_pressure_after_refinement_holds_the_lower_extent() {
+    let mut budget = camera::FrameBudget::default();
+    let size = [1170, 2532];
+    let draw = |b: &mut camera::FrameBudget, t| b.extent(t, size, [0.; 3], [0.; 2], 1., true);
+    draw(&mut budget, 0.);
+    budget.saturated(600.);
+    budget.saturated(660.);
+    let low = draw(&mut budget, 700.);
+    assert_eq!(draw(&mut budget, 5200.), size);
+    budget.saturated(5220.);
+    budget.saturated(5560.);
+    assert_eq!(draw(&mut budget, 5580.), low);
+    assert_eq!(draw(&mut budget, 9700.), low);
+    assert_eq!(draw(&mut budget, 10100.), size);
+}
