@@ -2,7 +2,7 @@
 //!
 //! The authenticator is software, and both peers run on the qualification host.
 //! The default uses direct transport; BLUEFIN_TEST_RELAY_URL opts into an
-//! approved relay-only path with a library read and media range check. Neither
+//! approved relay-only path. Both check library isolation and media ranges. Neither
 //! mode proves browser secure-context, physical device, or federation behavior.
 //! Account/grant/session rows are created only by the server APIs;
 //! the driver's SQLite connections are read-only evidence checks.
@@ -556,17 +556,123 @@ async fn me(endpoint: &PqcEndpoint, address: &ServerAddress, session: &str) -> V
     serde_json::from_slice(&body).unwrap()
 }
 
+/// Native owner devices already have the owner's library. A new signup is
+/// intentionally empty until the administrator selects a library for it.
+enum FixtureReader<'a> {
+    Owner,
+    Signup(&'a str),
+}
+
+const MOVIES: &str = "/Items?Recursive=true&IncludeItemTypes=Movie&Limit=20";
+
+fn fixture_movie(page: &Value) -> Option<&str> {
+    page["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["Name"] == "Bluefin Relay Fixture")
+        .and_then(|item| item["Id"].as_str())
+}
+
+async fn share_fixture(
+    context: &HttpContext<'_>,
+    remote: &PqcEndpoint,
+    address: &ServerAddress,
+    session: &str,
+    user: &str,
+) -> String {
+    let HttpContext {
+        client,
+        base,
+        admin,
+        ..
+    } = *context;
+    // Prove the scan completed before testing access. An empty index is
+    // indistinguishable from a denied listing on the viewer's connection.
+    let item = loop {
+        let page = expect_http(client, base, "GET", MOVIES, admin, Value::Null, 200).await;
+        if let Some(item) = fixture_movie(&page) {
+            break item.to_owned();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let (status, body) = mesh_get(remote, address, session, MOVIES, None).await;
+    assert_eq!(status, 200);
+    assert!(fixture_movie(&serde_json::from_slice(&body).unwrap()).is_none());
+    let (status, _) = mesh_get(
+        remote,
+        address,
+        session,
+        &format!("/Videos/{item}/stream?Static=true"),
+        Some("bytes=0-63"),
+    )
+    .await;
+    assert!(
+        matches!(status, 403 | 404),
+        "unshared media returned {status}"
+    );
+
+    let folders = expect_http(
+        client,
+        base,
+        "GET",
+        "/Library/VirtualFolders",
+        admin,
+        Value::Null,
+        200,
+    )
+    .await;
+    let folder = folders
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["Name"] == "Relay Fixture")
+        .unwrap()["ItemId"]
+        .as_str()
+        .unwrap();
+    let account = expect_http(
+        client,
+        base,
+        "GET",
+        &format!("/Users/{user}"),
+        admin,
+        Value::Null,
+        200,
+    )
+    .await;
+    let mut policy = account["Policy"].clone();
+    assert_eq!(policy["IsAdministrator"], false);
+    assert_eq!(policy["EnableAllFolders"], false);
+    assert_eq!(policy["EnabledFolders"], json!([]));
+    policy["EnabledFolders"] = json!([folder]);
+    expect_http(
+        client,
+        base,
+        "POST",
+        &format!("/Users/{user}/Policy"),
+        admin,
+        policy,
+        204,
+    )
+    .await;
+    item
+}
+
 async fn check_library_and_media(
-    root: &Path,
-    http: &Client,
-    base: &str,
-    admin: &str,
+    context: &HttpContext<'_>,
+    reader: FixtureReader<'_>,
     remote: &PqcEndpoint,
     address: &ServerAddress,
     session: &str,
 ) {
     const FIXTURE: &[u8] =
         include_bytes!("../../../apps/bluefin-apple/Resources/Preview/BluefinOceanStudy.mp4");
+    let HttpContext {
+        root,
+        client: http,
+        base,
+        admin,
+    } = *context;
     let folder = root.join("relay-fixture-library");
     std::fs::create_dir(&folder).unwrap();
     std::fs::write(folder.join("Bluefin Relay Fixture.mp4"), FIXTURE).unwrap();
@@ -587,31 +693,27 @@ async fn check_library_and_media(
     )
     .await;
     let item = tokio::time::timeout(DEADLINE, async {
+        let shared = match reader {
+            FixtureReader::Owner => None,
+            FixtureReader::Signup(user) => {
+                Some(share_fixture(context, remote, address, session, user).await)
+            }
+        };
         loop {
-            let (status, body) = mesh_get(
-                remote,
-                address,
-                session,
-                "/Items?Recursive=true&IncludeItemTypes=Movie&Limit=20",
-                None,
-            )
-            .await;
+            let (status, body) = mesh_get(remote, address, session, MOVIES, None).await;
             assert_eq!(status, 200);
             let page: Value = serde_json::from_slice(&body).unwrap();
-            if let Some(item) = page["Items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|item| item["Name"] == "Bluefin Relay Fixture")
-                .and_then(|item| item["Id"].as_str())
-            {
+            if let Some(item) = fixture_movie(&page) {
+                if let Some(expected) = &shared {
+                    assert_eq!(item, expected);
+                }
                 break item.to_owned();
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     })
     .await
-    .expect("the synthetic media item must appear through the relay-only transport");
+    .expect("the authorized synthetic media item must appear over Connect");
     let (status, bytes) = mesh_get(
         remote,
         address,
@@ -791,7 +893,6 @@ async fn restart_process(context: &HttpContext<'_>, process: &mut Process) {
 }
 
 async fn restore_relay_endpoint(
-    context: &HttpContext<'_>,
     endpoint: &mut PqcEndpoint,
     device: &DeviceIdentity,
     address: &ServerAddress,
@@ -799,12 +900,6 @@ async fn restore_relay_endpoint(
     session: &str,
     user: &str,
 ) {
-    let HttpContext {
-        root,
-        client,
-        base,
-        admin,
-    } = *context;
     // A stable routing identity has one live endpoint owner. Retire it
     // before proving that a replacement can restore the durable session.
     endpoint.close().await;
@@ -815,7 +910,6 @@ async fn restore_relay_endpoint(
     assert_eq!(me(endpoint, address, session).await["Id"], user);
     assert_eq!(endpoint.direct_addresses(), [] as [std::net::SocketAddr; 0]);
     assert_eq!(address.direct_addresses, [] as [std::net::SocketAddr; 0]);
-    check_library_and_media(root, client, base, admin, endpoint, address, session).await;
 }
 
 #[derive(Clone, Copy)]
@@ -1333,17 +1427,16 @@ async fn actual_binary_restore_retires_old_mesh_authority() {
     let user = viewer["Id"].as_str().unwrap();
     assert!(viewer["Name"].as_str().unwrap().starts_with("bluefin-"));
     if !relays.is_empty() {
-        restore_relay_endpoint(
-            &context,
-            &mut endpoint,
-            &device,
-            &address,
-            &relays,
-            session,
-            user,
-        )
-        .await;
+        restore_relay_endpoint(&mut endpoint, &device, &address, &relays, session, user).await;
     }
+    check_library_and_media(
+        &context,
+        FixtureReader::Signup(user),
+        &endpoint,
+        &address,
+        session,
+    )
+    .await;
     assert_eq!(
         rpc(&endpoint, &address, &paired.finish).await,
         paired.receipt,
@@ -1653,7 +1746,7 @@ async fn actual_binary_native_connect_enrolls_and_recovers_over_pq() {
         rpc(&endpoint, &address, &enrolled.finish).await,
         enrolled.receipt
     );
-    check_library_and_media(root, &client, &base, admin, &endpoint, &address, session).await;
+    check_library_and_media(&context, FixtureReader::Owner, &endpoint, &address, session).await;
 
     restart_process(&context, &mut process).await;
     assert_eq!(me(&endpoint, &address, session).await["Id"], user);
@@ -1828,7 +1921,7 @@ async fn actual_binary_device_approval_enrolls_and_recovers_without_passkey_prof
     endpoint = PqcEndpoint::client(&device).await.unwrap();
     assert_eq!(me(&endpoint, &address, session).await["Id"], user);
     assert_eq!(rpc(&endpoint, &address, &enroll).await, receipt);
-    check_library_and_media(root, &client, &base, admin, &endpoint, &address, session).await;
+    check_library_and_media(&context, FixtureReader::Owner, &endpoint, &address, session).await;
     let start = Instant::now();
     restart_process(&context, &mut process).await;
     assert_eq!(me(&endpoint, &address, session).await["Id"], user);

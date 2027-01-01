@@ -299,8 +299,14 @@ the job's admitted media tools.
 
 The journey issues a new-account invitation, uses a software WebAuthn
 authenticator through the real browser-proof HTTP adapter and strict PQ
-connection, and obtains explicit administrator approval. It proves a live mesh
-request before HTTP `Backup/Create`, revokes that device over PQ, then calls
+connection, and obtains explicit administrator approval. The administrator
+first confirms the fixture is indexed. The new account must receive neither
+the movie in its listing nor access to a direct byte range. After the
+administrator grants just the fixture library, the same account must list the
+exact movie and read its first 64 bytes. Both the default direct run and a
+run with `BLUEFIN_TEST_RELAY_URL` set to an approved relay check this boundary.
+
+The test then calls HTTP `Backup/Create`, revokes the device over PQ and calls
 HTTP `Backup/Restore` and waits for the next actual server lifetime. A
 post-backup user must disappear, while the original administrator's unrelated
 HTTP token remains valid. The restored old session, exact Finish retry, unused
@@ -308,8 +314,8 @@ invitation and internal bearer must fail; a new passkey login must succeed and
 remain valid after an ordinary restart. An explicit application-level denial
 response is required; a socket error alone is not authorization evidence.
 
-This is actual-binary acceptance with both peers on one host and a software
-authenticator. It does not establish browser secure-context behavior, physical
-iPhone/Apple TV behavior, relay traversal, independent-instance federation, or
-arbitrary filesystem rollback protection. The test is authored source until an
-admitted job retains its execution result.
+Both peers run on one host with a software authenticator. Only a separate
+relay-only execution checks traversal of the selected relay. Record each
+result independently. Browser secure contexts, physical phones and TVs,
+independent-instance federation and arbitrary filesystem rollback require
+separate evidence.
