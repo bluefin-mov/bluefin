@@ -91,6 +91,8 @@ try {
   await page.getByRole('button',{name:'F',exact:true}).tap()
   await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')))
   assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
+  // Resume the legacy host cases with an unnumbered display frame.
+  await page.evaluate(()=>window.peer([2,...new Array(256).fill(0)]))
   await page.getByRole('button',{name:'Show direction pad'}).tap()
   await page.getByRole('button',{name:'Left',exact:true}).tap()
   await page.getByRole('button',{name:'Action',exact:true}).tap()
@@ -262,13 +264,13 @@ try {
     await page.waitForFunction(()=>{const b=window.packet();if(b[0]===0)return false;window.first=b;return true})
     return page.evaluate(()=>window.first)
   }
-  const sample=Buffer.from([0x60,3,0xf0,0x29,0xd1,0x25,0x12,0x06])
+  const cartridgeBytes=Buffer.from([0x60,3,0xf0,0x29,0xd1,0x25,0x12,0x06])
   for(const worker of [2,3]){
-    assert.deepEqual(await begin('user.ch8',sample),[11])
+    assert.deepEqual(await begin('user.ch8',cartridgeBytes),[11])
     await page.evaluate(()=>window.peer([11]))
     assert.deepEqual(await page.evaluate(()=>window.packet()),[11])
     assert.deepEqual((await page.evaluate(()=>window.packet())).slice(0,6),[9,6,0,0,0,8])
-    assert.deepEqual(await page.evaluate(()=>window.packet()),[10,...sample])
+    assert.deepEqual(await page.evaluate(()=>window.packet()),[10,...cartridgeBytes])
     await page.evaluate(worker=>{window.peer([9,1]);window.peer(worker===2?[2,...Array(256).fill(3)]:[3,0,0,0])},worker)
     await page.waitForSelector('#keys button')
     if(worker===3)await page.waitForFunction(()=>window.packet().length===257)

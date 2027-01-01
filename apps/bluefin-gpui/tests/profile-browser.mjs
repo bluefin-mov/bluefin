@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import {createRequire} from 'node:module'
 import {extname, join} from 'node:path'
-import {readFileSync, existsSync} from 'node:fs'
+import {readFileSync, existsSync, readdirSync} from 'node:fs'
 import {createHash} from 'node:crypto'
 const [target, engine] = process.argv.slice(2)
 const portable = target === '--portable'
@@ -52,7 +52,13 @@ try {
     assert.deepEqual((await page.locator('#gate nav button').allTextContents()).map(s=>s.trim()),
       ['Add to Home Screen','Privacy'])
     await page.click('#install')
-    assert(await page.isVisible('#desktop-file[download="Bluefin-Desktop.zip"]'))
+    const includesDesktop = !local || readdirSync(join(target, 'assets'))
+      .some(build => existsSync(join(target, 'assets', build, 'desktop.bin')))
+    if (includesDesktop) {
+      assert(await page.isVisible('#desktop-file[download="Bluefin-Desktop.zip"]'))
+    } else {
+      assert(await page.isVisible('#desktop-file[href="https://bluefin.mov/#desktop"]:not([download])'))
+    }
     if (process.env.BLUEFIN_DESKTOP_SHA256 && !local) {
       const ready = page.waitForEvent('download')
       await page.click('#desktop-file')
@@ -68,10 +74,17 @@ try {
   const unavailable = await session()
   await unavailable.addInitScript(() => Object.defineProperty(window,'PublicKeyCredential',{value:undefined}))
   await unavailable.goto(origin)
-  await unavailable.waitForFunction(() => document.querySelector('#unlock').textContent.includes('Passkeys required'))
-  assert(await unavailable.isDisabled('#unlock'))
-  assert(!await unavailable.isVisible('#existing'))
+  await unavailable.waitForSelector('#unlock:enabled')
+  assert.equal(await unavailable.innerText('#unlock'), 'Connect for this session')
+  assert.equal(await unavailable.locator('#existing:visible, #restore:visible, #session:visible').count(), 0)
   assert(!await unavailable.isVisible('body > canvas'))
+  await unavailable.click('#unlock')
+  await player(unavailable)
+  assert(await unavailable.evaluate(key => {
+    const access = globalThis.bluefinConnectStorage
+    return access?.temporary === true && Object.keys(access).length === 1 &&
+      !globalThis.bluefinRemote && !globalThis.bluefinSaveProfile && !localStorage.getItem(key)
+  }, store))
   await unavailable.context().close()
 
   if (['chrome','chromium'].includes(engine)) {
