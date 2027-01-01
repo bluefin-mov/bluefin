@@ -21,9 +21,23 @@ fn mode(video: &HtmlVideoElement) -> Option<String> {
 const PIP: &str = "data-bluefin-pip";
 const DISABLE_PIP: &str = "disablepictureinpicture";
 const FLOATING: &str = "picture-in-picture";
+const PIP_RETURN: &str = "data-pip-return";
 
 pub(crate) fn inline_only(video: &HtmlVideoElement) {
     let _ = video.remove_attribute(PIP);
+    if video.get_attribute(NATIVE).as_deref() == Some("pip") {
+        let _ = video.remove_attribute(NATIVE);
+        // The platform may notify us from inside the controls' own gesture.
+        // Let the handler unwind before relaying a layout event to controls.
+        let decoder = video.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            if decoder.is_connected() && !decoder.has_attribute(NATIVE)
+                && let Ok(event) = web_sys::Event::new("resize")
+            {
+                let _ = decoder.dispatch_event(&event);
+            }
+        });
+    }
     let _ = video.remove_attribute("autopictureinpicture");
     let _ = video.set_attribute(DISABLE_PIP, "");
 }
@@ -53,11 +67,25 @@ pub(crate) fn request_pip(video: &HtmlVideoElement, failed: impl FnOnce() + 'sta
     if !can_pop_out(video) {
         return failed();
     }
+    cancel(video);
     let ticket = now().to_string();
     let _ = video.set_attribute(PIP, &ticket);
     let _ = video.remove_attribute(DISABLE_PIP);
+    // Remove the square room projection before asking the OS to snapshot
+    // the decoder. The native surface owns its real media aspect throughout
+    // PiP, including while the page is suspended in the background.
+    super::television::hide(video);
+    clear_tube(video);
+    let _ = video.set_attribute(NATIVE, "pip");
+    // Safari's presentation API must run in this gesture. Falling back to it
+    // after a rejected Promise can lose the browser's user activation.
+    let webkit = mode(video).is_some()
+        && method(video, "webkitSetPresentationMode")
+            .is_some_and(|set| set.call1(video, &FLOATING.into()).is_ok());
     // Keep the initial call in the original user activation handler.
-    let standard = method(video, "requestPictureInPicture").and_then(|f| f.call0(video).ok());
+    let standard = if webkit { None } else {
+        method(video, "requestPictureInPicture").and_then(|f| f.call0(video).ok())
+    };
     // Both APIs can silently decline the request or never settle.
     let pending = video.clone();
     let token = ticket.clone();
@@ -67,6 +95,9 @@ pub(crate) fn request_pip(video: &HtmlVideoElement, failed: impl FnOnce() + 'sta
             inline_only(&pending);
         }
     });
+    if webkit {
+        return;
+    }
     let video = video.clone();
     let fallback = move || {
         if video.get_attribute(PIP).as_deref() != Some(ticket.as_str()) {
@@ -99,6 +130,18 @@ pub(crate) fn pip_event(video: &HtmlVideoElement, kind: &str) {
         "leavepictureinpicture" | "emptied" | "ended" | "error" => return inline_only(video),
         "enterpictureinpicture" => (),
         "webkitpresentationmodechanged" if mode(video).as_deref() == Some(FLOATING) => (),
+        // Safari can restore its PiP window as native fullscreen when the
+        // application is selected again. Restore the mounted room instead.
+        "webkitpresentationmodechanged"
+            if mode(video).as_deref() == Some("fullscreen")
+                && video.get_attribute(NATIVE).as_deref() == Some("pip") =>
+        {
+            let _ = video.set_attribute(PIP_RETURN, "");
+            inline_only(video);
+            let _ = method(video, "webkitSetPresentationMode")
+                .and_then(|set| set.call1(video, &"inline".into()).ok());
+            return;
+        }
         "webkitpresentationmodechanged"
             if video.get_attribute(PIP).as_deref() == Some("active") =>
         {
@@ -140,7 +183,7 @@ pub(crate) fn pip_event(video: &HtmlVideoElement, kind: &str) {
 }
 
 pub(super) fn cancel(video: &HtmlVideoElement) {
-    for name in [NATIVE, INTENT, RETURN, REQUEST] {
+    for name in [NATIVE, INTENT, RETURN, REQUEST, PIP_RETURN] {
         let _ = video.remove_attribute(name);
     }
 }
@@ -172,6 +215,14 @@ fn begin(video: &HtmlVideoElement) {
 }
 
 pub(super) fn event(video: &HtmlVideoElement, kind: &str) {
+    if video.has_attribute(PIP_RETURN) {
+        if mode(video).as_deref() == Some("inline")
+            || matches!(kind, "ended" | "error" | "emptied")
+        {
+            let _ = video.remove_attribute(PIP_RETURN);
+        }
+        return;
+    }
     match kind {
         "ended" | "error" | "pagehide" | "emptied" => {
             let _ = video.remove_attribute(RETURN);
@@ -197,6 +248,7 @@ pub(super) fn event(video: &HtmlVideoElement, kind: &str) {
         "webkitpresentationmodechanged" => match mode(video).as_deref() {
             Some("fullscreen") => return begin(video),
             Some("inline") => (),
+            Some(FLOATING) if video.has_attribute(PIP) => return,
             _ => return cancel(video),
         },
         "webkitendfullscreen" => (),

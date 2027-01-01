@@ -105,9 +105,9 @@ fn operation_tags_are_closed_and_every_cross_operation_combination_denies() {
                 1,
                 live
             ),
-            !matches!(
+            matches!(
                 scope.service(),
-                Service::Account | Service::Device | Service::Remote
+                Service::Library | Service::Network | Service::Storage
             )
         );
         for &requested in &tags {
@@ -121,7 +121,8 @@ fn operation_tags_are_closed_and_every_cross_operation_combination_denies() {
                     1,
                     live
                 ),
-                requested == scope && scope != Scope::AccountOwner,
+                requested == scope
+                    && !matches!(scope, Scope::AccountOwner | Scope::PrivateFileRead),
             );
         }
         assert_eq!(
@@ -139,6 +140,22 @@ fn operation_tags_are_closed_and_every_cross_operation_combination_denies() {
             subject: owner,
             ..grant
         };
+        let valid = if scope == Scope::DeviceEnroll {
+            &grant
+        } else {
+            &own
+        };
+        let who = valid.subject;
+        let check = |record, state| authorize(record, owner, who, grant.resource, scope, 1, state);
+        assert!(check(Some(valid), live));
+        assert!(!check(None, live));
+        assert!(!check(Some(valid), Liveness::Unknown));
+        assert_eq!(
+            guest
+                .permit::<NetworkConnect>(owner, guest.subject, guest.resource, 1, live)
+                .is_some(),
+            scope == Scope::NetworkConnect
+        );
         assert_eq!(
             own.permit::<AccountOwner>(owner, owner, grant.resource, 1, live)
                 .is_some(),
@@ -147,6 +164,41 @@ fn operation_tags_are_closed_and_every_cross_operation_combination_denies() {
         assert!(
             own.permit::<DeviceEnroll>(owner, owner, grant.resource, 1, live)
                 .is_none()
+        );
+    }
+}
+
+#[test]
+fn private_file_read_requires_the_exact_live_owner() {
+    let owner = subject(1);
+    let grant = Grant {
+        id: [3; 32],
+        issuer: owner,
+        subject: owner,
+        resource: [4; 32],
+        scope: Scope::PrivateFileRead,
+        generation: 1,
+        not_before_ms: 1,
+        expires_ms: 2,
+    };
+    let live = Liveness::Active { generation: 1 };
+    let read = |g: Grant, state| {
+        g.permit::<PrivateFileRead>(owner, g.subject, grant.resource, 1, state)
+            .is_some()
+    };
+    assert!(read(grant, live));
+    assert!(!read(grant, Liveness::Revoked));
+    assert!(!read(grant, Liveness::Active { generation: 2 }));
+    let mut other_device = grant;
+    other_device.subject.endpoint = [2; 32];
+    assert!(!read(other_device, live));
+    let mut other_account = grant;
+    other_account.subject.account = [2; 32];
+    assert!(!read(other_account, live));
+    for scope in (0..=u8::MAX).filter_map(Scope::decode) {
+        assert_eq!(
+            read(Grant { scope, ..grant }, live),
+            scope == Scope::PrivateFileRead
         );
     }
 }
@@ -207,4 +259,61 @@ fn three_people_can_have_different_libraries_and_revoke_one_independently() {
             }
         }
     }
+}
+
+#[test]
+fn library_grants_cannot_issue_administration_permits() {
+    fn check<O: Operation>(admin_scope: Scope) {
+        let owner = subject(1);
+        let guest = subject(2);
+        let player = Subject {
+            endpoint: [2; 32],
+            ..owner
+        };
+        let resource = [4; 32];
+        let live = Liveness::Active { generation: 1 };
+        let grant = |subject, scope| Grant {
+            id: [3; 32],
+            issuer: owner,
+            subject,
+            resource,
+            scope,
+            generation: 1,
+            not_before_ms: 1,
+            expires_ms: 2,
+        };
+        let permits =
+            |g: &Grant, peer, state| g.permit::<O>(owner, peer, resource, 1, state).is_some();
+
+        // Keep identity, resource and lifetime valid so only the operation differs.
+        for peer in [player, guest] {
+            for scope in [
+                Scope::CatalogRead,
+                Scope::MediaRead,
+                Scope::MediaDownload,
+                Scope::MediaModify,
+                Scope::LibraryShare,
+            ] {
+                let media = grant(peer, scope);
+                let allowed = authorize(Some(&media), owner, peer, resource, scope, 1, live);
+                assert!(allowed, "expected a working {scope:?} grant");
+                assert!(
+                    !permits(&media, peer, live),
+                    "{scope:?} granted {admin_scope:?}"
+                );
+            }
+        }
+
+        // Only an independent, current grant for the exact endpoint can succeed.
+        let admin = grant(player, admin_scope);
+        assert!(permits(&admin, player, live));
+        assert!(!permits(&admin, owner, live));
+        assert!(!permits(&admin, player, Liveness::Unknown));
+        assert!(!permits(&admin, player, Liveness::Revoked));
+        assert!(!permits(&admin, player, Liveness::Active { generation: 2 }));
+        assert!(!permits(&grant(guest, admin_scope), guest, live));
+    }
+
+    check::<AccountAdmin>(Scope::AccountAdmin);
+    check::<RemoteAdmin>(Scope::RemoteAdmin);
 }

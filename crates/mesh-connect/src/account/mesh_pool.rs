@@ -755,6 +755,29 @@ mod account_owner_tests {
     use super::*;
 
     #[test]
+    fn idle_peer_requires_exact_endpoint_pin_service_and_scope() {
+        let address = ServerAddress {
+            endpoint_id: [1; 32],
+            server_certificate_sha256: [2; 32],
+            service: "bluefin/connect/1".into(),
+            relay_urls: vec![],
+            direct_addresses: vec![],
+        };
+        let saved = Peer::new(&address, "session-a");
+        assert!(saved == Peer::new(&address, "session-a"));
+        assert!(saved != Peer::new(&address, "session-b"));
+        let mut other = address.clone();
+        other.endpoint_id = [3; 32];
+        assert!(saved != Peer::new(&other, "session-a"));
+        let mut other = address.clone();
+        other.server_certificate_sha256 = [4; 32];
+        assert!(saved != Peer::new(&other, "session-a"));
+        let mut other = address;
+        other.service = "bluefin/other/1".into();
+        assert!(saved != Peer::new(&other, "session-a"));
+    }
+
+    #[test]
     fn bounded_owner_registry_never_evicts_retired_grants() {
         let mut state = Registry {
             generation: 1,

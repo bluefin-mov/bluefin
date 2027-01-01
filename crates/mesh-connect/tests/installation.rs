@@ -153,3 +153,85 @@ async fn conflicting_transport_or_listener_requests_leave_the_current_owner_inta
     client.close().await;
     server.close().await;
 }
+
+#[cfg(all(feature = "native-account", feature = "update-host"))]
+#[test]
+fn browser_keys_cannot_authorize_native_roles_or_screen_receipts() -> mesh_connect::Result<()> {
+    use mesh_connect::account::{
+        authority::{Action, PublicKey, Request, Role, ledger::Ledger},
+        vault::VaultKey,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let admin = DeviceIdentity::generate()?;
+    let (mut owner, _) = Ledger::create(&dir.path().join("owner"), VaultKey::generate()?, &admin)?;
+    let initial = owner.checkpoint();
+    let installation = DeviceIdentity::generate()?;
+    let paired = PublicKey::of(&installation)?.id();
+    let device = DeviceIdentity::generate()?;
+
+    // Model changed browser code with both of its own keys. Sign each role
+    // from scratch so rejection cannot be attributed to a modified signature.
+    let request = |role| -> mesh_connect::Result<Request> {
+        let signed = Request::prepare(initial.head, &device, &installation, role)?;
+        let wire = serde_json::to_vec(&signed).unwrap();
+        Ok(serde_json::from_slice(&wire).unwrap())
+    };
+    for role in [
+        Role::Personal,
+        Role::Player,
+        Role::Server,
+        Role::Administrator,
+    ] {
+        assert!(matches!(
+            owner.approve_browser(request(role)?, paired),
+            Err(Error::Authentication)
+        ));
+    }
+    assert!(owner.checkpoint() == initial);
+    let change = owner.approve_browser(request(Role::Browser)?, paired)?;
+    let tip = owner.commit(&change)?;
+
+    // Give the test client the entire signed public history and native APIs.
+    let browser = Ledger::join(
+        &dir.path().join("browser"),
+        VaultKey::generate()?,
+        device,
+        &installation,
+        tip,
+        owner.public_root(),
+        (1..=tip.sequence).map(|n| owner.change(n)),
+    )?;
+    let member = browser.device_id()?;
+    let account = browser.account();
+    let endpoint = installation.listener_endpoint_id()?;
+    let reviewer = admin.listener_endpoint_id()?;
+    assert!(account.active_role(&member) == Some(Role::Browser));
+    assert!(owner.account().personal_endpoint(reviewer));
+    assert!(!owner.account().personal_endpoint(endpoint));
+    assert!(!account.personal_installation(member, &installation));
+
+    let payload = b"disposable screen decision";
+    let receipt = owner.sign_personal_screen_receipt(&admin, payload)?;
+    account.verify_personal_receipt(reviewer, payload, &receipt)?;
+    assert!(
+        account
+            .verify_personal_receipt(endpoint, payload, &receipt)
+            .is_err()
+    );
+    assert!(matches!(
+        browser.sign_personal_screen_receipt(&installation, payload),
+        Err(Error::Authentication)
+    ));
+
+    let player = DeviceIdentity::generate()?;
+    let install = DeviceIdentity::generate()?;
+    let add = Request::prepare(tip.head, &player, &install, Role::Player)?;
+    let enroll = Action::Enroll(Box::new(add));
+    owner.approve(enroll.clone())?;
+    assert!(matches!(
+        browser.approve(enroll),
+        Err(Error::Authentication)
+    ));
+    Ok(())
+}

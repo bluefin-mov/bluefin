@@ -24,12 +24,28 @@ covers the Connect model and verifier, schema upgrade, NAS handoffs, stream
 revocation, native identity, update verifier, operator CLI and approval page.
 The client-boundary scanner runs for all native clients. The
 release verifier reassembles the signed stdout records per step. It checks
-39 Connect, 19 Remote and 52 Screen counterexamples by step and source file.
+47 Connect, 19 Remote and 52 Screen counterexamples by step and source file.
 It rejects a missing or extra group even if another group compensates for its
-count. It also requires
-the exact [ignored Rust test inventory](../../docs/bluefin/connect-test-exclusions.md).
-These checks cover source evidence only. Open device, relay and timing
-qualification items still block deployment.
+count. It also requires the exact
+[ignored Rust test inventory](../../docs/bluefin/connect-test-exclusions.md).
+Both the Linux and Apple statements must contain one complete
+`authorization` result from [the in-memory benchmark](bench.rs). Each
+producer measures 100,000 decisions and reports ordered p50, p95 and p99
+in nanoseconds, with p99 below one millisecond. Lookup, storage and transport
+are outside this measurement. Open device, relay and timing qualification
+items still block deployment.
+
+The grant proof varies the resource owner's identity and the authenticated
+peer independently of the stored issuer and subject. It checks every byte
+of both account and endpoint IDs and rejects zero IDs on accepted requests.
+The caller still supplies the trusted owner lookup and authenticated session.
+
+The enrollment model checks one request, five roles, two end-to-end
+exporters and one relay hop. It assumes ideal signatures, distinct exporters
+and separate offline recovery items. It checks the modeled player copy
+even with either item disclosed. The receiver model also offers a later
+history with a different player library. After activation each update must
+retain a subset of the prior bindings, even if their count stays constant.
 
 The short temporary directory lets Unix socket fixtures fit the kernel path
 limit. The tests create private temporary subdirectories.

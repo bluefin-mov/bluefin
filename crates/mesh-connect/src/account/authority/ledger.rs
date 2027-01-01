@@ -331,6 +331,7 @@ impl Ledger {
     }
 
     /// The caller obtains local user verification before approving this exact action.
+    /// Browser enrollment requires [`Self::approve_browser`] instead.
     pub fn approve(&self, action: Action) -> Result<Change> {
         self.account.approve(&self.device, action)
     }
@@ -338,10 +339,8 @@ impl Ledger {
     /// installation with its authenticated pairing channel before calling.
     /// A browser-provided role or unrelated installation cannot select another action.
     pub fn approve_browser(&self, request: Request, paired_installation: Id) -> Result<Change> {
-        require(
-            request.role() == Role::Browser && request.installation_id() == paired_installation,
-        )?;
-        self.approve(Action::Enroll(Box::new(request)))
+        self.account
+            .approve_browser(&self.device, request, paired_installation)
     }
     /// After local verification on an administrator installation.
     pub fn review_operation(
@@ -397,6 +396,43 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn browser_enrollment_requires_dedicated_native_approval() {
+        let key = || DeviceIdentity::generate().unwrap();
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("bluefin-{}.redb", uuid::Uuid::from_bytes(random)));
+        let (mut owner, kit) =
+            Ledger::create(&path, VaultKey::generate().unwrap(), &key()).unwrap();
+        let start = owner.checkpoint();
+        let root = Root::recover(start.account, &kit.archive, &kit.credential).unwrap();
+        let installation = key();
+        let paired = PublicKey::of(&installation).unwrap().id();
+        let request = Request::prepare(start.head, &key(), &installation, Role::Browser).unwrap();
+        let device = request.device_id();
+        let action = Action::Enroll(Box::new(request.clone()));
+        assert!(owner.approve(action.clone()).is_err());
+        assert!(root.approve(owner.account(), action).is_err());
+        assert!(owner.approve_browser(request.clone(), [0; 32]).is_err());
+        let player = Request::prepare(start.head, &key(), &installation, Role::Player).unwrap();
+        assert!(owner.approve_browser(player, paired).is_err());
+        assert!(owner.checkpoint() == start);
+        let change = owner.approve_browser(request.clone(), paired).unwrap();
+        let tip = owner.commit(&change).unwrap();
+        assert!(owner.approve_browser(request, paired).is_err());
+        let verified = owner
+            .history(2)
+            .unwrap()
+            .verify_extension(start, tip)
+            .unwrap();
+        assert!(verified.active_role(&device) == Some(Role::Browser));
+        assert!(!verified.personal_installation(device, &installation));
+        assert!(!verified.personal_endpoint(installation.listener_endpoint_id().unwrap()));
+        drop(owner);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[tokio::test]
     async fn remembered_browser_joins_exact_history_and_loses_live_authority_on_revocation() {
         use crate::{device_link_journal::Profile, native::PqcEndpoint};
@@ -488,6 +524,92 @@ mod tests {
     }
 
     #[test]
+    fn rotated_trustees_survive_restart_and_retire_old_recovery_approvals() {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("bluefin-{}", uuid::Uuid::from_bytes(random)));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("current.redb");
+        let backup = directory.join("backup.redb");
+        let fresh = || DeviceIdentity::generate().unwrap();
+        let install = fresh();
+        let key = VaultKey::generate().unwrap();
+        let copy = || VaultKey::from_bytes(Zeroizing::new(*key.for_storage())).unwrap();
+        let (mut ledger, kit) = Ledger::create(&path, copy(), &install).unwrap();
+        let root = Root::recover(ledger.account().id(), &kit.archive, &kit.credential).unwrap();
+        let admin = ledger.device_id().unwrap();
+        let trustees: Vec<_> = (0..8).map(|_| fresh()).collect();
+        let mut ids = vec![admin];
+        for trustee in &trustees {
+            let request = Request::prepare(
+                ledger.account().head(),
+                trustee,
+                &fresh(),
+                Role::Administrator,
+            )
+            .unwrap();
+            ids.push(request.device_id());
+            let add = root
+                .approve(ledger.account(), Action::Enroll(Box::new(request)))
+                .unwrap();
+            ledger.commit(&add).unwrap();
+        }
+        let policy = |administrators| Action::RecoveryPolicy {
+            administrators,
+            threshold: 2,
+        };
+        assert!(root.approve(ledger.account(), policy(ids.clone())).is_err());
+        let first = root
+            .approve(ledger.account(), policy(ids[..8].to_vec()))
+            .unwrap();
+        let initial = ledger.commit(&first).unwrap();
+        let replacement = fresh();
+        let new_install = fresh();
+        let request =
+            |head| Request::prepare(head, &replacement, &new_install, Role::Administrator).unwrap();
+        let old = request(initial.head);
+        let vote = ledger.account().vote(&trustees[0], &old).unwrap();
+        let pending = ledger.replace_with_votes(old, vec![vote.clone()]).unwrap();
+        drop(ledger);
+        std::fs::copy(&path, &backup).unwrap();
+
+        let mut ledger = Ledger::open(&path, copy(), initial, &install).unwrap();
+        let rotate = root
+            .approve(ledger.account(), policy(vec![admin, ids[8]]))
+            .unwrap();
+        let current = ledger.commit(&rotate).unwrap();
+        drop(ledger);
+        // The backup remains valid at its original pin only.
+        assert!(Ledger::open(&backup, copy(), initial, &install).is_ok());
+        assert!(Ledger::open(&backup, copy(), current, &install).is_err());
+        assert!(Ledger::open(&path, copy(), initial, &install).is_err());
+        let mut ledger = Ledger::open(&path, copy(), current, &install).unwrap();
+        assert!(ledger.commit(&pending).is_err());
+        let new = request(current.head);
+        assert!(ledger.account().vote(&trustees[0], &new).is_err());
+        assert!(ledger.replace_with_votes(new.clone(), vec![vote]).is_err());
+        let valid = ledger.account().vote(&trustees[7], &new).unwrap();
+        let next = ledger.replace_with_votes(new, vec![valid]).unwrap();
+        let recovered = ledger.commit(&next).unwrap();
+        assert_eq!(recovered.sequence, current.sequence + 1);
+        assert!(
+            ids.iter()
+                .all(|id| ledger.account().active_role(id).is_none())
+        );
+        assert!(
+            ledger
+                .account()
+                .active_role(&PublicKey::of(&replacement).unwrap().id())
+                == Some(Role::Administrator)
+        );
+        drop(ledger);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(backup).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
     fn replace_every_device_from_a_pinned_backup_without_restoring_authority() {
         let mut random = [0; 16];
         getrandom::fill(&mut random).unwrap();
@@ -503,12 +625,43 @@ mod tests {
         let (mut original, kit) = Ledger::create(&source, copy(&old_key), &old_install).unwrap();
         let admin = original.device_id().unwrap();
         let initial = original.checkpoint();
-        let player = fresh();
-        let request = Request::prepare(initial.head, &player, &fresh(), Role::Player).unwrap();
-        let approve = original.approve(Action::Enroll(Box::new(request))).unwrap();
-        let at = original.commit(&approve).unwrap();
-        let bytes = serde_json::to_vec(&original.history(2).unwrap()).unwrap();
+        // Two personal devices, a TV and a NAS each need their own signed enrollment.
+        let mut members = Vec::new();
+        for role in [Role::Personal, Role::Personal, Role::Player, Role::Server] {
+            let member = fresh();
+            let installation = fresh();
+            let head = original.checkpoint().head;
+            let request = Request::prepare(head, &member, &installation, role).unwrap();
+            let id = request.device_id();
+            let approval = original.approve(Action::Enroll(Box::new(request))).unwrap();
+            original.commit(&approval).unwrap();
+            assert!(original.commit(&approval).is_err());
+            members.push((id, role, member, installation));
+        }
+        let at = original.checkpoint();
+        assert_eq!(at.sequence, 5);
+        let bytes = serde_json::to_vec(&original.history(at.sequence).unwrap()).unwrap();
         let history = || serde_json::from_slice::<History>(&bytes).unwrap();
+        let mut peers = Vec::new();
+        for (index, (id, role, member, installation)) in members.into_iter().enumerate() {
+            let path = source.with_extension(format!("peer-{index}.redb"));
+            let key = local();
+            let peer = Ledger::join(
+                &path,
+                copy(&key),
+                member,
+                &installation,
+                at,
+                original.public_root(),
+                (1..=at.sequence).map(|i| original.change(i)),
+            )
+            .unwrap();
+            drop(peer);
+            let peer = Ledger::open(&path, key, at, &installation).unwrap();
+            assert_eq!(peer.device_id().unwrap(), id);
+            assert!(peer.account().active_role(&id) == Some(role));
+            peers.push((id, peer, path));
+        }
         drop(original);
 
         let install = fresh();
@@ -522,18 +675,28 @@ mod tests {
             Ledger::restore(&dest, copy(&new_key), &install, at, history(), &kit).unwrap();
         let current = replacement.checkpoint();
         assert_eq!(current.account, at.account);
-        assert_eq!(current.sequence, 3);
+        assert_eq!(current.sequence, at.sequence + 1);
         assert!(Ledger::restore(&dest, local(), &fresh(), at, history(), &kit).is_err());
         drop(replacement);
         drop(kit);
         let reopened = Ledger::open(&dest, new_key, current, &install).unwrap();
-        let active = reopened.history(3).unwrap().verify(current).unwrap();
+        let active = reopened
+            .history(current.sequence)
+            .unwrap()
+            .verify_extension(at, current)
+            .unwrap();
         assert!(active.active_role(&admin).is_none());
-        assert!(
-            active
-                .active_role(&PublicKey::of(&player).unwrap().id())
-                .is_none()
-        );
+        let recovery = reopened.change(current.sequence).unwrap();
+        for (id, mut peer, path) in peers {
+            assert!(active.active_role(&id).is_none());
+            assert!(active.active_installation(&id).is_none());
+            assert!(peer.successor(&recovery).unwrap() == current);
+            assert!(peer.commit(&recovery).unwrap() == current);
+            assert!(peer.account().active_role(&id).is_none());
+            assert!(peer.account().active_role(&admin).is_none());
+            drop(peer);
+            std::fs::remove_file(path).unwrap();
+        }
         assert!(active.active_role(&reopened.device_id().unwrap()) == Some(Role::Administrator));
         assert!(history().verify(current).is_err());
         assert!(Ledger::open(&source, copy(&old_key), current, &old_install).is_err());
@@ -543,6 +706,240 @@ mod tests {
         drop(reopened);
         std::fs::remove_file(source).unwrap();
         std::fs::remove_file(dest).unwrap();
+    }
+
+    #[test]
+    fn named_trustees_replace_every_member_without_the_offline_kit() {
+        for threshold in [1, 2] {
+            let fresh = || DeviceIdentity::generate().unwrap();
+            let local = || VaultKey::generate().unwrap();
+            let id = |key| PublicKey::of(key).unwrap().id();
+            let mut random = [0; 16];
+            getrandom::fill(&mut random).unwrap();
+            let path = std::env::temp_dir()
+                .join(format!("bluefin-{}.redb", uuid::Uuid::from_bytes(random)));
+            let first_path = path.with_extension("first.redb");
+            let second_path = path.with_extension("second.redb");
+            let dest = path.with_extension("replacement.redb");
+            let (mut owner, kit) = Ledger::create(&path, local(), &fresh()).unwrap();
+            let original = owner.checkpoint();
+            let root = Root::recover(original.account, &kit.archive, &kit.credential).unwrap();
+            let [first, second, third, tv, nas, outsider] = std::array::from_fn(|_| fresh());
+            let first_install = fresh();
+            let second_install = fresh();
+            let mut retired = vec![owner.device_id().unwrap()];
+            for (device, install, role) in [
+                (&first, &first_install, Role::Administrator),
+                (&second, &second_install, Role::Administrator),
+                (&third, &fresh(), Role::Administrator),
+                (&tv, &fresh(), Role::Player),
+                (&nas, &fresh(), Role::Server),
+            ] {
+                let request =
+                    Request::prepare(owner.checkpoint().head, device, install, role).unwrap();
+                let change = root
+                    .approve(owner.account(), Action::Enroll(Box::new(request)))
+                    .unwrap();
+                owner.commit(&change).unwrap();
+                retired.push(id(device));
+            }
+            let policy = |administrators| Action::RecoveryPolicy {
+                administrators,
+                threshold,
+            };
+            for excluded in [&tv, &nas, &outsider] {
+                assert!(
+                    root.approve(owner.account(), policy(vec![id(&first), id(excluded)]))
+                        .is_err()
+                );
+            }
+            let named = if threshold == 1 {
+                vec![id(&first)]
+            } else {
+                vec![id(&first), id(&second), id(&third)]
+            };
+            let opt_in = root.approve(owner.account(), policy(named)).unwrap();
+            let trusted = owner.commit(&opt_in).unwrap();
+            let join = |path: &Path, member, install: &DeviceIdentity| {
+                Ledger::join(
+                    path,
+                    local(),
+                    member,
+                    install,
+                    trusted,
+                    owner.public_root(),
+                    (1..=trusted.sequence).map(|i| owner.change(i)),
+                )
+                .unwrap()
+            };
+            let trustee = join(&first_path, first, &first_install);
+            let other = join(&second_path, second, &second_install);
+            drop((owner, root, kit, third));
+            std::fs::remove_file(path).unwrap();
+
+            // Generate replacement keys only after losing the owner's ledger and kit.
+            let member = fresh();
+            let install = fresh();
+            let request =
+                Request::prepare(trusted.head, &member, &install, Role::Administrator).unwrap();
+            let account = trustee.account();
+            let votes = if threshold == 2 {
+                assert!(trustee.replace_with_votes(request.clone(), vec![]).is_err());
+                vec![other.vote(&request).unwrap()]
+            } else {
+                assert!(other.vote(&request).is_err());
+                vec![]
+            };
+            for excluded in [&tv, &nas, &outsider] {
+                assert!(account.vote(excluded, &request).is_err());
+                assert!(
+                    account
+                        .replace_with_votes(excluded, request.clone(), votes.clone())
+                        .is_err()
+                );
+            }
+            let change = trustee.replace_with_votes(request, votes).unwrap();
+            let next = trustee.successor(&change).unwrap();
+            assert!(other.successor(&change).unwrap() == next);
+            let key = local();
+            let wrapping = || VaultKey::from_bytes(Zeroizing::new(*key.for_storage())).unwrap();
+            let records = (1..=trusted.sequence)
+                .map(|i| trustee.change(i))
+                .chain([Ok(change)]);
+            let replacement = Ledger::join(
+                &dest,
+                wrapping(),
+                member,
+                &install,
+                next,
+                trustee.public_root(),
+                records,
+            )
+            .unwrap();
+            drop((trustee, other, replacement));
+            std::fs::remove_file(first_path).unwrap();
+            std::fs::remove_file(second_path).unwrap();
+            assert!(Ledger::open(&dest, wrapping(), trusted, &install).is_err());
+            let reopened = Ledger::open(&dest, wrapping(), next, &install).unwrap();
+            let active = reopened
+                .history(next.sequence)
+                .unwrap()
+                .verify_extension(trusted, next)
+                .unwrap();
+            assert_eq!(active.id(), original.account);
+            assert!(
+                active.active_role(&reopened.device_id().unwrap()) == Some(Role::Administrator)
+            );
+            for device in retired {
+                assert!(active.active_role(&device).is_none());
+            }
+            let enroll = Request::prepare(next.head, &fresh(), &fresh(), Role::Personal).unwrap();
+            assert!(reopened.approve(Action::Enroll(Box::new(enroll))).is_ok());
+            drop(reopened);
+            std::fs::remove_file(dest).unwrap();
+        }
+    }
+
+    #[test]
+    fn signed_fork_and_restored_installation_cannot_displace_a_pinned_revocation() {
+        use crate::account::authority::personal_join::reconcile;
+
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("bluefin-{}.redb", uuid::Uuid::from_bytes(id)));
+        let backup = path.with_extension("backup.redb");
+        let replica = path.with_extension("replica.redb");
+        let key = VaultKey::generate().unwrap();
+        let copy =
+            |key: &VaultKey| VaultKey::from_bytes(Zeroizing::new(*key.for_storage())).unwrap();
+        let fresh = || DeviceIdentity::generate().unwrap();
+        let install = fresh();
+        let (mut owner, _) = Ledger::create(&path, copy(&key), &install).unwrap();
+        let member = fresh();
+        let peer_install = fresh();
+        let request = Request::prepare(
+            owner.checkpoint().head,
+            &member,
+            &peer_install,
+            Role::Player,
+        )
+        .unwrap();
+        let player = request.device_id();
+        let enroll = owner.approve(Action::Enroll(Box::new(request))).unwrap();
+        let base = owner.commit(&enroll).unwrap();
+        let peer_key = VaultKey::generate().unwrap();
+        let mut peer = Ledger::join(
+            &replica,
+            copy(&peer_key),
+            member,
+            &peer_install,
+            base,
+            owner.public_root(),
+            (1..=base.sequence).map(|i| owner.change(i)),
+        )
+        .unwrap();
+
+        // Snapshot a closed ledger and the installation material before withdrawal.
+        drop(owner);
+        std::fs::copy(&path, &backup).unwrap();
+        let saved_seed = install.export_seed();
+        let saved_key = copy(&key);
+        let mut owner = Ledger::open(&path, key, base, &install).unwrap();
+        let other = Request::prepare(base.head, &fresh(), &fresh(), Role::Personal).unwrap();
+        let other_id = other.device_id();
+        let sibling = owner.approve(Action::Enroll(Box::new(other))).unwrap();
+        let competing = owner.successor(&sibling).unwrap();
+        let revoke = owner.approve(Action::Revoke(player)).unwrap();
+        let pinned = owner.commit(&revoke).unwrap();
+        let delta = owner.change(pinned.sequence).unwrap();
+        drop(owner);
+
+        // Only the independent head survives outside this restored installation.
+        let restored = DeviceIdentity::from_seed(*saved_seed).unwrap();
+        assert!(matches!(
+            Ledger::open(&backup, copy(&saved_key), pinned, &restored),
+            Err(Error::Authentication)
+        ));
+        // Both proposals are signed against the same head. Reconciliation must
+        // reject the wrong proposal before changing the restored database.
+        assert!(competing.sequence == pinned.sequence && competing.head != pinned.head);
+        assert!(matches!(
+            reconcile(&backup, copy(&saved_key), &restored, base, pinned, &sibling),
+            Err(Error::Authentication)
+        ));
+        assert!(Ledger::open(&backup, copy(&saved_key), base, &restored).is_ok());
+        let mut fork = reconcile(&backup, saved_key, &restored, base, competing, &sibling).unwrap();
+        assert!(fork.checkpoint() == competing);
+        assert!(
+            fork.history(competing.sequence)
+                .unwrap()
+                .verify_extension(pinned, competing)
+                .is_err()
+        );
+        let later = fork.approve(Action::Revoke(other_id)).unwrap();
+        let longer = fork.commit(&later).unwrap();
+        let history = fork.history(longer.sequence).unwrap();
+        let valid = history.verify_extension(base, longer).unwrap();
+        assert!(valid.active_role(&player) == Some(Role::Player));
+        assert!(history.verify_extension(pinned, longer).is_err());
+
+        // Apply one incremental revocation, then reject replay and both fork records.
+        assert!(peer.successor(&sibling).unwrap() == competing);
+        assert!(peer.successor(&delta).unwrap() == pinned);
+        assert!(peer.commit(&delta).unwrap() == pinned);
+        for rejected in [&delta, &sibling, &later] {
+            assert!(matches!(peer.commit(rejected), Err(Error::Authentication)));
+            assert!(peer.checkpoint() == pinned);
+        }
+        drop(peer);
+        let reopened = Ledger::open(&replica, peer_key, pinned, &peer_install).unwrap();
+        assert!(reopened.account().active_role(&player).is_none());
+        assert!(reopened.account().active_role(&other_id).is_none());
+        drop((reopened, fork));
+        for file in [path, backup, replica] {
+            std::fs::remove_file(file).unwrap();
+        }
     }
 
     #[test]

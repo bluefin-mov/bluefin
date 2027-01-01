@@ -82,10 +82,6 @@ def signed_logs(receipt, digest):
     return {k: v.decode() for k, v in logs.items()}
 
 
-def inventory(receipt, digest):
-    return summarize(signed_logs(receipt, digest))
-
-
 ROOM = "native::rooms::tests::game_room_loopback_latency"
 
 
@@ -117,6 +113,16 @@ def check_latency(logs):
                 "Invalid gaming latency distribution")
 
 
+def check_authorization(name, logs):
+    # Each source producer runs bench.rs independently. Require its own
+    # complete stdout row for the in-memory predicate, in nanoseconds.
+    row = re.fullmatch(r"n=100000 p50=([0-9]+)ns p95=([0-9]+)ns p99=([0-9]+)ns\n",
+                       logs.get("authorization", ""))
+    require(row, "Missing or malformed authorization measurement for " + name)
+    median, p95, p99 = map(int, row.groups())
+    require(median <= p95 <= p99 < 1_000_000, "Invalid authorization distribution for " + name)
+
+
 def summarize(logs):
     path = ROOT / "docs/bluefin/connect-test-exclusions.md"
     reviewed = re.findall(r"^\| `([^`]+)` \| (Replay|Block|Exclude|Measure) \| (.+) \|$", path.read_text(), re.M)
@@ -135,7 +141,8 @@ def summarize(logs):
 # Keep these counts independent of the producer. A newly added, omitted or
 # relocated obligation must be reviewed even when the grand total is unchanged.
 MUTATIONS = {
-    "connect": {"resource_grant.rs": 19, "trust.rs": 5, "Connect.tla": 4, "Membership.tla": 4, "Receiver.tla": 7},
+    "connect": {"resource_grant.rs": 19, "trust.rs": 5, "Connect.tla": 4, "Membership.tla": 4,
+                "Receiver.tla": 8, "Enrollment.tla": 7},
     "remote": {"lib.rs": 6, "permissions.rs": 12, "lifetime.rs": 1},
     "screen": {"lib.rs": 36, "linked_screen.rs": 9, "protocol.rs": 7},
 }
@@ -218,12 +225,15 @@ def check(commit):
         current = json.loads(command(forge, "--ephemeral", "ci", "check", "gates/connect/" + definition))
         require(current["definition_sha256"] == workflow, "Workflow differs from protected pin for " + name)
         digests.append(verify(forge, receipt, commit, key, workflow, github, name))
+        logs = signed_logs(receipt, digests[-1])
         if name == "bluefin-game-latency":
-            check_latency(signed_logs(receipt, digests[-1]))
+            check_latency(logs)
             print("Verified all 320 game loopback acknowledgements", file=sys.stderr)
+        else:
+            check_authorization(name, logs)
         if name == "bluefin-connect":
-            counts, ignored, blockers = inventory(receipt, digests[-1])
-            require(counts == dict(connect=39, remote=19, screen=52), "Proof mutation totals changed")
+            counts, ignored, blockers = summarize(logs)
+            require(counts == dict(connect=47, remote=19, screen=52), "Proof mutation totals changed")
             print(f"Signed mutation counts {counts}, total {sum(counts.values())}", file=sys.stderr)
             print(f"Reviewed {ignored} ignored tests, {blockers} open qualification blockers", file=sys.stderr)
     require(command("git", "rev-parse", "HEAD") == commit and not command("git", "status", "--porcelain"),

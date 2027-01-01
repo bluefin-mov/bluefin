@@ -40,6 +40,20 @@ pub(crate) struct Intent {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Book {
     pub intents: Vec<Intent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub viewers: Vec<ViewerInvitation>,
+}
+/// Scope chosen by the issuer before pairing. This creates no offer until the
+/// parent operation has committed its exact winning peer. A separate operation
+/// keeps library preparation out of device confirmation's ready condition.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ViewerInvitation {
+    pub parent: String,
+    pub operation: String,
+    pub installation: [u8; 32],
+    pub consent: Consent,
+    pub expires_at_unix_ms: u64,
 }
 pub(crate) fn operation(value: [u8; 16]) -> String {
     crate::device_link_journal::hex(&value)
@@ -59,6 +73,40 @@ fn invalid() -> String {
 }
 impl Book {
     pub(crate) fn validate(&self) -> Result<()> {
+        if self.viewers.len() > 32
+            || self.viewers.iter().any(|v| {
+                !valid_operation(&v.parent)
+                    || !valid_operation(&v.operation)
+                    || v.parent == v.operation
+                    || v.installation == [0; 32]
+                    || v.expires_at_unix_ms == 0
+                    || v.consent.scope.is_empty()
+                    || v.consent.scope.len() > 16_384
+                    || v.consent.route.validate().is_err()
+                    || v.consent
+                        .collection
+                        .is_none_or(|c| c.folder_id.is_nil() || c.friend_access)
+                    || v.consent.available
+                    || v.consent.recipient_fingerprint.is_some()
+                    || v.consent.completed_registration.is_some()
+                    || !self.intents.iter().any(|i| {
+                        i.operation == v.parent
+                            && i.installation == v.installation
+                            && i.consent.is_none()
+                    })
+            })
+        {
+            return Err(invalid());
+        }
+        let mut parents = std::collections::BTreeSet::new();
+        let mut children = std::collections::BTreeSet::new();
+        if self.viewers.iter().any(|v| {
+            !parents.insert((&v.parent, v.installation))
+                || !children.insert(&v.operation)
+                || self.intents.iter().any(|i| i.operation == v.operation)
+        }) {
+            return Err(invalid());
+        }
         if self.intents.len() > 512 {
             return Err(invalid());
         }
@@ -101,6 +149,58 @@ impl Book {
         }
         Ok(())
     }
+    pub(crate) fn stage_viewer(&mut self, value: ViewerInvitation) -> Result<()> {
+        self.viewers.push(value);
+        if let Err(e) = self.validate() {
+            self.viewers.pop();
+            return Err(e);
+        }
+        Ok(())
+    }
+    pub(crate) fn viewer_peer(
+        &self,
+        value: &ViewerInvitation,
+        peers: &[Peer],
+        now: u64,
+    ) -> Option<Peer> {
+        if now >= value.expires_at_unix_ms {
+            return None;
+        }
+        self.intents
+            .iter()
+            .find(|i| {
+                i.operation == value.parent
+                    && i.installation == value.installation
+                    && !i.cancelled
+                    && i.consent.is_none()
+            })
+            .and_then(|i| i.peer)
+            .filter(|peer| peers.contains(peer))
+    }
+    pub(crate) fn activate_viewer(&mut self, parent: &str, peers: &[Peer], now: u64) -> Result<()> {
+        self.validate()?;
+        if self.intents.len() >= 512 {
+            return Err(invalid());
+        }
+        let at = self
+            .viewers
+            .iter()
+            .position(|v| v.parent == parent)
+            .ok_or_else(invalid)?;
+        let value = self.viewers[at].clone();
+        let peer = self.viewer_peer(&value, peers, now).ok_or_else(invalid)?;
+        // Do not call capture_many here. A new child must not cancel a separate
+        // in-flight pairing on the same installation.
+        self.intents.push(Intent {
+            operation: value.operation,
+            installation: value.installation,
+            peer: Some(peer),
+            consent: Some(value.consent),
+            cancelled: false,
+        });
+        self.viewers.remove(at);
+        self.validate()
+    }
     /// Replaying capture never replaces the original account, including explicit no-account.
     pub(crate) fn capture(
         &mut self,
@@ -133,6 +233,11 @@ impl Book {
         }
         self.intents
             .retain(|intent| !intent.cancelled || intent.peer.is_some());
+        self.viewers.retain(|v| {
+            self.intents.iter().any(|i| {
+                i.operation == v.parent && i.installation == v.installation && !i.cancelled
+            })
+        });
         let mut next = Vec::new();
         let mut routes = std::collections::BTreeSet::new();
         for (scope, route) in consents {
@@ -366,6 +471,7 @@ impl Book {
         Ok(())
     }
     pub(crate) fn cancel_pending_scope(&mut self, scope: &str) {
+        self.viewers.retain(|v| v.consent.scope != scope);
         for intent in &mut self.intents {
             if intent.consent.as_ref().is_some_and(|consent| {
                 consent.scope == scope
@@ -452,6 +558,99 @@ mod tests {
             endpoint_id: [13; 32],
             certificate_sha256: [14; 32],
         }
+    }
+    fn viewer(book: &mut Book) -> ViewerInvitation {
+        let parent = operation([1; 16]);
+        book.capture(parent.clone(), [2; 32], None).unwrap();
+        ViewerInvitation {
+            parent,
+            operation: operation([3; 16]),
+            installation: [2; 32],
+            consent: Consent {
+                scope: "original-session".into(),
+                route: route(),
+                collection: Some(Collection {
+                    folder_id: uuid::Uuid::from_u128(7),
+                    friend_access: false,
+                }),
+                recipient_fingerprint: None,
+                completed_registration: None,
+                available: false,
+            },
+            expires_at_unix_ms: 1000,
+        }
+    }
+    #[test]
+    fn viewer_waits_for_durable_winner_and_does_not_block_pairing() {
+        let mut book = Book::default();
+        let value = viewer(&mut book);
+        let parent = value.parent.clone();
+        let child = value.operation.clone();
+        book.stage_viewer(value).unwrap();
+        assert!(book.activate_viewer(&parent, &[peer()], 1).is_err());
+        book.bind(&parent, [2; 32], peer()).unwrap();
+        assert!(book.ready(&parent, [2; 32], peer()).unwrap());
+        assert!(book.activate_viewer(&parent, &[], 1).is_err());
+        let mut decoded: Book =
+            serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
+        decoded.validate().unwrap();
+        decoded.activate_viewer(&parent, &[peer()], 1).unwrap();
+        assert!(decoded.ready(&parent, [2; 32], peer()).unwrap());
+        assert!(!decoded.ready(&child, [2; 32], peer()).unwrap());
+        let c = decoded
+            .intents
+            .iter()
+            .find(|i| i.operation == child)
+            .unwrap()
+            .consent
+            .as_ref()
+            .unwrap();
+        assert_eq!(c.scope, "original-session");
+        assert_eq!(c.collection.unwrap().folder_id, uuid::Uuid::from_u128(7));
+        assert!(!c.collection.unwrap().friend_access);
+        assert!(decoded.viewers.is_empty());
+        assert!(decoded.activate_viewer(&parent, &[peer()], 1).is_err());
+    }
+    #[test]
+    fn viewer_rejects_expiry_cancellation_escalation_and_scope_replacement() {
+        let mut book = Book::default();
+        let mut v = viewer(&mut book);
+        v.consent.collection.as_mut().unwrap().friend_access = true;
+        assert!(book.stage_viewer(v).is_err());
+        assert!(book.viewers.is_empty());
+        let v = viewer(&mut book);
+        let parent = v.parent.clone();
+        book.stage_viewer(v).unwrap();
+        book.bind(&parent, [2; 32], peer()).unwrap();
+        assert!(book.activate_viewer(&parent, &[peer()], 1000).is_err());
+        book.cancel_pending_scope("original-session");
+        assert!(book.activate_viewer(&parent, &[peer()], 1).is_err());
+        assert!(book.viewers.is_empty());
+        let mut fresh = Book::default();
+        let v = viewer(&mut fresh);
+        let parent = v.parent.clone();
+        fresh.stage_viewer(v).unwrap();
+        fresh.capture(operation([4; 16]), [2; 32], None).unwrap();
+        assert!(fresh.viewers.is_empty());
+        assert!(fresh.activate_viewer(&parent, &[peer()], 1).is_err());
+    }
+    #[test]
+    fn viewer_binds_only_the_parent_winner_and_revokes_with_that_peer() {
+        let mut book = Book::default();
+        let v = viewer(&mut book);
+        let parent = v.parent.clone();
+        let child = v.operation.clone();
+        book.stage_viewer(v).unwrap();
+        book.bind(&parent, [2; 32], peer()).unwrap();
+        let other = Peer {
+            endpoint_id: [15; 32],
+            certificate_sha256: [16; 32],
+        };
+        assert!(book.bind(&parent, [2; 32], other).is_err());
+        assert!(book.activate_viewer(&parent, &[other], 1).is_err());
+        book.activate_viewer(&parent, &[peer()], 1).unwrap();
+        book.remove_peer(peer());
+        assert!(book.route_cancelled(&child, [2; 32], &route().route_id));
     }
     #[test]
     fn library_handoff_legacy_browser_finishes_link_without_granting() {

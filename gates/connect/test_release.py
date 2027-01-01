@@ -16,14 +16,16 @@ class MutationEvidence(unittest.TestCase):
 
         logs = {
             "connect-proof": rows("resource_grant.rs", 19) + rows("trust.rs", 5)
-                             + rows("Connect.tla", 4) + rows("Membership.tla", 4) + rows("Receiver.tla", 7),
+                             + rows("Connect.tla", 4) + rows("Membership.tla", 4)
+                             + rows("Receiver.tla", 8) + rows("Enrollment.tla", 7),
             "remote-proof": rows("lib.rs", 6) + rows("permissions.rs", 12) + rows("lifetime.rs", 1),
             "screen-proof": rows("lib.rs", 36) + rows("linked_screen.rs", 9) + rows("protocol.rs", 7),
         }
-        self.assertEqual(release.mutation_counts(logs), dict(connect=39, remote=19, screen=52))
+        self.assertEqual(release.mutation_counts(logs), dict(connect=47, remote=19, screen=52))
         screen = logs["screen-proof"]
         for changed in [
             {k: v for k, v in logs.items() if k != "screen-proof"},
+            {**logs, "connect-proof": logs["connect-proof"].replace("Enrollment.tla", "Receiver.tla", 1)},
             {**logs, "screen-proof": screen.removeprefix(rows("lib.rs", 18))},
             {**logs, "screen-proof": screen + rows("protocol.rs", 1)},
             {**logs, "screen-proof": screen.replace("protocol.rs", "lib.rs", 1)},
@@ -46,6 +48,19 @@ class ReleaseRequirements(unittest.TestCase):
         self.assertIn("BLUEFIN_LATENCY_FORGE_WORKFLOW_SHA256", reason)
         self.assertNotIn("BLUEFIN_FORGE_CHECKOUT", reason)
         self.assertNotIn("/private/checkout", reason)
+
+    def test_each_source_workflow_requires_one_authorization_measurement(self):
+        row = "n=100000 p50=20ns p95=25ns p99=999999ns\n"
+        for name in ("bluefin-connect", "bluefin-apple-connect"):
+            release.check_authorization(name, {"authorization": row})
+            for invalid in ("", row * 2, row.replace("100000", "99999"), row.replace("ns", "ms"),
+                            row.replace("20ns", "26ns"), row.replace("999999", "24"),
+                            row.replace("999999", "1000000"), row.replace("999999", "NaN"),
+                            row.split(" p99")[0], row.rstrip(), row + "partial"):
+                with self.subTest(name=name, invalid=invalid), self.assertRaisesRegex(ValueError, "authorization"):
+                    release.check_authorization(name, {"authorization": invalid, "other": row})
+            with self.assertRaisesRegex(ValueError, "authorization"):
+                release.check_authorization(name, {"other": row})
 
     def test_exact_measurement_is_required(self):
         text = "test " + release.ROOM + " ... "
@@ -117,7 +132,7 @@ class ReleaseEvidence(unittest.TestCase):
 
     def test_changed_statement_or_test_inventory(self):
         with self.assertRaisesRegex(ValueError, "statement changed"):
-            release.inventory(self.receipt, "0" * 64)
+            release.signed_logs(self.receipt, "0" * 64)
         with self.assertRaisesRegex(ValueError, "Rust test exclusion"):
             release.summarize({"connect": "test unreviewed ... ignored, new fixture\n"
                                "test result: ok. 2 passed; 0 failed; 1 ignored;\n"})

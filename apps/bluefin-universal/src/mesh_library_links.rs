@@ -894,6 +894,166 @@ async fn ensure_storage(remember: bool) -> Result<()> {
 pub(crate) fn consent_epoch() -> (u64, u64) {
     (generation(), PAIRING_GENERATION.with(Cell::get))
 }
+fn viewer_selection(owner: &Authority, epoch: (u64, u64)) -> String {
+    hex(&Sha256::digest(format!(
+        "bluefin-viewer-selection/v1/{}/{}/{}/{}",
+        owner.route.route_id, owner.descriptor.id, epoch.0, epoch.1
+    )))
+}
+/// Called only by remembered unrestricted issuance. The public scope token
+/// binds the menu result to the exact original account and consent generation.
+pub(crate) async fn capture_viewer(
+    profile: &Profile,
+    operation: [u8; 16],
+    route: &str,
+    collection: Collection,
+    selection: &str,
+    expires_at_unix_ms: u64,
+    epoch: (u64, u64),
+) -> Result<()> {
+    if crate::web_device_links::restricted_browser()
+        || collection.friend_access
+        || profile.mesh_paused
+        || collection.folder_id.is_nil()
+    {
+        return Err("Choose a read-only library from your trusted owner profile.".into());
+    }
+    let owner = sharing_owner(route).await?;
+    let choices = share_choices(route).await?;
+    if selection != choices.selection
+        || selection != viewer_selection(&owner, epoch)
+        || !choices
+            .folders
+            .iter()
+            .any(|(c, _)| c.folder_id == collection.folder_id)
+        || consent_epoch() != epoch
+    {
+        return Err("The library selection changed. Choose it again before sharing.".into());
+    }
+    let installation = DeviceIdentity::from_seed(profile.seed)
+        .map_err(|_| failure())?
+        .listener_endpoint_id()
+        .map_err(|_| failure())?;
+    let mut store = Store::load().await?;
+    store.journal.handoffs.capture_many(
+        crate::library_handoff::operation(operation),
+        installation,
+        vec![],
+    )?;
+    store
+        .journal
+        .handoffs
+        .stage_viewer(crate::library_handoff::ViewerInvitation {
+            parent: crate::library_handoff::operation(operation),
+            operation: crate::library_handoff::operation(*uuid::Uuid::new_v4().as_bytes()),
+            installation,
+            expires_at_unix_ms,
+            consent: crate::library_handoff::Consent {
+                scope: owner.descriptor.id.clone(),
+                collection: Some(collection),
+                route: owner.route.clone(),
+                recipient_fingerprint: None,
+                completed_registration: None,
+                available: false,
+            },
+        })?;
+    if !store
+        .journal
+        .authorities
+        .iter()
+        .any(|a| a.descriptor.id == owner.descriptor.id)
+    {
+        store.journal.authorities.push(owner);
+    }
+    if consent_epoch() != epoch {
+        return Err("The owner account changed.".into());
+    }
+    store.save().await
+}
+
+pub(crate) async fn cancel_viewer(operation: [u8; 16]) -> Result<()> {
+    let mut store = Store::load().await?;
+    let parent = crate::library_handoff::operation(operation);
+    let count = store.journal.handoffs.viewers.len();
+    store
+        .journal
+        .handoffs
+        .viewers
+        .retain(|v| v.parent != parent);
+    if count != store.journal.handoffs.viewers.len() {
+        store.save().await?;
+    }
+    Ok(())
+}
+
+async fn activate_viewer_invitations(
+    store: &mut Store,
+    profile: &Profile,
+    installation: [u8; 32],
+) -> Result<()> {
+    let now = now_ms().map_err(|_| failure())?;
+    let pending = store.journal.handoffs.viewers.clone();
+    let mut changed = false;
+    for value in pending {
+        if value.installation != installation {
+            continue;
+        }
+        let active_parent =
+            store.journal.handoffs.intents.iter().any(|i| {
+                i.operation == value.parent && i.installation == installation && !i.cancelled
+            });
+        if now >= value.expires_at_unix_ms || !active_parent {
+            store
+                .journal
+                .handoffs
+                .viewers
+                .retain(|v| v.parent != value.parent);
+            changed = true;
+            continue;
+        }
+        if store
+            .journal
+            .handoffs
+            .viewer_peer(&value, &profile.peers, now)
+            .is_none()
+        {
+            continue;
+        }
+        let epoch = consent_epoch();
+        let owner = sharing_owner(&value.consent.route.route_id).await?;
+        if owner.descriptor.id != value.consent.scope
+            || owner.route.route_id != value.consent.route.route_id
+            || owner.route.server_address.identity()
+                != value.consent.route.server_address.identity()
+            || owner.route.user_id != value.consent.route.user_id
+        {
+            return Err("The original sharing account changed. Create a new invitation.".into());
+        }
+        let choices = share_choices(&value.consent.route.route_id).await?;
+        if consent_epoch() != epoch
+            || !value.consent.collection.is_some_and(|selected| {
+                !selected.friend_access
+                    && choices
+                        .folders
+                        .iter()
+                        .any(|(c, _)| c.folder_id == selected.folder_id)
+            })
+        {
+            return Err("The selected library is no longer available for sharing.".into());
+        }
+        store.journal.handoffs.activate_viewer(
+            &value.parent,
+            &profile.peers,
+            now_ms().map_err(|_| failure())?,
+        )?;
+        changed = true;
+    }
+    if changed {
+        store.save().await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn capture(
     profile: &Profile,
     operation: [u8; 16],
@@ -1042,6 +1202,7 @@ async fn tick() -> Result<()> {
         current(stamp)?;
         store.save().await?;
     }
+    activate_viewer_invitations(&mut store, &profile, installation).await?;
     let authorities = store.journal.authorities.clone();
     let available_sources = collect_authorities(&store).await?;
     let mut offers: Vec<mesh_connect::library_link::PeerLibraryRoutes> = vec![];
@@ -2113,7 +2274,11 @@ pub(crate) async fn share_choices(route: &str) -> Result<crate::connect::ShareCh
     if choices.is_empty() {
         return Err("This account has no movie, TV or music libraries to share.".into());
     }
-    Ok(crate::connect::ShareChoices { folders: choices, allow_friend: reply["allowFriendAccess"] == true })
+    Ok(crate::connect::ShareChoices {
+        folders: choices,
+        allow_friend: reply["allowFriendAccess"] == true,
+        selection: viewer_selection(&owner, stamp),
+    })
 }
 
 pub(crate) async fn change_access(

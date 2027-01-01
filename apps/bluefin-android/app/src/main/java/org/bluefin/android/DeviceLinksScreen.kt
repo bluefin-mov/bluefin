@@ -166,6 +166,7 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable internal fun DeviceLinksScreen(core: CoreClient, television: Boolean, issueRequest: Long,
     inbox: MeshIntentInbox?, issueHandled: (Long) -> Unit, account: () -> Unit, done: () -> Unit) {
     val libraryProgress by core.libraryLinks.progress.collectAsState()
@@ -368,6 +369,7 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
     val libraryScope = core.account?.takeIf { it.meshSessionId != null }?.scope
     var settings by remember(libraryScope) { mutableStateOf<Pair<Boolean, Set<DeviceLinkPeer>>?>(null) }
     var sharing by remember(libraryScope) { mutableStateOf(false) }
+    var anotherPerson by remember(libraryScope) { mutableStateOf(false) }
     LaunchedEffect(libraryScope, view?.peers, libraryProgress) {
         if (libraryScope != null) {
             try { settings = core.sharingSettings(libraryScope) }
@@ -409,7 +411,14 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
             TextButton(onClick = done) { Text("Done") }
         }
         if (invite == null) {
-            Text("Share a private, single-use link or code.")
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = !anotherPerson, onClick = { anotherPerson = false },
+                    label = { Text("My device") }, enabled = !state.busy && !importing)
+                FilterChip(selected = anotherPerson, onClick = { anotherPerson = true },
+                    label = { Text("Another person") }, enabled = !state.busy && !importing)
+            }
+            Text(if (anotherPerson) "Link their device, then choose a library under Share access."
+                else "Use a private, single-use code to link your device. Linking shares nothing.")
         } else {
             if (inlineCode) code()
             if (invite.browserLink(now) != null) {
@@ -445,7 +454,7 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
                 }) { Text("Copy private invitation") }
                 Text("Paste in Bluefin to connect. If you type the code, compare both screens.")
             } else {
-                Text("Scan this QR code with your other device to connect.")
+                Text("Scan this QR code on the device you want to link.")
             }
         }
         if (libraryProgress.message.isNotEmpty()) Text(libraryProgress.message)
@@ -471,7 +480,7 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
                     Image(painterResource(R.drawable.bluefin_official_logo), null,
                         Modifier.size(44.dp), contentScale = ContentScale.Fit)
                     Spacer(Modifier.width(12.dp))
-                    Text("Invite a device")
+                    Text(if (anotherPerson) "Link their device" else "Link my device")
                 }
                 DeviceLinkLifetimePicker(codeLifetime, { codeLifetime = it }, !state.busy && !importing)
             } else {
@@ -517,8 +526,15 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
         }, enabled = !state.busy && !importing && captureName == null && !memory.imagePickerPending(pickerOwner)) { Text("Import QR image") }
         if (!canCapture && !canImport) Text("Enter a connection code or open a bluefin link on this device.")
         HorizontalDivider()
-        Text("Devices & sharing", style = MaterialTheme.typography.titleLarge)
-        Text("Linking shares nothing. Choose a library for each device. Remote control needs separate approval.")
+        Text("Share access", style = MaterialTheme.typography.titleLarge)
+        Text("Movie and music libraries", style = MaterialTheme.typography.titleMedium)
+        Text(if (libraryScope == null) "Open a library to share it."
+            else "Linking shares nothing. Share the selected library with one linked device.")
+        Text("Computers", style = MaterialTheme.typography.titleMedium)
+        Text("Remote requires separate approval on the computer.")
+        Text("Private files", style = MaterialTheme.typography.titleMedium)
+        Text("Library sharing excludes private files.")
+        Text("Linked devices", style = MaterialTheme.typography.titleMedium)
         if (view?.peers?.isEmpty() == true) Text("No linked devices yet.")
         view?.peers?.forEach { peer ->
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -542,7 +558,9 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
             OutlinedButton(onClick = { connectedLibrary = true }, enabled = !state.busy && !importing) { Text("Connected library device") }
         }
 
-        OutlinedButton(onClick = account, enabled = !state.busy && !importing) { Text("Connect a library account") }
+        if (!anotherPerson) {
+            OutlinedButton(onClick = account, enabled = !state.busy && !importing) { Text("Connect a library account") }
+        }
         Spacer(Modifier.height(24.dp))
     }
     // Keep all four quiet margins in view even on 720p televisions. Only the

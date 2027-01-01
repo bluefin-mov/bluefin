@@ -174,6 +174,49 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    #[test]
+    fn private_directory_override_does_not_authorize_its_relay() {
+        use crate::native::RelayPolicy;
+
+        let relay = "https://relay.example/".to_owned();
+        let mut directory = ConnectDirectory {
+            version: 1,
+            server_address: ServerAddress {
+                endpoint_id: [7; 32],
+                server_certificate_sha256: [8; 32],
+                service: "bluefin/connect/1".into(),
+                relay_urls: vec![relay.clone()],
+                direct_addresses: vec![],
+            },
+        };
+        let load = |value: &ConnectDirectory| {
+            let json = serde_json::to_string(value).unwrap();
+            let loaded =
+                ConnectDirectory::from_release_configuration(Some(&json), RELEASE_CONFIGURATION)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(&loaded, value);
+            loaded.server_address
+        };
+        let direct = RelayPolicy::direct_only();
+        let relayed = load(&directory);
+        assert!(matches!(
+            direct.validate_server_address(&relayed),
+            Err(Error::RelayNotAllowed)
+        ));
+        RelayPolicy::allowlist([relay])
+            .unwrap()
+            .validate_server_address(&relayed)
+            .unwrap();
+
+        directory.server_address.relay_urls.clear();
+        directory.server_address.direct_addresses = vec!["192.0.2.1:4433".parse().unwrap()];
+        let local = load(&directory);
+        direct.validate_server_address(&local).unwrap();
+        assert_eq!(local.identity(), relayed.identity());
+    }
+
     #[test]
     fn stock_builds_do_not_register_devices_with_a_directory() {
         assert!(ConnectDirectory::from_release_configuration(None, RELEASE_CONFIGURATION)

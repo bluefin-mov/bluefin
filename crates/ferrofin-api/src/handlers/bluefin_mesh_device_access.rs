@@ -698,9 +698,19 @@ impl Service {
         let mut bearers = vec![];
         if saved_state == "consumed" {
             let session = session.ok_or_else(failed)?;
-            let device: String = sqlx::query_scalar("SELECT DeviceId FROM BluefinMeshSessions WHERE Id=? AND UserId=? AND DevicePublicKey=?")
-                .bind(&session).bind(&own).bind(row.get::<Vec<u8>,_>("DevicePublicKey"))
-                .fetch_one(&mut *tx).await.map_err(storage)?;
+            // The sponsor owns the grant, but playback belongs to the private viewer.
+            // Read that binding before revocation, including on a cleanup retry.
+            let (device, viewer) = sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT s.DeviceId,v.ViewerId FROM BluefinMeshSessions s
+                 LEFT JOIN BluefinSessionViewers v ON v.SessionId=s.Id
+                 WHERE s.Id=? AND s.UserId=? AND s.DevicePublicKey=?",
+            )
+            .bind(&session)
+            .bind(&own)
+            .bind(row.get::<Vec<u8>, _>("DevicePublicKey"))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(storage)?;
             bearers = sqlx::query_as::<_, ferrofin_db::entities::security::DeviceEntity>(
                 "SELECT * FROM Devices WHERE DeviceId=?",
             )
@@ -714,7 +724,7 @@ impl Service {
                 .execute(&mut *tx)
                 .await
                 .map_err(storage)?;
-            target = Some(device);
+            target = Some((device, viewer));
         } else if matches!(saved_state.as_str(), "pending" | "approved" | "denied") {
             // A cancellation may win before the approval POST. This tombstone
             // binds the original account and operation, so a late POST cannot grant.
@@ -731,8 +741,13 @@ impl Service {
         for bearer in &bearers {
             state.devices.delete_device(bearer).await?;
         }
-        if let Some(device) = target {
-            self.close_device_sessions(state, user, &device).await?;
+        // A handoff without an assigned viewer has no guest playback to close.
+        if let Some((device, Some(viewer))) = target
+            && let Ok(viewer) = Uuid::parse_str(&viewer)
+            && viewer != user
+            && !viewer.is_nil()
+        {
+            self.close_device_sessions(state, viewer, &device).await?;
         }
         Ok(
             json!({"state":"removed","registrationId":input.registration_id,"recipientFingerprint":input.recipient_fingerprint}),

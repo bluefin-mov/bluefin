@@ -46,7 +46,9 @@ enum Command {
     Rooms(crate::catalog::RoomMode),
 }
 type Frame = Closure<dyn FnMut(f64, JsValue)>;
-type Listener = Closure<dyn FnMut(web_sys::Event)>;
+// WebKit can synchronously emit presentation events while handling the
+// gesture that entered fullscreen or PiP. The listener captures only a Weak.
+type Listener = Closure<dyn Fn(web_sys::Event)>;
 #[derive(Clone, Copy)]
 struct Pinch {
     fingers: [(i32, f32, f32); 2],
@@ -1582,6 +1584,17 @@ impl Scene {
                             self.sync();
                             return;
                         }
+                        // A stationary tap on the television hands its original
+                        // decoder to the device. Camera drags and receiver taps
+                        // retain their existing room actions.
+                        if self.screen && !self.receiver.get()
+                            && matches!(hit, Some(camera::Target::Television))
+                            && self.song.is_none() && !self.follower()
+                        {
+                            self.stop_presentation(false);
+                            host::presentation::open(&self.video);
+                            return;
+                        }
                         if matches!(
                             (self.receiver.get(), hit),
                             (false, Some(camera::Target::Receiver(_)))
@@ -2013,7 +2026,7 @@ impl Gallery {
             tx,
         });
         let weak = Rc::downgrade(&scene);
-        let listener = Closure::<dyn FnMut(web_sys::Event)>::new(move |e| {
+        let listener = Listener::new(move |e| {
             if let Some(s) = weak.upgrade() {
                 s.event(&e);
             }

@@ -36,6 +36,13 @@ pub struct Decision {
     proof: Vec<u8>,
 }
 
+// The grant issuer and the administrator reviewing the operation can differ.
+// Check the authenticated member against the reviewer at both trust boundaries.
+fn reviewer_allowed(scope: Scope, member: Id, signer: Id) -> bool {
+    !matches!(scope, Scope::AccountOwner | Scope::AccountAdmin)
+        && (scope != Scope::DeviceEnroll || signer != member)
+}
+
 impl Review {
     fn message(&self, signer: Id) -> Result<Vec<u8>> {
         let encoded = crate::protocol::encode(self)?;
@@ -118,6 +125,7 @@ impl Session<'_> {
     ) -> Result<Permit<'a, O>> {
         let request = pending.0;
         require(request == self.review::<O>(&check, request.nonce, request.issued_ms)?)?;
+        require(reviewer_allowed(O::SCOPE, request.member, decision.signer))?;
         require(self.account.active_role(&decision.signer) == Some(Role::Administrator))?;
         let admin = self
             .account
@@ -158,7 +166,7 @@ impl Account {
             .ok_or(Error::Authentication)?;
         require(!member.revoked && member.installation.ed == request.endpoint)?;
         let scope = Scope::decode(request.operation).ok_or(Error::Authentication)?;
-        require(!matches!(scope, Scope::AccountOwner | Scope::AccountAdmin))?;
+        require(reviewer_allowed(scope, request.member, signer))?;
         require(
             request.issued_ms >= request.start
                 && request.issued_ms != 0
@@ -171,4 +179,16 @@ impl Account {
             proof: admin.sign_hybrid(&request.message(signer)?)?,
         })
     }
+}
+
+#[test]
+fn device_enrollment_review_requires_an_independent_signer() {
+    let member = [1; 32];
+    let mut other = member;
+    other[31] = 2;
+    assert!(!reviewer_allowed(Scope::DeviceEnroll, member, member));
+    assert!(reviewer_allowed(Scope::DeviceEnroll, member, other));
+    assert!(reviewer_allowed(Scope::RemoteView, member, member));
+    assert!(!reviewer_allowed(Scope::AccountAdmin, member, other));
+    assert!(!reviewer_allowed(Scope::AccountOwner, member, other));
 }

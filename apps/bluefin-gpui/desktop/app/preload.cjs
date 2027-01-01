@@ -24,7 +24,7 @@ if (process.isMainFrame && location.origin === 'https://bluefin.mov' && location
   })
   ipcRenderer.on('screen-reply', (_, ticket, approved) => {
     if (!active || active.ticket !== ticket) return
-    if (approved) active.approve()
+    if (approved === true) active.approve()
     else active.close()
   })
 
@@ -44,9 +44,15 @@ if (process.isMainFrame && location.origin === 'https://bluefin.mov' && location
       let onMessage
       /** @type {(()=>void)|undefined} */
       let onDisconnect
+      // A picker ticket starts the helper. Only its own approval enables input.
+      let inputApproved = false
       const port = active = {
         ticket,
-        approve() { onMessage?.('approved') },
+        approve() {
+          if (inputApproved) return port.close()
+          inputApproved = true
+          onMessage?.('approved')
+        },
         close() {
           if (active !== port) return
           active = undefined
@@ -59,7 +65,9 @@ if (process.isMainFrame && location.origin === 'https://bluefin.mov' && location
         onMessage: {addListener(cb) { onMessage = cb }},
         onDisconnect: {addListener(cb) { onDisconnect = cb }},
         postMessage(frame) {
-          if (active !== port || !Array.isArray(frame) || frame.length < 1 || frame.length > 5) return port.close()
+          if (active !== port || !inputApproved || !Array.isArray(frame) ||
+              frame.length < 1 || frame.length > 5 || frame[0] > 5) return port.close()
+          for (const n of frame) if (!Number.isInteger(n) || n < 0 || n > 255) return port.close()
           ipcRenderer.send('screen-frame', ticket, frame)
         },
         disconnect: port.close,

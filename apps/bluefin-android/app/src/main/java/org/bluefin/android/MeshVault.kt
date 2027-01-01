@@ -204,8 +204,9 @@ internal object MeshVaultCodec {
         val plain = record.json().toString()
         MeshRecord.parse(plain)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key); updateAAD(aad(domain, version)) }
+        val body = plain.toByteArray(Charsets.UTF_8).useMeshPlaintext { cipher.doFinal(it) }
         return JSONObject().put("version", version).put("iv", Base64.getEncoder().encodeToString(cipher.iv))
-            .put("body", Base64.getEncoder().encodeToString(cipher.doFinal(plain.toByteArray(Charsets.UTF_8)))).toString()
+            .put("body", Base64.getEncoder().encodeToString(body)).toString()
     }
     fun open(encoded: String, key: SecretKey, domain: String = defaultDomain, version: Int = 1): MeshRecord {
         require(encoded.toByteArray(Charsets.UTF_8).size <= MAX_ENVELOPE_BYTES)
@@ -216,6 +217,6 @@ internal object MeshVaultCodec {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
             init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv)); updateAAD(aad(domain, version))
         }
-        return MeshRecord.parse(String(cipher.doFinal(body), Charsets.UTF_8))
+        return MeshRecord.parseAndClear(cipher.doFinal(body))
     }
 }

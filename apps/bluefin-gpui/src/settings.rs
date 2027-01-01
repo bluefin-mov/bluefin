@@ -87,6 +87,8 @@ enum Field {
 enum Op {
     Back,
     Pair,
+    #[cfg(not(target_family = "wasm"))]
+    PairForAnother(bool),
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     Browser(browser_review::Action),
     Issue,
@@ -274,6 +276,8 @@ pub struct Settings {
     servers: Vec<plex::Server>,
     plex_label: String,
     pub pairing: pairing::Pairing,
+    #[cfg(not(target_family = "wasm"))]
+    pairing_for_another: bool,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     copy_private_link: bool,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
@@ -567,6 +571,8 @@ impl Settings {
             self.web_pair.close();
         }
         self.pairing.close();
+        #[cfg(not(target_family = "wasm"))]
+        { self.pairing_for_another = false; }
         #[cfg(target_family = "wasm")]
         { self.return_to_remote = None; }
         self.pin = None;
@@ -691,6 +697,47 @@ impl Settings {
                 .unwrap_or_else(|| self.draft[k].to_string()),
         }
     }
+    // This choice changes the review only. Both invitations link a device without a grant.
+    #[cfg(not(target_family = "wasm"))]
+    fn native_pair_rows(&self, rows: &mut Vec<Row>) {
+        let view = &self.pairing.view;
+        let other = self.pairing_for_another;
+        rows.push(Row::action("My device", if other { "" } else { "Selected" }, Op::PairForAnother(false)));
+        rows.push(Row::action("Another person", if other { "Selected" } else { "" }, Op::PairForAnother(true)));
+        rows.push(Row::action(
+            if other { "Link their device" } else { "Link my device" },
+            "Link only · 30 min",
+            Op::Issue,
+        ));
+        if !other {
+            return;
+        }
+        rows.push(Row::text("Share access", "Linking alone shares nothing."));
+        rows.push(Row::text("Movie libraries", "Share a selected library with one device."));
+        rows.push(Row::text("Music libraries", "Share a selected library with one device."));
+        rows.push(Row::text("Computers", "Remote requires separate approval."));
+        rows.push(Row::text("Private files", "Excluded from library sharing."));
+        if view.share_scope.is_none() {
+            rows.push(Row::text("Library access", "Open a library to share it."));
+        }
+        for peer in &view.linked_peers {
+            let alias = bluefin_universal::desktop_device_links::sharing_label(peer);
+            if let Some(scope) = view.share_scope
+                && !view.busy
+                && view.browser_review.is_none()
+                && view.unshared.iter().any(|(_, candidate)| candidate == peer)
+            {
+                rows.push(Row::action(
+                    "Share selected library",
+                    &alias,
+                    Op::ShareLinked(scope, Some(*peer), true),
+                ));
+            } else {
+                rows.push(Row::text(&alias, "Linked"));
+            }
+        }
+    }
+
     fn rows(&self, connected: bool, tv: bool, glass: bool, rooms: RoomMode) -> Vec<Row> {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         if let Some(review) = &self.browser_review {
@@ -1021,6 +1068,9 @@ impl Settings {
                     }
                 } else {
                     let code = &self.pairing.code;
+                    #[cfg(not(target_family = "wasm"))]
+                    self.native_pair_rows(&mut rows);
+                    #[cfg(target_family = "wasm")]
                     rows.push(Row::action(
                         "Invite a device",
                         "Device only · 30 min",
@@ -1059,25 +1109,13 @@ impl Settings {
                 {
                     rows.push(Row::action("Refresh connection", "", Op::Retry));
                 }
-                #[cfg(not(target_family = "wasm"))]
-                if !v.busy
-                    && !v.issuing
-                    && !v.pending
-                    && let Some(scope) = v.share_scope
-                {
-                    if !v.unshared.is_empty() {
-                        rows.push(Row::text("Share access", "Remote control requires separate approval."));
-                    }
-                    for (label, peer) in &v.unshared {
-                        rows.push(Row::action(
-                            "Share selected library",
-                            label,
-                            Op::ShareLinked(scope, Some(*peer), true),
-                        ));
-                    }
-                }
                 for (id, label) in &v.libraries {
                     rows.push(Row::action(label, "Open library", Op::Linked(id.clone())));
+                }
+                // Account review is only for a personal device. The sharing list uses aliases.
+                #[cfg(not(target_family = "wasm"))]
+                if self.pairing_for_another {
+                    return rows;
                 }
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 browser_review::linked_devices(&self.pairing, &mut rows);
@@ -1437,6 +1475,18 @@ impl Bluefin {
             self.open_instance();
             self.settings.pairing.code = Zeroizing::new(verified);
             self.selected = 3;
+            // One explicit passkey-and-connect gesture on the launch screen.
+            // Account enrollment, scans, manual codes and browser-only profiles
+            // still require their own review. Never grant reciprocal access.
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            if self.settings.page == Page::Pair && host::accepts_account_invitation()
+                && js_sys::Reflect::get(&js_sys::global(), &"bluefinJoinOnUnlock".into())
+                    .is_ok_and(|value| value.as_bool() == Some(true))
+                && bluefin_universal::connect::compare_received(&self.settings.pairing.code).is_some()
+            {
+                self.settings.pairing.device_only = Some(true);
+                self.settings_op(Op::Claim);
+            }
         }
     }
     pub fn pairing_tick(&mut self, _w: &Window, cx: &mut Context<Self>) {
@@ -1891,6 +1941,8 @@ impl Bluefin {
                 #[cfg(not(test))]
                 model.pairing.open();
             }
+            #[cfg(not(target_family = "wasm"))]
+            Op::PairForAnother(other) => model.pairing_for_another = other,
             Op::Issue => {
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 {
@@ -2934,6 +2986,56 @@ mod tests {
             settings.leave();
             assert!(settings.overview());
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn sharing_is_separate_from_device_pairing() {
+        let mut s = Settings::default();
+        s.page = Page::Pair;
+        let peer = bluefin_universal::connect::LinkedPeer {
+            endpoint_id: [1; 32],
+            certificate_sha256: [2; 32],
+        };
+        s.pairing.view.share_scope = Some([3; 32]);
+        s.pairing.view.linked_peers.push(peer);
+        s.pairing.view.unshared.push(("192.0.2.1:4321".into(), peer));
+        let rows = |s: &Settings| s.rows(false, false, false, RoomMode::Auto);
+        let grants = |s: &Settings| rows(s).into_iter().filter_map(|r| match r.op {
+            Some(Op::ShareLinked(scope, target, enabled)) => Some((scope, target, enabled)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let own = rows(&s);
+        assert!(own.iter().any(|r| r.label == "My device" && matches!(r.op, Some(Op::PairForAnother(false)))));
+        assert!(own.iter().any(|r| r.label == "Another person" && matches!(r.op, Some(Op::PairForAnother(true)))));
+        assert!(grants(&s).is_empty());
+        s.pairing_for_another = true;
+        let other = rows(&s);
+        for name in ["Share access", "Movie libraries", "Music libraries", "Computers", "Private files"] {
+            assert!(other.iter().any(|r| r.label == name && r.op.is_none()));
+        }
+        assert!(other.iter().any(|r| r.value.contains("Remote requires separate approval")));
+        assert!(other.iter().any(|r| r.value == "Bluefin f818afd37a6d"));
+        for text in other.iter().flat_map(|r| [&r.label, &r.value]) {
+            assert!(!text.contains("192.0.2.1") && !text.contains("01010101"));
+        }
+        assert_eq!(grants(&s), vec![([3; 32], Some(peer), true)]);
+        s.pairing.view.busy = true;
+        assert!(grants(&s).is_empty());
+        s.pairing.view.busy = false;
+        s.pairing.view.pending = true;
+        assert!(grants(&s).is_empty());
+        s.pairing.view.pending = false;
+        s.pairing.view.issuing = true;
+        assert!(grants(&s).is_empty());
+        s.pairing.view.issuing = false;
+        s.pairing.view.linked_peers.clear();
+        assert!(grants(&s).is_empty());
+        s.pairing.view.linked_peers.push(peer);
+        s.pairing.view.share_scope = None;
+        assert!(grants(&s).is_empty());
+        s.leave();
+        assert!(!s.pairing_for_another);
     }
 
     #[test]

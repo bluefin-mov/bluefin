@@ -1112,7 +1112,7 @@ pub(crate) fn place_direct(video: &HtmlVideoElement) {
     let Some(root) = panel(video) else { return };
     if matches!(
         video.get_attribute("data-native-player").as_deref(),
-        Some("fullscreen" | "video")
+        Some("fullscreen" | "video" | "pip")
     ) || native(video)
     {
         hide(video);

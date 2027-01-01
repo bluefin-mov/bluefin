@@ -120,6 +120,7 @@ pub(crate) mod viewer;
 impl Service {
     /// Scope the authenticated session by the owner's persisted handoff, never
     /// by the transport hop. Independent logins keep their own account policy.
+    /// A resource preference in a restored journal cannot promote a delegated session.
     /// Called once per new HTTP operation, not for every response chunk.
     pub(crate) async fn library_read_only(&self, session: &str) -> Result<bool, ApiError> {
         let row = sqlx::query(
@@ -127,7 +128,7 @@ impl Service {
                     COALESCE(json_extract(h.value,'$.automatic'),0)) AS removed,
                     json_extract(h.value,'$.withdrawn') AS withdrawn,
                     json_extract(h.value,'$.introducedBy') IS NOT NULL AS introduced,
-                    COALESCE(json_extract(h.value,'$.resources'),0) AS resources,
+                    a.ParentSessionId IS NULL AND COALESCE(json_extract(h.value,'$.resources'),0) AS resources,
                     json_extract(d.Peers,'$.mesh_paused') AS paused,
                     EXISTS (SELECT 1 FROM json_each(d.Peers,'$.peers') p
                       WHERE p.value=COALESCE(json_extract(h.value,'$.introducedBy'),
@@ -2106,6 +2107,8 @@ impl Service {
                     .access_token
             }
         };
+        // Token lookup or issuance can outlive the receiver's policy.
+        self.check_membership(peer, session_id, library_user, viewer)?;
         Ok(MeshAuthorization { library_user, scope, token, device_id, viewer })
     }
 }

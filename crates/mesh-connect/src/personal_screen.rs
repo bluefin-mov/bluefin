@@ -183,3 +183,71 @@ impl LinkedScreen {
         .map_err(|_| Error::Timeout)?
     }
 }
+
+#[test]
+fn library_grants_cannot_open_or_sustain_a_personal_screen() {
+    let current = Checkpoint {
+        account: [1; 32],
+        head: [2; 32],
+        sequence: 2,
+    };
+    let screen = ScreenProof {
+        host: [3; 32],
+        viewer: [4; 32],
+        binding: [5; 32],
+        signer: None,
+        host_key: Vec::new(),
+        lease: None,
+    };
+    let subject = |endpoint| Subject {
+        account: current.account,
+        endpoint,
+    };
+    let now = now_ms().unwrap();
+    let view = Grant {
+        id: [6; 32],
+        issuer: subject(screen.host),
+        subject: subject(screen.viewer),
+        resource: screen.host,
+        scope: Scope::RemoteView,
+        generation: 1,
+        not_before_ms: now,
+        expires_ms: now + 60_000,
+    };
+    let live = Liveness::Active { generation: 1 };
+    let policy = |record| Policy {
+        current,
+        grants: vec![(record, live)],
+    };
+    for scope in [
+        Scope::CatalogRead,
+        Scope::MediaRead,
+        Scope::MediaDownload,
+        Scope::MediaModify,
+        Scope::LibraryShare,
+    ] {
+        // Keep the owner, viewer, resource, generation and lifetime identical.
+        let media = Grant { scope, ..view };
+        assert!(grant::authorize(
+            Some(&media),
+            view.issuer,
+            view.subject,
+            screen.host,
+            scope,
+            now,
+            live,
+        ));
+        let (publisher, receiver) = watch::channel(policy(view));
+        let lease = Lease::check(receiver, current, &screen).unwrap();
+        assert!(lease.permits(&[1, 0]));
+        publisher.send_replace(policy(media));
+        assert!(!lease.permits(&[1, 0]), "{scope:?}");
+        assert!(
+            matches!(
+                Lease::check(publisher.subscribe(), current, &screen),
+                Err(Error::Authentication)
+            ),
+            "{scope:?}"
+        );
+    }
+}

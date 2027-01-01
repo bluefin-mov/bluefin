@@ -281,9 +281,11 @@ struct PersonalOwnerSetup: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                Text("If you lose all your trusted recovery methods, you may permanently lose access to your account.")
+                    .font(.headline)
                 if !reviewCode.isEmpty {
                     Text("Keep this code separate").font(.title2.bold())
-                    Text("Write down all eight groups and keep them offline. Anyone with the code and the recovery file can recover your account.")
+                    Text("Write down all eight groups and keep them offline. Anyone with the code and the file can unlock your recovery key. This file doesn’t include later account changes.")
                     Text(phase == .active ? reviewCode : "Recovery code hidden")
                         .font(.system(.title3, design: .monospaced)).privacySensitive()
                         .fixedSize(horizontal: false, vertical: true)

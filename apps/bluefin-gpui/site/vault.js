@@ -63,6 +63,8 @@ async function derive(prf, salt, domain) {
   }, ikm, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
 }
 
+const preferencesDomain = 'Bluefin browser preferences v1'
+const recoveryDomain = 'Bluefin browser recovery v1'
 const format = 'bluefin-recovery'
 const fileLimit = 12 * 1024 * 1024
 export async function readBackup(file) {
@@ -209,6 +211,16 @@ function refreshPasskeyLabel(rpId, response) {
   } catch {}
 }
 
+function checkCredential(credential, challenge, creating, id) {
+  if (!credential) throw new DOMException('No credential', 'NotAllowedError')
+  const client = JSON.parse(new TextDecoder().decode(credential.response.clientDataJSON))
+  const rawId = new Uint8Array(credential.rawId)
+  if (client.origin !== location.origin || client.crossOrigin || client.challenge !== url64(challenge) ||
+      client.type !== (creating ? 'webauthn.create' : 'webauthn.get') ||
+      !rawId.length || rawId.length > 1023 || (id && base64(id) !== base64(rawId))) throw Error('Unexpected credential')
+  return rawId
+}
+
 export async function openProfile(onConflict, discover = false, backup = null) {
   const STORE = storeName()
   const previous = localStorage.getItem(STORE)
@@ -238,12 +250,7 @@ export async function openProfile(onConflict, discover = false, backup = null) {
     : await navigator.credentials.get({ publicKey: {
         ...options, rpId, allowCredentials: id ? [{ type: 'public-key', id }] : [], userVerification: 'required'
       } })
-  if (!credential) throw new DOMException('No credential', 'NotAllowedError')
-  const client = JSON.parse(new TextDecoder().decode(credential.response.clientDataJSON))
-  const rawId = new Uint8Array(credential.rawId)
-  if (client.origin !== location.origin || client.crossOrigin || client.challenge !== url64(challenge) ||
-      client.type !== (creating ? 'webauthn.create' : 'webauthn.get') ||
-      !rawId.length || rawId.length > 1023 || (id && base64(id) !== base64(rawId))) throw Error('Unexpected credential')
+  const rawId = checkCredential(credential, challenge, creating, id)
   const header = { version: 1, id: base64(rawId), salt: base64(salt) }
   if (creating && localStorage.getItem(STORE) === null) {
     const key = credential.response.getPublicKey?.()
@@ -264,9 +271,9 @@ export async function openProfile(onConflict, discover = false, backup = null) {
     throw new DOMException('This credential did not return a profile key.', 'NotSupportedError')
   }
   const bytes = new Uint8Array(secret)
-  const [key, deviceKey, libraryKey, recoveryKey, mediaKey] = await Promise.all([
-    'Bluefin browser preferences v1', 'Bluefin peer identity v1', 'Bluefin library grants v1', 'Bluefin browser recovery v1',
-    'Bluefin local media v1'
+  const [key, deviceKey, libraryKey, mediaKey, restoreKey] = await Promise.all([
+    preferencesDomain, 'Bluefin peer identity v1', 'Bluefin library grants v1',
+    'Bluefin local media v1', ...(backup ? [recoveryDomain] : [])
   ].map(domain => derive(bytes, salt, domain))).finally(() => bytes.fill(0))
   const envelope = { format, version: 1, origin: location.origin, id: header.id, salt: header.salt }
   const context = encoder.encode(JSON.stringify(envelope))
@@ -287,7 +294,7 @@ export async function openProfile(onConflict, discover = false, backup = null) {
     const source = saved || backup
     const clear = new Uint8Array(await crypto.subtle.decrypt({
       name: 'AES-GCM', iv: decode(source.iv), additionalData: backup ? context : additionalData
-    }, backup ? recoveryKey : key, decode(source.ciphertext)))
+    }, backup ? restoreKey : key, decode(source.ciphertext)))
     let data
     try { data = JSON.parse(new TextDecoder().decode(clear)) } finally { clear.fill(0) }
     if (backup) records = data.records
@@ -328,23 +335,56 @@ export async function openProfile(onConflict, discover = false, backup = null) {
   if (!creating) refreshPasskeyLabel(rpId, credential.response)
   localStorage.removeItem(PENDING)
   const queue = queuedPreferences(values, persist, onConflict)
+  const backupRequests = new AbortController()
   async function saveProfile() {
-    const {snapshot} = await import('./recovery.js')
+    const {signal} = backupRequests
+    signal.throwIfAborted()
+    // Prompt only on explicit export. A previous unlock cannot authorize a backup.
+    const challenge = random(32)
+    const assertion = await navigator.credentials.get({ signal, publicKey: {
+      challenge, rpId, timeout: 90000, userVerification: 'required',
+      allowCredentials: [{ type: 'public-key', id: rawId }],
+      extensions: { prf: { eval: { first: salt } } }
+    } })
+    checkCredential(assertion, challenge, false, rawId)
+    if (!await verifiedUser(new Uint8Array(assertion.response.authenticatorData))) throw Error('Verification required')
     await queue.flush()
     const before = last
+    function current() {
+      signal.throwIfAborted()
+      if (queue.failed() || before !== last || storeName() !== STORE || localStorage.getItem(STORE) !== last)
+        throw Error('Profile changed')
+    }
+    current()
+    // Authenticate the saved profile with the fresh PRF before reading either journal.
+    const profile = parse(before)
+    const secret = new Uint8Array(assertion.getClientExtensionResults().prf?.results?.first)
+    let recoveryKey
+    try {
+      if (secret.length !== 32) throw Error('Profile key unavailable')
+      const preferencesKey = await derive(secret, salt, preferencesDomain)
+      const clear = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: decode(profile.iv), additionalData },
+        preferencesKey, decode(profile.ciphertext))
+      new Uint8Array(clear).fill(0)
+      recoveryKey = await derive(secret, salt, recoveryDomain)
+    } finally { secret.fill(0) }
+    const {snapshot} = await import('./recovery.js')
+    current()
     const records = await snapshot(connect)
-    if (queue.failed() || before !== last || localStorage.getItem(STORE) !== last) throw Error('Profile changed')
+    current()
     const iv = random(12)
     const data = encoder.encode(JSON.stringify({preferences: [...values], records}))
     try {
       const body = await crypto.subtle.encrypt({name: 'AES-GCM', iv, additionalData: context}, recoveryKey, data)
+      current()
       const file = new Blob([JSON.stringify({...envelope, iv: base64(iv), ciphertext: base64(new Uint8Array(body))})],
         {type: 'application/octet-stream'})
       if (file.size > fileLimit) throw Error('Profile too large')
       return file
     } finally { data.fill(0) }
   }
-  return { preferences:queue.preferences, connect, remote, updates, saveProfile, flush:queue.flush }
+  return { preferences:queue.preferences, connect, remote, updates, saveProfile, flush:queue.flush,
+    closeRecovery:() => backupRequests.abort() }
 }
 
 function queuedPreferences(values, persist, onConflict) {
@@ -385,15 +425,19 @@ function es256(bytes) {
   return raw
 }
 
+async function verifiedUser(auth) {
+  if (auth.length < 37 || (auth[32] & 5) !== 5 || (auth[32] & 16 && !(auth[32] & 8))) return false
+  const rp = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(location.hostname)))
+  return rp.every((b,i) => auth[i] === b)
+}
+
 // A non-PRF passkey may only authorize a fresh in-memory session. Verify
 // the assertion against the public key captured at registration. A synced
 // ID alone cannot authorize one, and it can never open a saved vault.
 async function verifySession(response, enrolled) {
   const auth = new Uint8Array(response.authenticatorData)
-  if (auth.length < 37 || (auth[32] & 5) !== 5 || (auth[32] & 16 && !(auth[32] & 8))) return false
+  if (!await verifiedUser(auth)) return false
   const hash = async bytes => new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))
-  const rp = await hash(encoder.encode(location.hostname))
-  if (!rp.every((b,i) => auth[i] === b)) return false
   const data = new Uint8Array(auth.length + 32)
   data.set(auth)
   data.set(await hash(response.clientDataJSON),auth.length)

@@ -3,6 +3,14 @@ import CryptoKit
 import Foundation
 import Security
 
+extension BluefinDevicePeer {
+    // For display only. Pairing and approval still compare the complete peer.
+    var displayAlias: String {
+        SHA256.hash(data: Data(endpointID + certificateSHA256))
+            .prefix(6).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 struct BluefinStorageOffer: Codable, Sendable, Identifiable {
     let address: MeshJSON
     let grantId: [UInt8]

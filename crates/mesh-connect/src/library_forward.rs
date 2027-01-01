@@ -927,6 +927,102 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn direct_and_nested_tls_keep_application_markers_out_of_forwarded_bytes() {
+        use crate::library_link::SERVICE;
+        use tokio::io::{AsyncWriteExt, copy_bidirectional, duplex};
+        use tokio_rustls::TlsAcceptor;
+
+        // Observe only post-handshake bytes, across arbitrary read boundaries.
+        async fn observe(
+            from: &mut impl Pipe,
+            to: &mut impl Pipe,
+            received: impl Future<Output = ()>,
+            marker: &[u8],
+        ) {
+            let mut seen = Vec::new();
+            let copy = async {
+                loop {
+                    let start = seen.len();
+                    assert_ne!(from.read_buf(&mut seen).await.unwrap(), 0);
+                    to.write_all(&seen[start..]).await.unwrap();
+                    to.flush().await.unwrap();
+                }
+            };
+            tokio::select! {
+                () = received => {},
+                () = copy => unreachable!(),
+            }
+            assert!(seen.len() >= marker.len());
+            assert!(!seen.windows(marker.len()).any(|w| w == marker));
+        }
+
+        async fn channel(
+            client_io: impl Pipe,
+            server_io: impl Pipe,
+            service: &str,
+        ) -> (impl Pipe, impl Pipe) {
+            let client = DeviceIdentity::generate().unwrap();
+            let server = DeviceIdentity::generate().unwrap();
+            let name = rustls::pki_types::ServerName::try_from(tls::SERVER_NAME).unwrap();
+            let dial = tls::client(&client, server.certificate_sha256(), service).unwrap();
+            let listen = tls::server(&server, service).unwrap();
+            let (a, b) = tokio::try_join!(
+                TlsConnector::from(dial).connect(name, client_io),
+                TlsAcceptor::from(listen).accept(server_io),
+            )
+            .unwrap();
+            tls::check_negotiated(a.get_ref().1, service).unwrap();
+            tls::check_negotiated(b.get_ref().1, service).unwrap();
+            (a, b)
+        }
+
+        async fn exchange(hop: impl Pipe, mut peer: impl Pipe) {
+            let (mut exit, destination) = duplex(4096);
+            let (mut client, mut server) = tokio::select! {
+                pair = channel(hop, destination, ACCOUNT) => pair,
+                _ = copy_bidirectional(&mut peer, &mut exit) => panic!("early close"),
+            };
+
+            const REQUEST: &[u8] = br#"{"request":"synthetic-viewer-01234567"}"#;
+            client.write_u32(REQUEST.len() as u32).await.unwrap();
+            client.write_all(REQUEST).await.unwrap();
+            client.flush().await.unwrap();
+            let receive = async {
+                let mut bytes = [0; REQUEST.len()];
+                FrameSlot::new(&mut bytes)
+                    .unwrap()
+                    .fill(&mut server)
+                    .await
+                    .unwrap();
+                assert_eq!(&bytes, REQUEST);
+            };
+            observe(&mut peer, &mut exit, receive, REQUEST).await;
+
+            let response = b"synthetic-library-response-abcdef";
+            write_binary_part(&mut server, Some(response))
+                .await
+                .unwrap();
+            let receive = async {
+                let mut bytes = Vec::new();
+                assert!(read_binary_part(&mut client, &mut bytes).await.unwrap());
+                assert_eq!(bytes, response);
+            };
+            observe(&mut exit, &mut peer, receive, response).await;
+        }
+
+        timeout(Duration::from_secs(5), async {
+            // First observe below account TLS, then after a peer terminates hop TLS.
+            let (a, b) = duplex(4096);
+            exchange(a, b).await;
+            let (a, b) = duplex(4096);
+            let (hop, peer) = channel(a, b, SERVICE).await;
+            exchange(hop, peer).await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn binary_records_keep_wire_format_and_reuse_one_response_buffer() {
         use crate::protocol::RESPONSE_CHUNK_BYTES as MAX;
         let full = vec![42; MAX];

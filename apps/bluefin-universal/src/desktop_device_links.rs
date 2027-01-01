@@ -1087,6 +1087,15 @@ fn claim_deadline(pending: &mesh_connect::device_link_journal::Pending) -> u64 {
             mesh_connect::device_link::DELIVERY_RETENTION_MS
         })
 }
+/// Display only. Grants still use both complete pins. Browser comparison has its own format.
+pub fn sharing_label(peer: &Peer) -> String {
+    let digest = Sha256::new()
+        .chain_update(peer.endpoint_id)
+        .chain_update(peer.certificate_sha256)
+        .finalize();
+    format!("Bluefin {}", hex(&digest[..6]))
+}
+
 pub fn label(peer: &Peer) -> String {
     format!("Bluefin {}", &hex(&peer.endpoint_id)[..8])
 }

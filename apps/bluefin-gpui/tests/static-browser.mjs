@@ -205,6 +205,7 @@ try {
         assert(await original.evaluate((v,b) => v.isConnected && v.currentSrc===b.src && v.currentTime>=b.time && !v.paused,before))
         assert.equal(await clip.evaluate(v => v.controls), false)
         assert(await clip.evaluate(v => document.elementFromPoint(36,32) !== v), 'Video intercepted Back')
+        if (await directTransport.evaluate(el => el.hasAttribute('data-away'))) await directTransport.locator('.target').tap()
         await directTransport.locator('[data-action=exit]').tap()
         await page.waitForFunction(() => !document.querySelector('video[src^="blob:"]'))
         await page.waitForTimeout(450)
@@ -321,7 +322,11 @@ try {
         let mode = 'picture-in-picture'
         Object.defineProperties(v,{
           webkitPresentationMode:{configurable:true,get:()=>mode},
-          webkitSetPresentationMode:{configurable:true,value:next=>{mode=next}},
+          webkitSetPresentationMode:{configurable:true,value:next=>{
+            if (next === 'picture-in-picture') result.push(disabled())
+            mode=next
+            v.dispatchEvent(new Event('webkitpresentationmodechanged'))
+          }},
           requestPictureInPicture:{configurable:true,value:async()=>{
             result.push(disabled())
             v.dispatchEvent(new Event('enterpictureinpicture'))
@@ -337,6 +342,12 @@ try {
         document.dispatchEvent(new Event('visibilitychange'))
         result.push(mode)
         result.push(disabled())
+        // The decoder keeps native media dimensions while the room remains
+        // mounted. Safari returning from PiP must restore that same room.
+        result.push(v.getAttribute('data-native-player'))
+        mode = 'fullscreen'
+        v.dispatchEvent(new Event('webkitpresentationmodechanged'))
+        result.push(mode, v.hasAttribute('data-native-player'))
         v.dispatchEvent(new Event('leavepictureinpicture'))
         result.push(disabled())
         delete v.webkitPresentationMode
@@ -344,7 +355,23 @@ try {
         delete v.requestPictureInPicture
         return result
       })
-      assert.deepEqual(pip,[true,'inline','inline',false,'picture-in-picture',false,true])
+      assert.deepEqual(pip,[true,'inline','inline',false,'picture-in-picture',false,'pip','inline',false,true])
+      // Native presentation borrows the same decoder and returns to the
+      // mounted scene. Entry and Done must not seek, load or replace it.
+      const native = await decoder.evaluate(v => {
+        const room = document.getElementById('bf-room')
+        const src = v.currentSrc, time = v.currentTime, object = v.srcObject
+        const original = v.webkitEnterFullscreen
+        v.webkitEnterFullscreen = () => v.dispatchEvent(new Event('webkitbeginfullscreen'))
+        document.querySelector('#bf-room [data-key=native]').click()
+        const entered = v.getAttribute('data-native-player') === 'fullscreen'
+        v.dispatchEvent(new Event('webkitendfullscreen'))
+        const returned = !v.hasAttribute('data-native-player') && document.getElementById('bf-room') === room
+        if (original) v.webkitEnterFullscreen = original
+        else delete v.webkitEnterFullscreen
+        return [entered, returned, v.currentSrc === src, v.currentTime === time, v.srcObject === object]
+      })
+      assert.deepEqual(native,[true,true,true,true,true])
       if (roomFrames) {
         // Paused presentations cannot rely on the next timeupdate for their toolbar.
         const pausedAt = await decoder.evaluate(v => v.currentTime)
@@ -715,7 +742,7 @@ try {
     assert.equal(await restricted.locator('#pair-scope').inputValue(),'device')
     assert(!await restricted.locator('#pair-recovery').isVisible())
     await restricted.locator('#pair-show').tap()
-    await restricted.locator('#pair-qr[src]').waitFor()
+    await restricted.locator('#pair-qr[src]').waitFor({state:'attached'})
     assert.deepEqual(await owned(), lockedState)
     await Promise.all([restricted.waitForEvent('load'), restricted.evaluate(() => dispatchEvent(new Event('bluefin-lock')))])
     await restricted.locator('#unlock:enabled').waitFor()
@@ -742,7 +769,7 @@ try {
     assert(!await restricted.locator('#pair-recovery').isVisible())
     assert(!await restricted.locator('#pair-find').isVisible())
     await restricted.locator('#pair-show').tap()
-    await restricted.locator('#pair-qr[src]').waitFor()
+    await restricted.locator('#pair-qr[src]').waitFor({state:'attached'})
     await restricted.waitForFunction(() => bluefinPreferences.getItem('bluefin.gpui.rememberLinks') === 'true')
     const journal = () => restricted.evaluate(async () => {
       const request = indexedDB.open('bluefin-device-links-v1-' + bluefinConnectStorage.namespace)

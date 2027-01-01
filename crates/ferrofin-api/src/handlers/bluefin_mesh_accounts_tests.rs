@@ -965,12 +965,11 @@ async fn mesh_invalid_device_proof_cannot_spend_or_steal_an_invitation() {
     );
     assert!(f.service.invite_row(&invite).await.is_ok());
 }
-#[tokio::test]
-async fn mesh_signup_and_later_login_do_not_require_an_account_name() {
-    let f = Fixture::new().await;
-    let device = DeviceIdentity::from_seed([7; 32]).unwrap();
+
+async fn signup_without_name(f: &Fixture, id: u8) -> (Uuid, SoftPasskey) {
+    let device = DeviceIdentity::from_seed([id; 32]).unwrap();
     let signup = f.invite(InviteIntent::Signup, None).await;
-    let start = begin(&f, signup, &device, 1, None).await;
+    let start = begin(f, signup, &device, id, None).await;
     let key_user = &start["body"]["passkey_options"]["publicKey"]["user"];
     let generated = key_user["name"].as_str().unwrap();
     assert!(Uuid::parse_str(generated.strip_prefix("bluefin-").unwrap()).is_ok());
@@ -982,19 +981,24 @@ async fn mesh_signup_and_later_login_do_not_require_an_account_name() {
         .handle(
             &f.state,
             &device.public_key(),
-            finish_request(&start, &device, 2, proof),
+            finish_request(&start, &device, id + 1, proof),
         )
         .await
         .unwrap();
     let handle = finish["body"]["session"]["handle"].as_str().unwrap();
     let user = f.state.users.approve_mesh_signup(handle).await.unwrap();
     assert_eq!(user.username, generated);
-    let login = f
-        .invite(
-            InviteIntent::Login,
-            Some(Uuid::parse_str(&user.id).unwrap()),
-        )
-        .await;
+    (Uuid::parse_str(&user.id).unwrap(), authenticator)
+}
+
+#[tokio::test]
+async fn mesh_signup_and_later_login_do_not_require_an_account_name() {
+    let f = Fixture::new().await;
+    // Both registrations show "Bluefin account". The second must not replace the first.
+    let (user, mut authenticator) = signup_without_name(&f, 7).await;
+    let (other_user, _) = signup_without_name(&f, 9).await;
+    assert_ne!(user, other_user);
+    let login = f.invite(InviteIntent::Login, Some(user)).await;
     let other = DeviceIdentity::from_seed([8; 32]).unwrap();
     let start = begin(&f, login, &other, 3, None).await;
     let proof = assertion(&mut authenticator, &start);
@@ -1008,6 +1012,10 @@ async fn mesh_signup_and_later_login_do_not_require_an_account_name() {
         .await
         .unwrap();
     assert_eq!(finish["body"]["session"]["kind"], "session");
+    assert_eq!(
+        finish["body"]["session"]["userId"],
+        user.simple().to_string()
+    );
 }
 #[tokio::test]
 async fn mesh_signup_waits_for_owner_approval_and_the_original_device_resumes() {

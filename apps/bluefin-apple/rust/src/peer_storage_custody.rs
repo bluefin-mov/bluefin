@@ -737,6 +737,67 @@ mod tests {
     }
 
     #[test]
+    fn linked_peer_needs_its_own_storage_grant_after_reopen() {
+        use bluefin_mesh_connect::{device_link::Peer, native::peer_storage::linked_subject};
+
+        let fixture = Fixture::new();
+        let principal = |endpoint, certificate| {
+            linked_subject(Peer {
+                endpoint_id: [endpoint; 32],
+                certificate_sha256: [certificate; 32],
+            })
+            .unwrap()
+        };
+        let approved = principal(2, 3);
+        let mut store = fixture.open();
+        assert!(store.offers(approved, 10).unwrap().is_empty());
+        let grant_id = issue(&mut store, approved);
+        let request = |operation| Request {
+            grant_id,
+            generation: 1,
+            alias: [4; 32],
+            operation,
+        };
+        let block = b"sealed";
+        store
+            .apply(approved, 11, request(Operation::Put), block)
+            .unwrap();
+        drop(store);
+
+        let mut store = fixture.open();
+        // A matching endpoint or certificate alone cannot inherit even a known live offer.
+        for peer in [principal(2, 5), principal(6, 3)] {
+            assert!(store.offers(peer, 12).unwrap().is_empty());
+            for (operation, body) in [
+                (Operation::Put, block.as_slice()),
+                (Operation::Get, &[]),
+                (Operation::Remove, &[]),
+            ] {
+                assert!(matches!(
+                    store.apply(peer, 12, request(operation), body),
+                    Err(bluefin_mesh_connect::Error::Authentication)
+                ));
+            }
+        }
+        assert_eq!(store.offers(approved, 12).unwrap(), [(grant_id, 1)]);
+        assert_eq!(
+            store
+                .apply(approved, 12, request(Operation::Get), &[])
+                .unwrap()
+                .data,
+            block
+        );
+        store.revoke_peer(approved).unwrap();
+        drop(store);
+
+        let mut store = fixture.open();
+        assert!(store.offers(approved, 13).unwrap().is_empty());
+        assert!(store
+            .apply(approved, 13, request(Operation::Put), block)
+            .is_err());
+    }
+
+    #[test]
     fn owner_rechecks_new_blocks_but_retries_do_not_need_more_quota() {
         let fixture = Fixture::new();
         let mut store = fixture.open();

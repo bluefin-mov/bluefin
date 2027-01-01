@@ -30,6 +30,7 @@ INPUTS = (GRANT, TRUST, GRANT.parent / 'native/identity.rs', GRANT.parent / 'nat
           ROOT / 'apps/bluefin-universal/src/mesh_library_links.rs',
           ROOT / 'apps/bluefin-universal/src/mesh.rs', ROOT / 'apps/bluefin-universal/src/web_device_links.rs',
           HERE / 'authority.in', HERE / 'Connect.tla', HERE / 'Connect.cfg', HERE / 'Membership.tla', HERE / 'Membership.cfg',
+          HERE / 'Enrollment.tla', HERE / 'Enrollment.cfg',
           HERE / 'Receiver.tla', HERE / 'Receiver.cfg', HERE / 'verify.py', forge.HERE / 'verify.py', forge.HERE / 'tools.sha256')
 
 
@@ -120,7 +121,7 @@ def run(out, archive=None):
         cmd[-2:] = ['Receiver.cfg', 'Receiver.tla']
         receiver = forge.prove(t, tools['forge'], cmd,
                                ['Receiver.cfg', 'Receiver.tla', 'tla2tools.jar'],
-                               dict(kind='tlc', states=956), binding, name='bluefin-receiver')
+                               dict(kind='tlc', states=1616), binding, name='bluefin-receiver')
         for before, after in [(r'image=pin /\ ready', r'TRUE /\ ready'),
                               ('staged=pending', 'db=pending'),
                               (r"live'=live \cap Rights(i)", "live'=live"),
@@ -129,12 +130,32 @@ def run(out, archive=None):
                               ("consent'=TRUE", "consent'=FALSE"),
                               ('i<=tip', 'TRUE')]:
             forge.reject(t, cmd, 'Receiver.tla', before, after, 'Invariant Safe is violated', 12)
+        forge.reject(t, cmd, 'Receiver.tla', r'Rights(i) \subseteq Rights(pin)',
+                     'Cardinality(Rights(i)) <= Cardinality(Rights(pin))',
+                     'Action property Narrows is violated', 13)
+        for filename in ('Enrollment.tla', 'Enrollment.cfg'):
+            shutil.copyfile(HERE / filename, t / filename)
+        cmd[-2:] = ['Enrollment.cfg', 'Enrollment.tla']
+        enrollment = forge.prove(t, tools['forge'], cmd,
+                                 ['Enrollment.cfg', 'Enrollment.tla', 'tla2tools.jar'],
+                                 dict(kind='tlc', states=84), binding, name='bluefin-enrollment')
+        for before, after, invariant in [
+            (r's \in {"root","admin"}', 'TRUE', 'Explicit'),
+            (r's="root" \/ r#"admin"', 'TRUE', 'Explicit'),
+            ("role'=r", "role'=\"admin\"", 'Explicit'),
+            (r'known \cup LocalCopy', r'known \cup LocalCopy \cup {"credential"}', 'Custody'),
+            (r'd[1]="member" /\ i[1]="member"', 'TRUE', 'Bound'),
+            ('d[2]=c', 'TRUE', 'Bound'),
+            ('i[2]=c', 'TRUE', 'Bound'),
+        ]:
+            forge.reject(t, cmd, 'Enrollment.tla', before, after,
+                         f'Invariant {invariant} is violated', 12)
     forge.require(snapshot() == sources and forge.check_tools() == tools, 'Inputs changed')
     if archive:
         forge.require(archive_hash == forge.digest(archive.read_bytes()), 'Source archive changed')
     with out.open('x') as f:
         json.dump(dict(sources=sources, source_archive_sha256=archive_hash,
-                       proofs=[kani, tlc, membership, receiver]), f, indent=2)
+                       proofs=[kani, tlc, membership, receiver, enrollment]), f, indent=2)
 
 
 if __name__ == '__main__':

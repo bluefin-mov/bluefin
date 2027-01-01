@@ -19,6 +19,9 @@ pub fn normalize_locator(input: &str) -> Result<String> {
         .chars()
         .filter(|c| *c != '-' && !c.is_ascii_whitespace())
         .collect();
+    if input.trim().len() == 3 && input.trim().bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(compact);
+    }
     if compact.len() != 6 {
         return normalize_short_code(input); // Receive older eight-symbol offers.
     }
@@ -35,10 +38,16 @@ pub fn normalize_locator(input: &str) -> Result<String> {
 }
 
 pub fn pairing_locator(invite: &ConnectInvite) -> Result<String> {
-    locator_for(invite, false)
+    locator_for(invite, 6)
 }
 
-fn locator_for(invite: &ConnectInvite, legacy: bool) -> Result<String> {
+/// Only a public rendezvous address. Collisions are expected, so both
+/// parties must still compare the full connection-bound challenge.
+pub fn numeric_locator(invite: &ConnectInvite) -> Result<String> {
+    locator_for(invite, 3)
+}
+
+fn locator_for(invite: &ConnectInvite, width: usize) -> Result<String> {
     // Use a separate domain so publishing this locator discloses no prefix
     // of the private manual key. Validate the capsule and service first.
     invite.require_service(SERVICE)?;
@@ -51,7 +60,11 @@ fn locator_for(invite: &ConnectInvite, legacy: bool) -> Result<String> {
         return Err(Error::InvalidFields);
     }
     let bytes = Zeroizing::new(invite.to_bytes()?);
-    if legacy {
+    if width == 3 {
+        let value = derive::<4>(&bytes, b"web-match-locator/decimal/v1", &[])?;
+        return Ok(format!("{:03}", u32::from_be_bytes(*value) % 1000));
+    }
+    if width == 8 {
         let value = derive::<5>(&bytes, b"web-match-locator/v1", &[])?;
         return Ok(base32_encode(value.as_ref()));
     }
@@ -72,7 +85,24 @@ pub async fn offer_matching<F: Future<Output = bool>>(
     policy: RelayPolicy,
     confirm: impl Fn(String) -> F,
 ) -> Result<()> {
-    let code = pairing_locator(&invite)?;
+    offer_at(invite, policy, confirm, 6).await
+}
+
+pub async fn offer_numeric<F: Future<Output = bool>>(
+    invite: ConnectInvite,
+    policy: RelayPolicy,
+    confirm: impl Fn(String) -> F,
+) -> Result<()> {
+    offer_at(invite, policy, confirm, 3).await
+}
+
+async fn offer_at<F: Future<Output = bool>>(
+    invite: ConnectInvite,
+    policy: RelayPolicy,
+    confirm: impl Fn(String) -> F,
+    width: usize,
+) -> Result<()> {
+    let code = locator_for(&invite, width)?;
     let identity = locator_identity(&code)?;
     policy.permits(&invite.server_address())?;
     // Returning to Connect can race a previous listener being torn down.
@@ -180,7 +210,7 @@ pub async fn find_matching<F: Future<Output = bool>>(
         channel.send_frame(b"matched").await?;
         let payload = Zeroizing::new(channel.receive_frame().await?);
         let invite = ConnectInvite::from_bytes(&payload)?;
-        if locator_for(&invite, code.len() == 8)? != code {
+        if locator_for(&invite, code.len())? != code {
             return Err(Error::Authentication);
         }
         policy.permits(&invite.server_address())?;
@@ -206,7 +236,14 @@ mod tests {
         }
         assert_eq!(normalize_locator("abc-123").unwrap(), "ABC123");
         assert_eq!(normalize_locator("abcd-0123").unwrap(), "ABCD0123");
+        for n in 0..1000 {
+            let public = format!("{n:03}");
+            assert_eq!(normalize_locator(&public).unwrap(), public);
+            assert!(normalize_short_code(&public).is_err());
+            assert!(normalize_manual_code(&public).is_err());
+        }
         for bad in [
+            "01", "1234", "1-23", "1 23", "O12", "１２３",
             "12345",
             "AB?-123",
             "ABC-1234",

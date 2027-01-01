@@ -283,9 +283,13 @@ function create({engine,changed,logo,account,playPeer,stopPeer,beforeForgetPeer,
   if(state){const peers=node('section',undefined,'group');peers.append(node('h3','Linked devices'));
    if(!state.peers.length)peers.append(node('p','No device is linked yet.','secondary'));
    for(const peer of state.peers){const row=node('article',undefined,'connection-peer');row.append(node('strong',peer.label),node('p',peer.id,'code'),button('Remove link',async()=>{await beforeForgetPeer?.(peer.id);await act('forget',{id:peer.id});},'plain'));
-    if(!server&&!requestOwner&&remember&&globalThis.bluefinConnectStorage?.restricted===true){
-     row.append(button('Request browser approval',()=>act('joinBrowser',{id:peer.id}),'plain'),
-      node('p','Choose Review browser on this linked device first. Approval does not share any libraries or allow Remote.','secondary'));
+    if(!server&&!requestOwner&&remember&&globalThis.bluefinConnectStorage?.restricted===true&&
+       typeof peer.browserRequest==='string'&&peerId.test(peer.browserRequest)&&state.browserLabel){
+     const {id,browserRequest:request}=peer, label=state.browserLabel;
+     row.append(button('Request browser approval',()=>{
+      if(!remember||state?.browserLabel!==label||!state.peers.some(p=>p.id===id&&p.browserRequest===request))return;
+      return act('joinBrowser',{id,request});
+     },'plain'),node('p','On the trusted device, choose Review browser and match '+label+' before approving. Libraries and Remote need separate permission.','secondary'));
     }
     peers.append(row);}management.append(peers);
   }

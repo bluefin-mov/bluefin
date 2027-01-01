@@ -147,6 +147,7 @@ struct MeshConnectionsView: View {
     @State private var refreshingAccess = false
     @State private var accessUnavailable = false
     @State private var managing = false
+    @State private var anotherPerson = false
     @StateObject private var bluetooth = BluefinNearbyCode()
     @Environment(\.scenePhase) private var scenePhase
     @State private var incoming = ""
@@ -204,21 +205,22 @@ struct MeshConnectionsView: View {
         .onChange(of: managing) { _ in bluetooth.stop() }
         .onChange(of: deviceLinks.peers) { peers in
             defer { previousPeers = peers }
-            guard let previousPeers, let selected = BluefinLibraryIssuerScope(store.session),
+            guard anotherPerson, let previousPeers, let selected = BluefinLibraryIssuerScope(store.session),
                   let peer = peers.first(where: { !previousPeers.contains($0) }),
                   !libraryLinks.sharing(selected, with: peer) else { return }
             promptPeer = peer
         }
-        .alert("Share this library with the linked device?", isPresented: Binding(
+        .alert("Review access for the linked device?", isPresented: Binding(
             get: { promptPeer != nil }, set: { if !$0 { promptPeer = nil } }
-        ), presenting: promptPeer) { peer in
-            Button("Share library") { grant(peer) }
+        ), presenting: promptPeer) { _ in
+            Button("Review access") { managing = true }
             Button("Keep device linked", role: .cancel) {}
         } message: { peer in
-            Text("The device is paired. You can change library access later in Devices & sharing.")
+            Text("Bluefin \(peer.displayAlias) is linked. Choose a library and device in Devices & sharing.")
         }
         .onChange(of: store.accountContext) { _ in
             promptPeer = nil
+            anotherPerson = false
             bluetooth.stop()
             incoming = ""
             clearInvitation()
@@ -465,9 +467,9 @@ struct MeshConnectionsView: View {
                     Button("Reconnect this library") { managing = false; Task { await connectThisDevice(target) } }
                         .disabled(busy || store.signingOut)
                 }
-                if store.session != nil {
-                    Button("Share library access") { managing = false; inviteRequest = UUID() }
-                        .disabled(busy || store.signingOut)
+                if !anotherPerson, store.session != nil {
+                    Button("Enroll my device") { managing = false; inviteRequest = UUID() }
+                        .disabled(busy || deviceLinks.busy || visibleInvitation != nil || store.preview || store.signingOut)
                 }
             }
             #if os(iOS) && !targetEnvironment(macCatalyst)
@@ -475,17 +477,25 @@ struct MeshConnectionsView: View {
                 Section("Apple Watch") { Text(problem).font(.footnote) }
             }
             #endif
-            if BluefinLibraryIssuerScope(store.session) != nil {
-                Section("Share access") {
-                    Text("Choose a linked device and a library. Remote access needs separate approval.").font(.footnote)
+            Section("Share access") {
+                Label("Movie libraries", systemImage: "film")
+                Label("Music libraries", systemImage: "music.note")
+                if BluefinLibraryIssuerScope(store.session) != nil {
+                    Text("Share the selected library with one linked device below.").font(.footnote)
+                } else {
+                    Text("Open a library to share it.").font(.footnote)
                 }
+                Label("Computers", systemImage: "desktopcomputer")
+                Text("Remote requires separate approval on the computer.").font(.footnote)
+                Label("Private files", systemImage: "lock")
+                Text("Library sharing excludes private files.").font(.footnote)
             }
             if !deviceLinks.peers.isEmpty {
                 Section("Linked devices") {
                     if !libraryLinks.reachablePeers.isEmpty {
                         Label("Reachable through peers · \(libraryLinks.reachablePeers.count)", systemImage: "network")
                         ForEach(libraryLinks.reachablePeers) { peer in
-                            Text("bluefin · \(peer.id.prefix(8).uppercased())").foregroundStyle(.secondary)
+                            Text("bluefin · \(peer.displayAlias)").foregroundStyle(.secondary)
                         }
                     }
                     ForEach(deviceLinks.peers) { peer in
@@ -493,10 +503,10 @@ struct MeshConnectionsView: View {
                             #if !os(tvOS)
                             NavigationLink(destination: BluefinShareMusicView(peer: peer, library: store.deviceMusic)
                                 .bluefinBackNavigation()) {
-                                Label("bluefin · \(peer.id.prefix(8).uppercased())", systemImage: "link")
+                                Label("bluefin · \(peer.displayAlias)", systemImage: "link")
                             }
                             #else
-                            Label("bluefin · \(peer.id.prefix(8).uppercased())", systemImage: "link")
+                            Label("bluefin · \(peer.displayAlias)", systemImage: "link")
                             #endif
                             Spacer()
                             Button("Remove") { removal = peer }
@@ -512,7 +522,7 @@ struct MeshConnectionsView: View {
                             }
                         }
                         NavigationLink(destination: BluefinPeerStorageView(peer: peer).bluefinBackNavigation()) {
-                            Label("Storage with bluefin \(peer.id.prefix(8).uppercased())", systemImage: "externaldrive")
+                            Label("Storage with bluefin \(peer.displayAlias)", systemImage: "externaldrive")
                         }
                     }
                 }
@@ -521,7 +531,7 @@ struct MeshConnectionsView: View {
                 Section("Shared songs") {
                     ForEach(deviceLinks.musicShares) { share in
                         Text(share.offer.item.title)
-                        Text("bluefin · \(share.recipient.id.prefix(8).uppercased())")
+                        Text("bluefin · \(share.recipient.displayAlias)")
                             .foregroundStyle(.secondary)
                         Button("Stop sharing") {
                             changeSharing { try await deviceLinks.stopSharingMusic(grantID: share.offer.share.grantID) }
@@ -623,12 +633,20 @@ struct MeshConnectionsView: View {
     private var inviteControl: some View {
         VStack(spacing: 14) {
             if visibleInvitation == nil {
-                if store.session?.meshSessionId != nil, !store.preview, !store.signingOut {
+                Picker("Invite", selection: $anotherPerson) {
+                    Text("My device").tag(false)
+                    Text("Another person").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .disabled(busy || deviceLinks.busy)
+                if anotherPerson {
+                    Text("Link their device, then open Devices & sharing to choose access.").font(.footnote)
+                } else if store.session?.meshSessionId != nil, !store.preview, !store.signingOut {
                     Button("Enroll my device") { inviteRequest = UUID() }
                         .bluefinActionStyle()
                         .disabled(busy || deviceLinks.busy)
                         .accessibilityIdentifier("bluefinConnectLibraryInvite")
-                    Text("Use this for your own device. To share with another person, link first and choose a library.")
+                    Text("Enroll only your own device in this account, or link it without enrolling.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Button(action: showDeviceCode) {
@@ -637,7 +655,7 @@ struct MeshConnectionsView: View {
                         if busy || deviceLinks.busy {
                             ProgressView("Preparing invitation")
                         } else {
-                            Text("Link a device")
+                            Text(anotherPerson ? "Link their device" : "Link my device")
                                 .font(.headline)
                         }
                     }.frame(maxWidth: .infinity).padding(.vertical, 10)

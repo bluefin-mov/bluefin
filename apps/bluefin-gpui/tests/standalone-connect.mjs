@@ -109,6 +109,8 @@ async function unlock(page) {
   })
 }
 async function read(page) {
+  if (!await page.locator('#pair-advanced').evaluate(e=>e.open)) await page.locator('#pair-advanced summary').tap()
+  await page.locator('#pair-qr').evaluate(img=>img.scrollIntoView({block:'center'}))
   const decoded = await reader.readBarcodes(new Uint8Array(await page.screenshot()),{tryHarder:true})
   return decoded.find(r=>r.text.startsWith(origin+'/#bluefin-connect='))?.text
 }
@@ -128,6 +130,7 @@ async function run() {
   if (process.env.BLUEFIN_QA_CAPTURE) await a.screenshot({path:join(process.env.BLUEFIN_QA_CAPTURE,'connect.png')})
   assert.equal(await a.locator('#pair-expiry').inputValue(),'1800')
   if(process.argv.includes('--duration')){
+    await a.locator('#pair-duration summary').tap()
     await a.locator('#pair-expiry').selectOption('custom')
     await a.locator('#pair-unit').selectOption('1')
     await a.locator('#pair-length').fill('29')
@@ -136,7 +139,7 @@ async function run() {
     assert.equal(await a.locator('#pair-link').inputValue(),'')
     await a.locator('#pair-length').fill('30')
     await a.locator('#pair-show').tap()
-    await a.locator('#pair-qr[src]').waitFor()
+    await a.locator('#pair-qr[src]').waitFor({state:'attached'})
     assert.match(await a.locator('#pair-time').textContent(),/sec left/)
     await a.locator('#pair-stop').tap()
     await a.locator('#pair-show').waitFor()
@@ -150,11 +153,11 @@ async function run() {
   }}))
   const t = Date.now()
   await a.locator('#pair-show').tap()
-  await a.locator('#pair-qr[src]').waitFor({timeout:5000})
+  await a.locator('#pair-qr[src]').waitFor({state:'attached',timeout:5000})
   await a.locator('#pair-system').tap()
   assert(await a.evaluate(()=>window.linkOnly), 'Share must send the same private link, without a file')
-  await a.locator('#pair-send-code').tap()
   await a.locator('#pair-advanced summary').tap()
+  await a.locator('#pair-send-code').tap()
   await a.locator('#pair-send-qr').tap()
   await a.locator('#pair-advanced summary').tap()
   assert(await a.evaluate(()=>window.pngOnly && window.codeOnly), 'Share only the selected invitation format')
@@ -174,7 +177,7 @@ async function run() {
     await unlock(a)
     await a.touchscreen.tap(307,29)
     try {
-      await a.locator('#pair-qr[src]').waitFor({timeout:9000})
+      await a.locator('#pair-qr[src]').waitFor({state:'attached',timeout:9000})
     } catch (error) {
       console.log('After reload',await a.evaluate(()=>({
         modal:!!document.querySelector('#connect-dialog')?.open,
@@ -198,14 +201,15 @@ async function run() {
     assert.equal(await a.locator('#pair-code').inputValue(),'')
     assert(!(await state(a)).issuing)
     await a.locator('#pair-show').tap()
-    await a.locator('#pair-qr[src]').waitFor({timeout:5000})
+    await a.locator('#pair-qr[src]').waitFor({state:'attached',timeout:5000})
     const replacement = await a.locator('#pair-link').inputValue()
     assert(replacement && replacement !== link,'Stopped QR was reused')
     console.log('Stop sharing cleared the invitation and reissue generated a different one')
     return
   }
+  if (await a.locator('#pair-advanced').evaluate(e=>e.open)) await a.locator('#pair-advanced summary').tap()
   const code = await a.locator('#pair-code').inputValue()
-  assert(/^[A-Z0-9]{3}-[A-Z0-9]{3}$/.test(code),'Missing short code')
+  assert(/^[0-9]{3}$/.test(code),'Missing short code')
   if (process.env.BLUEFIN_QA_CAPTURE) {
     // Paint opaque placeholders over secret pixels before exporting a QA image.
     await a.screenshot({path:join(process.env.BLUEFIN_QA_CAPTURE,'share-redacted.png'),mask:[a.locator('#pair-qr'),a.locator('#pair-code'),a.locator('#pair-long'),a.locator('#pair-link')],maskColor:'#8189a4'})
@@ -226,19 +230,18 @@ async function run() {
     await a.waitForFunction(()=>!!globalThis.copyForTest,null,{timeout:3000})
     return a.evaluate(()=>{const x=globalThis.copyForTest;delete globalThis.copyForTest;return x})
   }
+  await a.locator('#pair-advanced summary').tap()
   assert(await copy('copy-code') === code, 'Copy short code differs')
   const handoff = await copy('copy')
   assert(handoff === link, 'Copy for Bluefin differs from decoded image')
   console.log('Selected and copied short code and full link')
   let copied
   if (manual) {
-    await a.locator('#pair-share summary').tap()
     copied = await copy('long-copy')
     assert(copied === initial.key, 'Displayed key did not match the invitation')
   }
   let buffer
   if (upload) {
-    await a.locator('#pair-advanced summary').tap()
     const download=a.waitForEvent('download',{timeout:5000})
     await a.locator('#pair-save').tap()
     const file=await download
@@ -272,7 +275,6 @@ async function run() {
     }
   }
   if (textFile) {
-    await a.locator('#pair-share summary').tap()
     const download=a.waitForEvent('download',{timeout:5000})
     await a.locator('#pair-save-link').tap()
     const file=await download
@@ -286,12 +288,12 @@ async function run() {
     await b.touchscreen.tap(307,29)
     const entry=b.locator('#pair-entry')
     await entry.waitFor({timeout:6000})
-    assert.equal(await entry.getAttribute('placeholder'),'XXX-XXX')
+    assert.equal(await entry.getAttribute('placeholder'),'000')
     await entry.tap()
     await b.keyboard.type('a!b-c--12_345')
     assert.equal(await entry.inputValue(),'ABC-123')
     await entry.fill('')
-    await b.keyboard.type('000')
+    await b.keyboard.type('00')
     await b.keyboard.press('Enter')
     await b.locator('#pair-message.problem').waitFor({timeout:3000})
     await entry.fill('')
@@ -303,6 +305,7 @@ async function run() {
     } else if (upload) {
       const open=async bytes=>{
         const choosing=b.waitForEvent('filechooser',{timeout:4000})
+        if (!await b.locator('#pair-other').evaluate(e=>e.open)) await b.locator('#pair-other summary').tap()
         await b.locator('#pair-import').tap()
         await (await choosing).setFiles({name:'qr.png', mimeType:'image/png', buffer:bytes})
       }
@@ -319,6 +322,7 @@ async function run() {
     } else {
       const value=short?code:manual?copied:handoff
       if (nearby) {
+        await b.locator('#pair-other summary').tap()
         await b.locator('#pair-nearby').tap()
         await b.waitForFunction(()=>window.disconnected)
         assert((await entry.inputValue())===code && !(await state(b)).pending,'Discovery must not grant access')
@@ -344,7 +348,7 @@ async function run() {
         } else await b.locator('#pair-paste').tap()
         await b.waitForFunction(()=>!!document.querySelector('#pair-entry').value || !!document.querySelector('#pair-note').textContent,null,{timeout:3500})
         assert(!!(await entry.inputValue()),'Clipboard paste did not provide a value')
-        assert(await entry.inputValue()===code,'Pasted invitation must display only its six-character code')
+        assert(await entry.inputValue()===code,'Pasted invitation must display only its three-digit code')
         if (!short) assert(await b.locator('#pair-note').textContent().then(s=>s.includes('Private invitation')))
         await entry.focus()
         await b.locator('#pair-submit').tap()
@@ -370,7 +374,10 @@ async function run() {
         await a.locator('#pair-yes').tap()
       }
     }
-  } else await b.locator('#pair-accept').tap()
+  } else {
+    assert(await b.evaluate(()=>window.bluefinJoinOnUnlock === true))
+    assert(await b.locator('#pair-accept').isHidden(),'Passkey and Connect should not require another tap')
+  }
   if (resume) {
     await wait(3500)
     const saved = await Promise.race([state(b), wait(1500).then(()=>null)])
@@ -421,13 +428,13 @@ async function run() {
       const c = await fresh()
       await c.touchscreen.tap(307,29)
       await c.locator('#pair-show').tap()
-      await c.locator('#pair-qr[src]').waitFor({timeout:5000})
+      await c.locator('#pair-qr[src]').waitFor({state:'attached',timeout:5000})
       const nextLink = await c.locator('#pair-link').inputValue()
       assert(nextLink && nextLink !== link)
       await b.touchscreen.tap(307,29)
       await b.evaluate(value=>navigator.clipboard.writeText(value),nextLink)
       await b.locator('#pair-paste').tap()
-      await b.waitForFunction(()=>document.querySelector('#pair-entry').value.length === 7)
+      await b.waitForFunction(()=>document.querySelector('#pair-entry').value.length === 3)
       await b.locator('#pair-submit').tap()
       for (const p of [b,c]) {
         await p.locator('#pair-done').waitFor({timeout:35000})

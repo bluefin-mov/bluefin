@@ -889,7 +889,7 @@ impl Bluefin {
                     |_, _, _| (),
                     move |b, _, _window, _| {
                         let native = video.get_attribute("data-native-player");
-                        if native.as_deref() == Some("fullscreen")
+                        if matches!(native.as_deref(), Some("fullscreen" | "pip"))
                             || host::television::native(&video)
                         {
                             host::clear_tube(&video);

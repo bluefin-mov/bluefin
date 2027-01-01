@@ -606,10 +606,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the approved public Bluefin relays"]
     async fn live_manual_code_resolves_the_saved_relay_only_invitation() {
-        let relays = vec![
-            "https://use1-1.relay.n0.iroh.link./".to_owned(),
-            "https://usw1-1.relay.n0.iroh.link./".to_owned(),
+        let approved = [
+            "https://use1-1.relay.n0.iroh.link./",
+            "https://usw1-1.relay.n0.iroh.link./",
         ];
+        let relays: Vec<String> = serde_json::from_str(
+            &std::env::var("BLUEFIN_MESH_PROBE_APPROVED_RELAYS")
+                .expect("explicit approved relay policy"),
+        )
+        .unwrap();
+        assert!(!relays.is_empty() && relays.iter().all(|url| approved.contains(&url.as_str())));
         let issuer = DeviceIdentity::generate().unwrap();
         let receiver = DeviceIdentity::generate().unwrap();
         let policy = RelayPolicy::allowlist(relays.clone()).unwrap();

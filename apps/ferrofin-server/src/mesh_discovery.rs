@@ -17,12 +17,14 @@ use std::{
 };
 use tokio::sync::watch;
 
+// A configured server name can identify a person or library. The DNS-SD
+// instance already distinguishes listeners without publishing that name.
+const PUBLIC_LABEL: &str = "Bluefin";
 const REFRESH: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, PartialEq, Eq)]
 struct Snapshot {
-    label: String,
     address: ServerAddress,
 }
 
@@ -66,26 +68,6 @@ fn selected_addresses(actual: &[SocketAddr], admitted: &[IpData]) -> Vec<SocketA
     addresses
 }
 
-fn public_label(value: &str) -> String {
-    let mut label = String::new();
-    for character in value.trim().chars() {
-        if character.is_control()
-            || matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        {
-            continue;
-        }
-        if label.len() + character.len_utf8() > 96 {
-            break;
-        }
-        label.push(character);
-    }
-    if label.is_empty() {
-        "Bluefin".into()
-    } else {
-        label
-    }
-}
-
 fn admitted_interfaces(state: &AppState) -> Option<Vec<IpData>> {
     let network = state.network.as_ref()?;
     Some({
@@ -104,16 +86,12 @@ fn admitted_interfaces(state: &AppState) -> Option<Vec<IpData>> {
     })
 }
 
-async fn snapshot(endpoint: &PqcEndpoint, state: &AppState) -> Option<Snapshot> {
+fn snapshot(endpoint: &PqcEndpoint, state: &AppState) -> Option<Snapshot> {
     let admitted = admitted_interfaces(state)?;
     let direct_addresses = selected_addresses(&endpoint.direct_addresses(), &admitted);
     if direct_addresses.is_empty() {
         return None;
     }
-    let label = state.config.configuration().await.map_or_else(
-        |_| "Bluefin".into(),
-        |value| public_label(&value.server_name),
-    );
     let address = ServerAddress {
         endpoint_id: endpoint.endpoint_id(),
         server_certificate_sha256: endpoint.certificate_sha256(),
@@ -122,8 +100,8 @@ async fn snapshot(endpoint: &PqcEndpoint, state: &AppState) -> Option<Snapshot> 
         relay_urls: Vec::new(),
         direct_addresses,
     };
-    Advertisement::new(&label, &address).ok()?;
-    Some(Snapshot { label, address })
+    Advertisement::new(PUBLIC_LABEL, &address).ok()?;
+    Some(Snapshot { address })
 }
 
 /// The standalone peer identity uses the same interface owner as account
@@ -157,7 +135,7 @@ pub(crate) async fn run_peer(
 /// Construct only public routing records, with each port paired to its own
 /// admitted addresses. No account, invitation, relay, or API URL is published.
 fn service_records(snapshot: &Snapshot) -> Result<Vec<ServiceInfo>> {
-    let advertisement = Advertisement::new(&snapshot.label, &snapshot.address)?;
+    let advertisement = Advertisement::new(PUBLIC_LABEL, &snapshot.address)?;
     let properties: Vec<(String, String)> = advertisement
         .to_txt()
         .into_iter()
@@ -278,7 +256,7 @@ pub(crate) async fn run(
             biased;
             _ = stop.changed() => break,
             _ = refresh.tick() => {
-                let current = snapshot(&endpoint, &state).await;
+                let current = snapshot(&endpoint, &state);
                 if publisher.as_ref().map(|value| &value.snapshot) == current.as_ref() { continue; }
                 if let Some(previous) = publisher.take() { previous.close().await?; }
                 if let Some(current) = current {
@@ -339,16 +317,27 @@ mod tests {
         assert_eq!(selected_addresses(&actual, &[]), [] as [SocketAddr; 0]);
     }
     #[test]
-    fn mdns_public_label_is_bounded_and_cannot_change_text_direction() {
-        assert_eq!(public_label(" \u{202e}\n"), "Bluefin");
-        assert!(!public_label("room\u{202e}one").contains('\u{202e}'));
-        let value = public_label(&"🐟".repeat(200));
-        assert!(value.len() <= 96);
-        assert!(std::str::from_utf8(value.as_bytes()).is_ok());
+    fn mdns_public_names_are_independent_of_deployment_metadata() {
+        let mut snapshot = fixture_snapshot();
+        snapshot.address.relay_urls = vec!["https://relay.example/".into()];
+        let records = service_records(&snapshot).unwrap();
+        assert_eq!(records.len(), 2);
+        for info in records {
+            let instance = format!("Bluefin-0101010101010101-{}", info.get_port());
+            assert_eq!(
+                info.get_fullname(),
+                format!("{instance}.{BLUEFIN_SERVICE_TYPE}")
+            );
+            assert_eq!(
+                info.get_hostname(),
+                format!("{}.local.", instance.to_lowercase())
+            );
+            assert_eq!(info.get_property_val_str("name"), Some("Bluefin"));
+        }
     }
+
     fn fixture_snapshot() -> Snapshot {
         Snapshot {
-            label: "Living room".into(),
             address: ServerAddress {
                 endpoint_id: [1; 32],
                 server_certificate_sha256: [2; 32],
@@ -394,7 +383,9 @@ mod tests {
             )
             .unwrap();
             assert_eq!(parsed.endpoint_id(), snapshot.address.endpoint_id);
-            assert_eq!(parsed.name(), snapshot.label);
+            assert_eq!(parsed.name(), "Bluefin");
+            let matched = parsed.matched_address(&snapshot.address).unwrap();
+            assert_eq!(matched.direct_addresses, addresses);
             assert_eq!(txt.len(), 5);
             assert!(
                 txt.iter()

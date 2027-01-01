@@ -133,7 +133,7 @@ Closing Connect from Home must return to the library and play its movie.
 
 A QR photo is read locally. The camera action uses the system photo
 picker. The site never opens a camera stream. Browsers with Web Bluetooth
-can read a six-character public locator from a nearby Apple mobile
+can read a three-digit or legacy public locator from a nearby Apple mobile
 host after the user chooses the device. Both screens must still approve
 the comparison. Keep the comparison open until both sides have accepted.
 A suspended tab resumes saved work after it wakes.
@@ -849,26 +849,36 @@ opt-in test contacts the public site and the approved relays.
 For a cross-browser check, run `node tests/webkit-relay.mjs /tmp/bluefin-static`.
 A mobile WebKit profile sends a private invitation to Chromium. The test
 requires a saved receipt in each profile and uses the packaged player and
-configured relays. Test the six-character path separately with
+configured relays. Test the three-digit path separately with
 `node tests/standalone-connect.mjs /tmp/bluefin-static --short --type --continuous`.
 
 After unlocking, open **Connect** from Home. If the recipient is already in
 **Linked devices**, check the device label with them and choose **Share** on
 that row. There is no need to create another code.
 
-For a new link, select **Create a code**. The default lifetime is 30 minutes.
-You can choose between 30 seconds and 24 hours. Keep both browsers open
-during the exchange. The iPhone and Android browser flow is the same.
+To invite a viewer, choose **Share library** on a profile allowed to share.
+Select the collection and choose **Create library link**. Use **Share link**
+to send the invitation privately, or **Copy link** if sharing is unavailable.
+The recipient opens Bluefin and uses the passkey action to connect.
+Approve the matching library request on the trusted host. The guest can
+play compatible media from that collection. They receive no Remote,
+administration, storage, request, transcoding or invitation privileges.
+Only the owner can select **Friend** separately to allow one further
+level of read-only sharing. Each recipient has a separate identity.
 
-- **Copy code** and **Share code** send the six characters shown. The other
+For pairing alone, select **Link device only** or **Create a code**.
+The default lifetime is 30 minutes. You can choose between 30 seconds
+and 24 hours. Keep both browsers open during the exchange.
+
+- **Copy code** and **Share code** send the three digits shown. The other
   person opens **Connect**, enters the code under **Join with a code** and
   taps **Connect**. Both people choose **They match** only after comparing
   both screens. The code locates a device and grants no library access.
-- **Share private link** and **Copy private link** send the complete one-use
-  invitation. Use a private conversation or the system share sheet. Nearby
-  phones can scan the QR with the camera. The recipient reviews the invitation
-  and chooses **Connect**. If pasting a private link, editing the displayed
-  code discards the private invitation.
+- **Share link** and **Copy private link** send a one-use invitation.
+  The URL fragment is private. Treat the entire link as sensitive. A preview
+  cannot redeem it. Opening a link and choosing the combined passkey action
+  starts the request. Pasted links require a separate review. Editing the
+  displayed code discards a pasted invitation.
 - **Saved requests**.
   The browser saves the accepted request in the local profile and retries
   while both devices are reachable. A previously issued long private code
@@ -878,13 +888,13 @@ during the exchange. The iPhone and Android browser flow is the same.
   Closing Connect keeps a saved request available for automatic retry.
   Once confirmation has started, Bluefin keeps the receipt so both
   devices can recover the same result.
-- **Image**. Expand **QR image, invitation file and legacy code** and use **Save QR** to download the PNG. Select **Open QR image or invitation file**
+- **Image**. Expand **QR code and other options** and use **Save QR** to download the PNG. Select **Open QR image or invitation file**
   on the other browser, choose the image, then select **Connect**. You can
   also drop or paste an image. The browser reads the image locally.
-- **File**. Expand **QR image, invitation file and legacy code**, then choose **Save
+- **File**. Expand **QR code and other options**, then choose **Save
   invitation file**. The recipient opens the text file in Connect and reviews
   the link before connecting. The file expires with the original invitation.
-- **Cancel invitation** retires the unused invitation. Keep QR images and
+- **Revoke invitation** retires the unused invitation. Keep QR images and
   private links out of logs, reports and public screenshots.
 
 A complete invitation can be saved while its issuer is offline. Unlock
@@ -927,7 +937,7 @@ test logs. Run each case independently.
 
 | Flags | What the test exercises |
 | --- | --- |
-| `--short --type --continuous` | Type the six characters without first reloading and confirm the match on both screens. |
+| `--short --type --continuous` | Type the three digits without first reloading and confirm the match on both screens. |
 | `--short --clipboard` | Use Chromium's in-memory clipboard on headless Linux. |
 | `--short --decline` | Declining on either screen prevents linking. |
 | `--image` | Download and decode the PNG, reject an invalid file, import the PNG and confirm. |

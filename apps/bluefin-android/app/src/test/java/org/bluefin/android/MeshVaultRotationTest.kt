@@ -10,6 +10,16 @@ class MeshVaultRotationTest {
     private val record = MeshRecord(17, JSONObject().put("prepared", "synthetic").toString(), null)
     private fun key() = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
 
+    @Test fun plaintextScratchIsClearedOnReturnAndFailure() {
+        val bytes = record.json().toString().toByteArray()
+        assertEquals(record, MeshRecord.parseAndClear(bytes))
+        assertArrayEquals(ByteArray(bytes.size), bytes)
+
+        val invalid = "{}".toByteArray()
+        assertThrows(IllegalArgumentException::class.java) { MeshRecord.parseAndClear(invalid) }
+        assertArrayEquals(ByteArray(invalid.size), invalid)
+    }
+
     @Test fun replacingCustodyPreservesExactJournalAndRevision() {
         val old = key()
         val fresh = key()
@@ -41,6 +51,26 @@ class MeshVaultRotationTest {
             assertTrue(stage, failure.isFailure)
             assertFalse(stage, retired)
         }
+    }
+
+    @Test fun failedRetirementRetriesOnlyAfterReopeningAndSyncingTheReplacement() {
+        val fresh = key()
+        lateinit var stored: String
+        var syncs = 0
+        assertThrows(java.io.IOException::class.java) {
+            MeshVaultCodec.upgrade(record, 1, domain, { fresh }, {
+                stored = it
+                MeshVaultCodec.open(it, fresh, domain, 2)
+            }, { syncs++ }, { throw java.io.IOException("Synthetic retirement failure") })
+        }
+        assertEquals(1, syncs)
+        val reopened = MeshVaultCodec.open(stored, fresh, domain, 2)
+        assertEquals(record, reopened)
+        var retired = false
+        MeshVaultCodec.upgrade(reopened, MeshVaultCodec.version(stored), domain,
+            { error("unexpected generation") }, { error("unexpected write") },
+            { syncs++ }, { check(syncs == 2); retired = true })
+        assertTrue(retired)
     }
 
     @Test fun restartAfterPublishedRotationDoesNotReencryptOrSkipDirectorySync() {

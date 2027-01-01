@@ -1066,6 +1066,180 @@ async fn mesh_device_access_nas_handoff_does_not_switch_to_a_new_local_account()
 }
 
 #[tokio::test]
+async fn mesh_device_access_withdrawal_closes_only_the_selected_viewer_and_keeps_history() {
+    use ferrofin_core::{
+        device_manager::FerrofinDeviceManager, user_data_manager::FerrofinUserDataManager,
+    };
+    use ferrofin_model::dto::UpdateUserItemDataDto;
+    use ferrofin_traits::library::UserDataManager;
+
+    let mut f = Fixture::file_backed().await;
+    let mut inner = (*f.state).clone();
+    inner.devices = Arc::new(FerrofinDeviceManager::new(f.db.clone()));
+    f.state = AppState::from_inner(inner);
+    let owner = media_account(&f, "history_sponsor").await;
+    let history = FerrofinUserDataManager::new(f.db.clone(), f.state.config.clone());
+    let (music, tv) = (Uuid::new_v4(), Uuid::new_v4());
+    seed_collection(&f.db, music, "music").await;
+    seed_collection(&f.db, tv, "tvshows").await;
+    let (movie, song, episode) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    for (item, folder, kind) in [
+        (movie, MOVIES, "Movies.Movie"),
+        (song, music, "Audio.Audio"),
+        (episode, tv, "TV.Episode"),
+    ] {
+        sqlx::query(
+            "INSERT INTO BaseItems(Id,ParentId,Name,Type,RunTimeTicks,IsFolder,IsInMixedFolder,IsLocked,IsMovie,IsRepeat,IsSeries,IsVirtualItem)
+             VALUES(?,?,'Synthetic',?,36000000000,0,0,0,?,0,0,0)",
+        ).bind(guid_to_db(item)).bind(guid_to_db(folder))
+            .bind(format!("MediaBrowser.Controller.Entities.{kind}")).bind(item == movie)
+            .execute(f.db.writer()).await.unwrap();
+        history.record_playback_start(owner, item).await.unwrap();
+    }
+
+    // A and C share the same movie. All three guests play the same song.
+    let guests = [(); 3].map(|_| DeviceIdentity::generate().unwrap());
+    let app = router(&f, Some(auth(&f, owner, false).await));
+    let mut grants = Vec::new();
+    let mut principals = std::collections::HashSet::from([owner]);
+    for (guest, folder, item) in [
+        (0, MOVIES, movie),
+        (0, music, song),
+        (1, music, song),
+        (2, MOVIES, movie),
+        (2, music, song),
+        (2, tv, episode),
+    ] {
+        let device = &guests[guest];
+        let peer = device.public_key();
+        let id = 10 + 3 * u8::try_from(grants.len()).unwrap();
+        let request = registered(&f, device, id).await;
+        let mut input = approval_input(&request, device, id + 1);
+        input["folderId"] = json!(folder);
+        assert_eq!(
+            post_json(app.clone(), APPROVE, input.clone()).await.0,
+            StatusCode::OK
+        );
+        let reply = f
+            .service
+            .handle(&f.state, &peer, resolve_request(&request, id + 2))
+            .await
+            .unwrap();
+        let session = reply["body"]["session"]["id"].as_str().unwrap().to_owned();
+        let viewer = f
+            .service
+            .session_viewer(&f.state, &session, owner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((viewer.library, viewer.folder), (owner, folder));
+        assert!(principals.insert(viewer.user));
+        let choices = f.service.local_folder_choices(viewer.user).await.unwrap();
+        assert_eq!(choices["libraries"].as_array().unwrap().len(), 1);
+        assert_eq!(choices["libraries"][0]["folderId"], json!(folder));
+        let stamp = chrono::Utc::now().to_rfc3339();
+        sqlx::query("INSERT INTO Devices(AccessToken,AppName,AppVersion,DateCreated,DateLastActivity,DateModified,DeviceId,DeviceName,IsActive,UserId)
+            VALUES(?,'Bluefin','1',?,?,?,?,'Test',1,?)")
+            .bind(format!("synthetic-history-{id}")).bind(&stamp).bind(&stamp).bind(&stamp)
+            .bind(format!("bluefin-mesh:{session}")).bind(guid_to_db(viewer.user))
+            .execute(f.db.writer()).await.unwrap();
+        let admitted = f
+            .service
+            .authorization(&f.state, &peer, &session, "test")
+            .await
+            .unwrap();
+        let principal = admitted.viewer.unwrap().user;
+        assert_eq!(principal, viewer.user);
+        f.service
+            .authorize_stream_part(&peer, &session, &admitted)
+            .await
+            .unwrap();
+        f.sessions.add(&session, principal, &admitted.device_id);
+        let count = i32::try_from(guest).unwrap() + 2;
+        for _ in 0..count {
+            history
+                .record_playback_start(principal, item)
+                .await
+                .unwrap();
+        }
+        // Songs track plays but have no resume position. Videos keep progress.
+        let ticks = if item == song {
+            0
+        } else {
+            i64::from(count) * 3_600_000_000
+        };
+        if ticks > 0 {
+            let progress = UpdateUserItemDataDto {
+                playback_position_ticks: Some(ticks),
+                ..Default::default()
+            };
+            history
+                .save_user_data(principal, item, &progress)
+                .await
+                .unwrap();
+        }
+        grants.push((peer, session, admitted, input, item, count, ticks));
+    }
+
+    // The privileged session lookup can return another account on this device.
+    let (_, target, selected, input, ..) = &grants[0];
+    f.sessions.add("sponsor", owner, &selected.device_id);
+    let withdraw = "/Bluefin/Accounts/Mesh/DeviceAccess/Withdraw";
+    let removed = post_json(app, withdraw, input.clone()).await;
+    assert_eq!(removed.0, StatusCode::OK);
+    assert_eq!(removed.1["state"], "removed");
+    assert_eq!(
+        (f.sessions.contains("sponsor"), f.sessions.contains(target)),
+        (true, false)
+    );
+    assert_eq!(f.sessions.close_attempts(), [target.as_str()]);
+    for (peer, session, admitted, ..) in &grants {
+        let live = session != target;
+        assert_eq!(f.sessions.contains(session), live);
+        assert_eq!(
+            f.service
+                .authorize_stream_part(peer, session, admitted)
+                .await
+                .is_ok(),
+            live
+        );
+    }
+    drop(history);
+    reopened(&mut f).await;
+    let history = FerrofinUserDataManager::new(f.db.clone(), f.state.config.clone());
+    for (peer, session, admitted, _, item, count, ticks) in &grants {
+        let live = session != target;
+        let renewed = f
+            .service
+            .authorization(&f.state, peer, session, "test")
+            .await;
+        assert_eq!(renewed.is_ok(), live);
+        let principal = admitted.viewer.unwrap().user;
+        if let Ok(auth) = renewed {
+            assert_eq!(auth.viewer.unwrap().user, principal);
+        }
+        let saved = history
+            .get_user_data_dto(*item, principal)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (saved.play_count, saved.playback_position_ticks),
+            (*count, *ticks)
+        );
+        let sponsor = history
+            .get_user_data_dto(*item, owner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (sponsor.play_count, sponsor.playback_position_ticks),
+            (1, 0)
+        );
+    }
+}
+
+#[tokio::test]
 async fn mesh_device_access_withdrawal_wins_before_approval_and_revokes_consumed_grants() {
     const WITHDRAW: &str = "/Bluefin/Accounts/Mesh/DeviceAccess/Withdraw";
     let f = Fixture::new().await;
@@ -1609,6 +1783,133 @@ async fn mesh_shared_viewer_identity_requires_proof_and_preserves_the_library_ro
     task.await.unwrap();
 }
 
+async fn assert_folder_policy(f: &Fixture, viewer: Uuid, folder: Uuid) {
+    let users = &f.state.users;
+    let user = users.get_user_by_id(viewer).await.unwrap().unwrap();
+    let policy = users
+        .get_user_dto(&user, None)
+        .await
+        .unwrap()
+        .policy
+        .unwrap();
+    assert_eq!(policy.enabled_folders, [folder]);
+    assert!(!policy.enable_all_folders && !policy.is_administrator);
+    assert!(!policy.enable_remote_control_of_other_users && !policy.enable_shared_device_control);
+}
+
+#[tokio::test]
+async fn mesh_device_access_three_recipients_keep_independent_folder_sessions() {
+    use ferrofin_core::device_manager::FerrofinDeviceManager;
+
+    let mut f = Fixture::file_backed().await;
+    let mut inner = (*f.state).clone();
+    inner.devices = Arc::new(FerrofinDeviceManager::new(f.db.clone()));
+    f.state = AppState::from_inner(inner);
+    let owner = media_account(&f, "folder_sponsor").await;
+    let app = router(&f, Some(auth(&f, owner, false).await));
+    let [music, tv, photos, files] = std::array::from_fn(|_| Uuid::new_v4());
+    for (id, kind) in [
+        (music, "music"),
+        (tv, "tvshows"),
+        (photos, "photos"),
+        (files, "files"),
+    ] {
+        seed_collection(&f.db, id, kind).await;
+    }
+
+    // One installation per recipient, one explicit handoff per selected collection.
+    let people = [31, 32, 33].map(|seed| DeviceIdentity::from_seed([seed; 32]).unwrap());
+    let selections = [
+        (0, MOVIES),
+        (0, music),
+        (1, music),
+        (2, MOVIES),
+        (2, music),
+        (2, tv),
+    ];
+    let mut sessions = Vec::new();
+    let mut viewers = std::collections::HashSet::new();
+    for (n, (person, folder)) in selections.into_iter().enumerate() {
+        let device = &people[person];
+        let peer = device.public_key();
+        let id = 10 + 3 * u8::try_from(n).unwrap();
+        let request = registered(&f, device, id).await;
+        let mut input = approval_input(&request, device, id + 1);
+        for private in [photos, files] {
+            input["folderId"] = json!(private);
+            assert_eq!(
+                post_json(app.clone(), APPROVE, input.clone()).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        input["folderId"] = json!(folder);
+        let (status, grant) = post_json(app.clone(), APPROVE, input.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(grant["folderId"], guid_to_db(folder));
+        let result = f
+            .service
+            .handle(&f.state, &peer, resolve_request(&request, id + 2))
+            .await
+            .unwrap();
+        let session = result["body"]["session"]["id"].as_str().unwrap().to_owned();
+        let viewer = f
+            .service
+            .session_viewer(&f.state, &session, owner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(viewer.user != owner && viewers.insert(viewer.user));
+        assert_eq!(viewer.folder, folder);
+        assert!(!viewer.requests && !viewer.friend_access && !viewer.storage);
+        assert_folder_policy(&f, viewer.user, folder).await;
+        mesh_test_bearer(&f, &session).await;
+        let admitted = f
+            .service
+            .authorization(&f.state, &peer, &session, "test")
+            .await
+            .unwrap();
+        f.service
+            .authorize_stream_part(&peer, &session, &admitted)
+            .await
+            .unwrap();
+        f.sessions.add(&session, viewer.user, &admitted.device_id);
+        sessions.push((person, session, admitted, input));
+    }
+
+    // The first recipient loses movies only. Playback belongs to the viewer,
+    // even though the sponsor authenticated the withdrawal.
+    let withdraw = "/Bluefin/Accounts/Mesh/DeviceAccess/Withdraw";
+    let (_, first, admitted, input) = &sessions[0];
+    f.sessions
+        .add("different-account", owner, &admitted.device_id);
+    assert_eq!(
+        post_json(app, withdraw, input.clone()).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(f.sessions.close_attempts(), [first.as_str()]);
+    assert!(f.sessions.contains("different-account"));
+    for (person, session, admitted, _) in &sessions {
+        let live = session != first;
+        assert_eq!(f.sessions.contains(session), live);
+        let peer = people[*person].public_key();
+        assert_eq!(
+            f.service
+                .authorize_stream_part(&peer, session, admitted)
+                .await
+                .is_ok(),
+            live
+        );
+        for (index, device) in people.iter().enumerate() {
+            let fresh = f
+                .service
+                .authorization(&f.state, &device.public_key(), session, "test")
+                .await;
+            assert_eq!(fresh.is_ok(), live && index == *person);
+        }
+    }
+    assert_eq!(f.sessions.mint_attempts(), 0);
+}
+
 #[tokio::test]
 async fn mesh_device_access_exact_collection_survives_restart_and_cannot_expand() {
     let mut f = Fixture::file_backed().await;
@@ -1843,11 +2144,149 @@ async fn mesh_device_access_exact_collection_survives_restart_and_cannot_expand(
     assert_eq!(replay["body"]["state"], "denied");
 }
 
+#[tokio::test]
+async fn mesh_signed_withdrawal_fences_restored_database_and_installation() {
+    use bluefin_mesh_connect::account::{
+        authority::{Action, Request as MembershipRequest, Role, ledger::Ledger},
+        vault::VaultKey,
+    };
+    use std::{io::Write as _, time::Duration};
+
+    let f = Fixture::file_backed().await;
+    let owner = media_account(&f, "library_user").await;
+    let key = || DeviceIdentity::generate().unwrap();
+    let install = key();
+    let peer = install.public_key();
+    let (session, viewer, _) = provision_shared_viewer(&f, &install, owner).await;
+    let external = tempfile::tempdir().unwrap();
+    let (mut ledger, _) = Ledger::create(
+        &external.path().join("owner"),
+        VaultKey::generate().unwrap(),
+        &key(),
+    )
+    .unwrap();
+    let request =
+        MembershipRequest::prepare(ledger.checkpoint().head, &key(), &install, Role::Player)
+            .unwrap();
+    let member = request.device_id();
+    let enroll = ledger.approve(Action::Enroll(Box::new(request))).unwrap();
+    ledger.commit(&enroll).unwrap();
+    let at = now();
+    let policy = |ledger: &Ledger, include_player: bool| {
+        let binding = |device, id: &str| {
+            json!({
+                "device":device,"session":id,"library":owner,"viewer":viewer.user,"folder":viewer.folder
+            })
+        };
+        let mut bindings = vec![binding(ledger.device_id().unwrap(), &hex(&[31; 32]))];
+        if include_player {
+            bindings.push(binding(member, &session));
+        }
+        let bytes = serde_json::to_vec(&json!({
+            "server":address().identity(),"authority":f.service.authority,"generation":f.service.generation,
+            "valid_from_ms":at,"valid_until_ms":at+180_000,
+            "accounts":[{"checkpoint":ledger.checkpoint(),"history":ledger.history(3).unwrap(),"bindings":bindings}]
+        })).unwrap();
+        let head = digest(&bytes);
+        for (name, data) in [
+            ("members.json", bytes.as_slice()),
+            ("current.sha256", head.as_slice()),
+        ] {
+            let mut file = tempfile::NamedTempFile::new_in(external.path()).unwrap();
+            file.write_all(data).unwrap();
+            file.persist(external.path().join(name)).unwrap();
+        }
+        head
+    };
+    let witness = f.directory.path().join("installation-head");
+    let custody = |first_activation| ReceiverCustody {
+        directory: external.path().to_owned(),
+        witness: witness.clone(),
+        first_activation,
+    };
+    let previous = policy(&ledger, true);
+    let live = Service::new_signed_receiver(f.db.clone(), address(), custody(true))
+        .await
+        .unwrap();
+    live.authorization(&f.state, &peer, &session, "test")
+        .await
+        .unwrap();
+    let saved = f.directory.path().join("before.db");
+    f.db.snapshot_to(&saved).await.unwrap();
+    assert_eq!(std::fs::read(&witness).unwrap(), previous);
+    live.revoke_session(&f.state, &peer, &session, [17; 32])
+        .await
+        .unwrap();
+
+    // Wait for the signed withdrawal to reach the independently monitored receiver.
+    let revoke = ledger.approve(Action::Revoke(member)).unwrap();
+    ledger.commit(&revoke).unwrap();
+    let current = policy(&ledger, false);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while live
+            .check_membership(&peer, &session, owner, Some(viewer))
+            .is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(live.receiver_ready());
+    assert_eq!(std::fs::read(&witness).unwrap(), current);
+    drop(live);
+
+    // Restore both local records. The independently held owner policy stays current.
+    std::fs::write(&witness, previous).unwrap();
+    let db = Database::connect_sized(&format!("sqlite://{}", saved.display()), Some(2))
+        .await
+        .unwrap();
+    assert!(matches!(
+        Service::new_signed_receiver(db.clone(), address(), custody(false)).await,
+        Err(ApiError::Unauthorized(_))
+    ));
+    assert_eq!(std::fs::read(&witness).unwrap(), previous);
+
+    // Only the owner supplies the reconciled head. The restored SQL grant and bearer
+    // are still current, so membership must independently refuse a fresh admission.
+    std::fs::write(&witness, current).unwrap();
+    let restarted = Service::new_signed_receiver(db.clone(), address(), custody(false))
+        .await
+        .unwrap();
+    let mut inner = (*f.state).clone();
+    inner.users = Arc::new(FerrofinUserManager::new(db.clone()));
+    let state = AppState::from_inner(inner);
+    let still_in_backup = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM BluefinCurrentSessions s JOIN Devices d ON d.DeviceId=s.DeviceId
+         WHERE s.Id=? AND s.DevicePublicKey=? AND s.LiveEpoch=? AND s.AuthorityId=?)",
+    )
+    .bind(&session)
+    .bind(peer.as_slice())
+    .bind(restarted.epoch.as_slice())
+    .bind(restarted.authority.as_slice())
+    .fetch_one(db.pool()).await.unwrap();
+    assert!(still_in_backup);
+    assert!(
+        restarted
+            .check_membership(&peer, &session, owner, Some(viewer))
+            .is_err()
+    );
+    assert!(matches!(
+        restarted
+            .authorization(&state, &peer, &session, "test")
+            .await,
+        Err(ApiError::Unauthorized(_))
+    ));
+    assert!(restarted.receiver_ready());
+    assert_eq!(f.sessions.mint_attempts(), 0);
+    db.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mesh_signed_browser_reopens_only_its_approved_viewer() {
     use bluefin_mesh_connect::{
         account::{
-            authority::{PublicKey, ledger::Ledger},
+            authority::{Action, PublicKey, ledger::Ledger},
             vault::VaultKey,
         },
         device_link_journal::Profile,
@@ -1881,12 +2320,18 @@ async fn mesh_signed_browser_reopens_only_its_approved_viewer() {
         .await
         .unwrap();
     let at = now();
-    let bytes = serde_json::to_vec(&json!({
+    // Keep the owner's installation in the policy when the browser leaves.
+    // Its independent binding has no SQL session.
+    let mut policy = json!({
         "server":target, "authority":strict.authority,"generation":strict.generation,
         "valid_from_ms":at, "valid_until_ms":at+180_000,
         "accounts":[{"checkpoint":tip,"history":ledger.history(3).unwrap(),
-            "bindings":[{"device":member,"session":session,"library":owner,"viewer":viewer.user,"folder":viewer.folder}]}]
-    })).unwrap();
+            "bindings":[
+                {"device":member,"session":session,"library":owner,"viewer":viewer.user,"folder":viewer.folder},
+                {"device":ledger.device_id().unwrap(),"session":hex(&[97;32]),"library":owner,"viewer":viewer.user,"folder":viewer.folder}
+            ]}]
+    });
+    let bytes = serde_json::to_vec(&policy).unwrap();
     for (name, data) in [
         ("members.json", bytes.as_slice()),
         ("current.sha256", digest(&bytes).as_slice()),
@@ -1923,7 +2368,7 @@ async fn mesh_signed_browser_reopens_only_its_approved_viewer() {
     let mut inner = (*f.state).clone();
     inner.user_views = library.clone();
     inner.dto = library;
-    let state = AppState::from_inner(inner).with_mesh_accounts(strict);
+    let state = AppState::from_inner(inner).with_mesh_accounts(strict.clone());
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
         crate::mesh_transport::run(server, state.clone(), crate::create_router(state), stopping)
@@ -1953,6 +2398,62 @@ async fn mesh_signed_browser_reopens_only_its_approved_viewer() {
             assert_eq!(body["Items"][0]["Name"], "Personal movies");
         }
     }
+    let restored: Profile = serde_json::from_slice(&journal).unwrap();
+    let mut idle = client.connect_server(&address).await.unwrap();
+    restored
+        .admit_browser_library(&target, &device, &mut idle)
+        .await
+        .unwrap();
+    let peer = device.public_key();
+    let admitted = strict
+        .authorization(&f.state, &peer, session, "test")
+        .await
+        .unwrap();
+    strict
+        .authorize_stream_part(&peer, session, &admitted)
+        .await
+        .unwrap();
+
+    // Hold the sole in-memory connection. The record passes its initial
+    // membership check, then waits for SQL while the signed head advances.
+    let reader = f.db.pool().acquire().await.unwrap();
+    let mut record = std::pin::pin!(strict.authorize_stream_part(&peer, session, &admitted));
+    tokio::select! {
+        biased;
+        _ = &mut record => panic!("record did not wait for SQL"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(!idle.is_closed());
+    let revoke = ledger.approve(Action::Revoke(member)).unwrap();
+    let entry = &mut policy["accounts"][0];
+    entry["checkpoint"] = json!(ledger.commit(&revoke).unwrap());
+    entry["history"] = json!(ledger.history(3).unwrap());
+    entry["bindings"].as_array_mut().unwrap().remove(0);
+    let next = serde_json::to_vec(&policy).unwrap();
+    std::fs::write(root.join("members.json"), &next).unwrap();
+    let pin = root.join("current.sha256");
+    let pending = root.join("next.sha256");
+    std::fs::copy(&pin, &pending).unwrap();
+    std::fs::write(&pending, digest(&next)).unwrap();
+    std::fs::rename(pending, pin).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !idle.is_closed() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(strict.receiver_ready());
+    assert_eq!(
+        std::fs::read(root.join("last-approved")).unwrap(),
+        digest(&next)
+    );
+    drop(reader);
+    assert!(matches!(record.await, Err(ApiError::Unauthorized(_))));
+    assert!(matches!(
+        strict.authorization(&f.state, &peer, session, "test").await,
+        Err(ApiError::Unauthorized(_))
+    ));
     client.close().await;
     stop.send(true).unwrap();
     task.await.unwrap();
@@ -1960,7 +2461,7 @@ async fn mesh_signed_browser_reopens_only_its_approved_viewer() {
 
 #[tokio::test]
 async fn mesh_device_access_friend_can_only_introduce_one_read_only_level() {
-    let f = Fixture::new().await;
+    let mut f = Fixture::file_backed().await;
     let user = media_account(&f, "library_owner").await;
     let music = Uuid::new_v4();
     seed_collection(&f.db, music, "music").await;
@@ -1971,10 +2472,7 @@ async fn mesh_device_access_friend_can_only_introduce_one_read_only_level() {
     input["folderId"] = json!(MOVIES);
     input["friendAccess"] = json!(true);
     let a = router(&f, Some(auth(&f, user, false).await));
-    assert_eq!(
-        post_json(a.clone(), APPROVE, input.clone()).await.0,
-        StatusCode::OK
-    );
+    assert_eq!(post_json(a, APPROVE, input.clone()).await.0, StatusCode::OK);
     let session = f
         .service
         .handle(&f.state, &b.public_key(), resolve_request(&request, 13))
@@ -2025,13 +2523,39 @@ async fn mesh_device_access_friend_can_only_introduce_one_read_only_level() {
             .is_success()
     );
     onward["friendAccess"] = json!(false);
-    assert_eq!(post_json(app, APPROVE, onward).await.0, StatusCode::OK);
+    let grant = post_json(app.clone(), APPROVE, onward.clone()).await;
+    assert_eq!(grant.0, StatusCode::OK);
+    assert_eq!(
+        grant.1["expiresAtUnixMs"],
+        session["body"]["session"]["expiresAtUnixMs"]
+    );
     let resolve = resolve_request(&registration, 16);
+
+    // B must still be an eligible sponsor on approval replay and first redemption.
+    let before = counts(&f).await;
+    remote_access(&f, friend.user, false).await;
+    assert_eq!(
+        post_json(app, APPROVE, onward).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let denied = f
+        .service
+        .handle(&f.state, &c.public_key(), resolve.clone())
+        .await
+        .unwrap();
+    assert_eq!(denied["body"]["state"], "denied");
+    assert!(denied["body"].get("session").is_none());
+    assert_eq!(counts(&f).await, before);
+    remote_access(&f, friend.user, true).await;
     let result = f
         .service
         .handle(&f.state, &c.public_key(), resolve.clone())
         .await
         .unwrap();
+    assert_eq!(
+        result["body"]["session"]["expiresAtUnixMs"],
+        grant.1["expiresAtUnixMs"]
+    );
     let cid = result["body"]["session"]["id"].as_str().unwrap();
     let guest = f
         .service
@@ -2042,6 +2566,26 @@ async fn mesh_device_access_friend_can_only_introduce_one_read_only_level() {
     assert!(guest.user != user && guest.user != friend.user);
     assert_eq!(guest.folder, MOVIES);
     assert!(!guest.requests && !guest.storage && !guest.friend_access);
+    assert!(f.service.library_read_only(cid).await.unwrap());
+
+    // Model a restored journal with the same direct resource preference for
+    // both registrations. Only B has a parentless grant. C stays direct-play only.
+    let first = paired_peer(&b);
+    let second = paired_peer(&c);
+    let profile = json!({"peers":[first, second],"library_handoffs":[
+        {"peer":first,"approved":true,"removed":false,"withdrawn":false,"resources":true,
+         "notice":{"registrationId":hex(&registration_id(&request))}},
+        {"peer":second,"approved":true,"removed":false,"withdrawn":false,"resources":true,
+         "notice":{"registrationId":hex(&registration_id(&registration))}}
+    ]});
+    sqlx::query("INSERT INTO BluefinDeviceLinkState(Id,Endpoint,Revision,Peers) VALUES(1,?,0,?)")
+        .bind(vec![1u8; 32])
+        .bind(profile.to_string())
+        .execute(f.db.writer())
+        .await
+        .unwrap();
+    reopened(&mut f).await;
+    assert!(!f.service.library_read_only(bid).await.unwrap());
     assert!(f.service.library_read_only(cid).await.unwrap());
     let d = DeviceIdentity::generate().unwrap();
     let attempt = registered(&f, &d, 17).await;
@@ -2057,10 +2601,42 @@ async fn mesh_device_access_friend_can_only_introduce_one_read_only_level() {
         .authorization(&f.state, &c.public_key(), cid, "test")
         .await
         .unwrap();
+    let restored = admitted.viewer.unwrap();
+    assert_eq!(
+        (restored.library, restored.user, restored.folder),
+        (user, guest.user, MOVIES)
+    );
+    assert!(!restored.requests && !restored.storage && !restored.friend_access);
     f.service
         .authorize_stream_part(&c.public_key(), cid, &admitted)
         .await
         .unwrap();
+    restored.assert_guest_routes(friend);
+    // Broader flags must invalidate new and in-flight access. Restore the
+    // original permissions before testing withdrawal independently.
+    let peer = c.public_key();
+    for (requests, storage) in [(true, false), (false, true), (true, true), (false, false)] {
+        let changed = sqlx::query(
+            "UPDATE BluefinSessionViewers SET CanRequest=?,CanStore=? WHERE SessionId=?",
+        )
+        .bind(requests)
+        .bind(storage)
+        .bind(cid)
+        .execute(f.db.writer())
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        let fresh = f.service.authorization(&f.state, &peer, cid, "test").await;
+        let ongoing = f.service.authorize_stream_part(&peer, cid, &admitted).await;
+        if requests || storage {
+            assert!(matches!(fresh, Err(ApiError::Unauthorized(_))));
+            assert!(matches!(ongoing, Err(ApiError::Unauthorized(_))));
+        } else {
+            fresh.unwrap();
+            ongoing.unwrap();
+        }
+    }
+    let a = router(&f, Some(auth(&f, user, false).await));
     let withdraw = "/Bluefin/Accounts/Mesh/DeviceAccess/Withdraw";
     assert_eq!(post_json(a, withdraw, input).await.0, StatusCode::OK);
     assert!(
@@ -2092,18 +2668,27 @@ async fn mesh_device_access_reviewed_alias_reopens_as_a_private_viewer() {
         .insert_session(&mut tx, &session, library, &peer, "Fixture", now())
         .await
         .unwrap();
-    sqlx::query("INSERT INTO BluefinDeviceAccess(Id,RegisterRequestId,RegisterRequestHash,AuthorityId,AuthorityGeneration,
+    let registration: String = sqlx::query_scalar("INSERT INTO BluefinDeviceAccess(Id,RegisterRequestId,RegisterRequestHash,AuthorityId,AuthorityGeneration,
         DevicePublicKey,DeviceLabel,ShortCode,Created,Expires,State,UserId,ApprovalRequestId,ApprovedExpires,
         SessionId,ResolveRequestId,ResolveRequestHash)
         SELECT randomblob(32),randomblob(32),zeroblob(32),IssuedBy,IssuedGeneration,DevicePublicKey,
         DeviceLabel,'ABCD1234',Created,Expires,'consumed',UserId,randomblob(32),Expires,Id,randomblob(32),zeroblob(32)
-        FROM BluefinMeshSessions WHERE Id=?").bind(&session).execute(&mut *tx).await.unwrap();
+        FROM BluefinMeshSessions WHERE Id=? RETURNING lower(hex(Id))")
+        .bind(&session).fetch_one(&mut *tx).await.unwrap();
+    let paired = paired_peer(&device);
+    let journal = json!({"peers":[paired],"library_handoffs":[{
+        "peer":paired,"approved":true,"removed":false,"withdrawn":false,
+        "notice":{"registrationId":registration}
+    }]});
+    sqlx::query("INSERT INTO BluefinDeviceLinkState(Id,Endpoint,Revision,Peers) VALUES(1,randomblob(32),0,?)")
+        .bind(journal.to_string()).execute(&mut *tx).await.unwrap();
     sqlx::query(
-        "INSERT INTO BluefinSessionViewers(SessionId,ViewerId,CanRequest,VerifiedKey)
-        VALUES(?,?,1,zeroblob(32))",
+        "INSERT INTO BluefinSessionViewers(SessionId,ViewerId,CanRequest,VerifiedKey,VerifiedAt)
+        VALUES(?,?,1,zeroblob(32),?)",
     )
     .bind(&session)
     .bind(guid_to_db(library))
+    .bind(now())
     .execute(&mut *tx)
     .await
     .unwrap();
@@ -2121,6 +2706,9 @@ async fn mesh_device_access_reviewed_alias_reopens_as_a_private_viewer() {
     sqlx::query("INSERT INTO BluefinPasskeyLibraries(SessionId,Listener,Verifier,Sealed) VALUES(?,randomblob(32),zeroblob(32),?)")
         .bind(&session).bind("fixture".repeat(16)).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
+    // A recent verification can survive the upgrade alongside a sponsor alias.
+    let pending = f.service.local_profiles(library, None).await.unwrap();
+    assert_eq!(pending["profiles"], json!([]));
     let viewer = f
         .service
         .session_viewer(&f.state, &session, library)
@@ -2155,11 +2743,19 @@ async fn mesh_device_access_reviewed_alias_reopens_as_a_private_viewer() {
         .authorization(&f.state, &peer, &session, "fixture")
         .await
         .unwrap();
+    assert_eq!(auth.library_user, library);
+    assert!(auth.scope.shared());
     assert_eq!(auth.viewer.unwrap().user, viewer.user);
     f.service
         .prove_viewer(&session, &peer, &[0; 32])
         .await
         .unwrap();
+    let recovered = f.service.local_profiles(library, None).await.unwrap();
+    let profiles = recovered["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0]["owner"], false);
+    let label = profiles[0]["account"].as_str().unwrap();
+    assert!(f.service.local_profiles(library, Some(label)).await.is_err());
     f.service
         .authorize_stream_part(&peer, &session, &auth)
         .await

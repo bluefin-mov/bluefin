@@ -97,7 +97,7 @@ globalThis.bluefinOpenGames = location.hash === '#games'
 // Native clients can request the device list, never a target or a grant.
 globalThis.bluefinOpenRemote = !location.search && location.hash === '#remote'
 let invitation = ''
-if (location.hash.startsWith('#bluefin-connect=')) {
+if (!location.search && location.hash.startsWith('#bluefin-connect=') && location.hash.length <= 8192) {
   invitation = location.hash.slice('#bluefin-connect='.length)
 }
 if (location.hash || location.search) {
@@ -109,6 +109,9 @@ globalThis.takeBluefinLaunch = () => {
   return value
 }
 
+// Merely visiting a link, a link preview or a failed passkey request
+// must never submit a claim. Native validation still checks type and life.
+const invited = () => /^MC1-[0-9A-HJKMNP-TV-Z-]+$/.test(invitation)
 const button = document.querySelector('#unlock')
 const hint = document.querySelector('#hint')
 const notice = document.querySelector('#notice')
@@ -153,6 +156,12 @@ function ready() {
     state === 'temporary' ? 'Sign in with your passkey for a temporary session.' :
     state === 'passkey' ? 'Remembered links open separately without a passkey. Only remember a private browser.' :
       'Use a passkey or link a device. Anyone using a remembered browser can reopen approved libraries.'
+  if (invited() && !backup && !signedSession) {
+    label.textContent = state === 'new' ? 'Create passkey & connect' :
+      state === 'pending' ? 'Confirm passkey & connect' : 'Unlock & connect'
+    existing.textContent = 'Use existing passkey & connect'
+    hint.textContent = 'Private invitation. Continue only if you trust the sender. This links your device without sharing your own library or desktop.'
+  } else if (!backup) existing.textContent = 'Use existing passkey'
   button.disabled = false
   existing.disabled = false
 }
@@ -295,6 +304,7 @@ async function lock() {
   closing = true
   vault?.remote?.close()
   vault?.updates?.close()
+  vault?.closeRecovery?.()
   window.dispatchEvent(new Event("bluefin-retire-media"))
   finishHome?.()
   document.documentElement.setAttribute('data-arriving', '')
@@ -312,6 +322,7 @@ window.addEventListener('storage', event => {
 window.addEventListener('pagehide', () => {
   vault?.remote?.close()
   vault?.updates?.close()
+  vault?.closeRecovery?.()
   finishHome?.()
   document.documentElement.setAttribute('data-arriving', '')
 })
@@ -366,6 +377,10 @@ async function enter(discover, temporary = false, browser = false) {
       signedSession = {profile, expires:performance.now() + 60000}
       return ready()
     }
+    // A signed-in profile with persistent passkey custody is required for
+    // the combined action. Keep an explicit review on every other path.
+    globalThis.bluefinJoinOnUnlock = invited() && !backup && !accepted && !temporary &&
+      !browser && !profile.temporary && profile.connect?.passkeyProfile === true
     backup = null
     vault = profile
     Object.defineProperties(globalThis, {

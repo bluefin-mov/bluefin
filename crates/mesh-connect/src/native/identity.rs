@@ -292,6 +292,28 @@ mod hybrid_tests {
     use super::*;
 
     #[test]
+    fn v1_listener_and_standalone_endpoint_ids_survive_upgrades() {
+        // Independent Node HKDF-SHA-256 and Ed25519 public keys for a synthetic seed.
+        // Changing either endpoint would invalidate existing pins.
+        let device = DeviceIdentity::from_seed([7; 32]).unwrap();
+        let standalone = device.standalone_peer_identity().unwrap();
+        assert_eq!(
+            device.listener_endpoint_id().unwrap(),
+            [
+                225, 126, 35, 103, 230, 53, 233, 125, 210, 244, 225, 193, 49, 196, 221, 103, 244,
+                144, 73, 142, 41, 195, 191, 89, 23, 20, 221, 202, 108, 51, 199, 51
+            ]
+        );
+        assert_eq!(
+            standalone.listener_endpoint_id().unwrap(),
+            [
+                99, 106, 66, 26, 179, 189, 3, 194, 110, 122, 87, 32, 232, 58, 76, 136, 148, 112,
+                14, 8, 206, 234, 61, 96, 31, 15, 26, 130, 60, 216, 36, 204
+            ]
+        );
+    }
+
+    #[test]
     fn both_pinned_keys_are_required_for_one_message() {
         let key = DeviceIdentity::generate().unwrap();
         let other = DeviceIdentity::generate().unwrap();

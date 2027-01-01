@@ -5281,6 +5281,7 @@ dependencies = [
  "ml-dsa",
  "n0-future",
  "n0-watcher",
+ "noq-proto",
  "noq-udp",
  "postcard",
  "qrcode",

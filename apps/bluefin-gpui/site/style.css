@@ -731,3 +731,23 @@ body[data-opaque] :is(#video-settings,#update,#media-status,#playback-notice,#ro
   border:1px solid var(--ring);border-radius:10px;background:var(--tile);color:inherit;font-size:1rem
 }
 #connect-dialog :is(#pair-message,#pair-linked-info,.peer) {overflow-wrap:anywhere}
+
+/* Keep the code and the native share action together on narrow phones. */
+#connect-dialog #pair-short label {text-align:center;color:var(--faded);margin-top:0}
+#connect-dialog #pair-code {
+  display:block;font:650 clamp(2rem,8.5dvh,4rem)/1.1 ui-rounded,system-ui,sans-serif;
+  font-variant-numeric:tabular-nums;background:none;border:0;letter-spacing:.14em;
+  padding:0 0 0 .14em;width:100%;box-shadow:none
+}
+#connect-dialog #pair-code:not([data-numeric]) {font-size:clamp(1.2rem,5vw,1.65rem);letter-spacing:.045em}
+#connect-dialog #pair-system {margin:1rem auto .6rem;gap:8px;max-width:21rem}
+#connect-dialog #pair-stop {color:var(--danger)}
+#pair-share p {margin:.35rem auto}
+#connect-dialog #pair-viewer select {display:block;width:100%}
+#pair-viewer p {color:var(--faded);font-size:.9rem}
+#connect-dialog #pair-show.device-only {background:transparent;border-color:transparent;box-shadow:none;color:var(--tint);font-size:.95rem}
+#pair-show.device-only #pair-fin {display:none}
+#connect-dialog #pair-viewer .primary {width:100%;min-height:48px}
+#connect-dialog #pair-viewer button:not(.primary) {background:none;color:var(--tint);border:0}
+#connect-dialog #pair-show:disabled {opacity:.55}
+#connect-dialog #pair-share summary {text-align:center}

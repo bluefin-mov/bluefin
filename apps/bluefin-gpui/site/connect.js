@@ -47,7 +47,7 @@ function groupedCode(value) {
   const n = value.length === 8 ? 4 : 3
   return value.length > n ? value.slice(0,n) + '-' + value.slice(n) : value
 }
-// Typed input is six ASCII symbols. Whole private links and legacy codes
+// New codes are three digits. Six-symbol codes are also accepted. Whole private links and legacy codes
 // may still be pasted. Never truncate a longer credential into a short code.
 function setEntry(raw, pasted = false) {
   const field = codeField()
@@ -60,15 +60,19 @@ function setEntry(raw, pasted = false) {
       field.value = groupedCode(locator)
       invitation = {label: field.value, value: trimmed}
     } else {
-      // Preserve the existing separate library-account invitation path.
-      field.value = trimmed.length <= 8192 ? trimmed : ''
+      // Let Rust identify the invitation without displaying or claiming it.
+      clearEntry()
+      fieldChanged()
+      if (trimmed.length <= 8192) send('review', trimmed)
+      else note('Choose a complete Bluefin invitation.')
+      return
     }
   } else if (pasted && /^[a-z0-9]{26}$/i.test(compact)) {
     field.value = trimmed
   } else if (pasted && !/^[a-z0-9]{1,6}$|^[a-z0-9]{8}$/i.test(compact)) {
     field.value = ''
     fieldChanged()
-    note('Paste a six-character code or a complete Bluefin link.')
+    note('Paste a three-digit code or a complete Bluefin link.')
     return
   } else {
     field.value = groupedCode(compact.replace(/[^a-z0-9]/gi,'').toUpperCase().slice(0,pasted ? 8 : 6))
@@ -112,7 +116,7 @@ async function findNearby() {
     const bytes = await field.readValue()
     if (version !== edit || !dialog.open || get('receive').hidden) return
     const code = new TextDecoder().decode(bytes)
-    if (![6,8].includes(bytes.byteLength) || !/^[0-9A-HJKMNP-TV-Z]+$/.test(code)) throw Error()
+    if ((!/^[0-9]{3}$/.test(code) && ![6,8].includes(bytes.byteLength)) || !/^[0-9A-HJKMNP-TV-Z]+$/.test(code)) throw Error()
     invitation = undefined
     codeField().value = groupedCode(code)
     fieldChanged()
@@ -309,17 +313,13 @@ export function installConnect(action, format) {
     </div>
     <div id="pair-main">
       <p id="pair-linked-info" role="status" hidden></p>
-      <section id="pair-devices" aria-label="Linked devices" hidden></section>
-      <div id="pair-libraries"></div>
-      <div id="pair-success" hidden>
-        <button id="pair-done">Done</button>
-        <button id="pair-install" hidden>Install Bluefin</button>
-        <button id="pair-another">Link another device</button>
-      </div>
+
       <div id="pair-start">
-        <h3>Invite someone</h3>
-        <p class="small">Send a code to an iPhone or Android phone. After you both confirm, choose which library to share.</p>
+        <h3 id="pair-purpose">Bluefin Connect</h3>
+        <div id="pair-viewer" hidden></div>
         <input id="pair-scope" type="hidden" value="device">
+        <button id="pair-show"><span id="pair-fin"></span><span id="pair-create">Create a code</span></button>
+        <details id="pair-duration"><summary>Expiration · <span id="pair-duration-label">30 minutes</span></summary>
         <label class="expiry" for="pair-expiry">Expires in
           <span class="choice"><select id="pair-expiry">
             <option value="30">30 seconds</option><option value="300">5 minutes</option>
@@ -331,19 +331,27 @@ export function installConnect(action, format) {
           <input id="pair-length" type="number" inputmode="numeric" min="1" max="86400" step="1" value="15" aria-label="Duration">
           <span class="choice"><select aria-label="Time unit" id="pair-unit"><option value="1">Seconds</option><option value="60" selected>Minutes</option><option value="3600">Hours</option></select></span>
         </div>
-        <button id="pair-show"><span id="pair-fin"></span>Create a code</button>
+        </details>
         <div class="split">or</div>
       </div>
       <div id="pair-receive">
         <h3>Join with a code</h3>
         <div class="join-label"><label for="pair-entry">Code or invitation link</label><button id="pair-paste">Paste</button></div>
-        <div class="edit"><input id="pair-entry" type="text" maxlength="8192" placeholder="XXX-XXX" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go"><button id="pair-submit" class="primary" disabled>Connect</button></div>
+        <div class="edit"><input id="pair-entry" type="text" maxlength="8192" placeholder="000" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go"><button id="pair-submit" class="primary" disabled>Connect</button></div>
+        <details id="pair-other"><summary>Scan or open an invitation</summary>
         <input id="pair-image" type="file" accept="image/png,image/jpeg,image/heic,image/heif,image/webp,text/plain,.txt" hidden>
         <button id="pair-nearby" hidden>Find a nearby Bluefin app</button>
         <input id="pair-photo" type="file" accept="image/*" capture="environment" hidden>
         <button id="pair-camera" hidden>Take a QR photo</button>
         <button id="pair-import">${icon('file')}Open QR image or invitation file</button>
-        <p class="small">QR images and files are read on this device.</p>
+        <p class="small">QR images and files are read on this device.</p></details>
+      </div>
+      <section id="pair-devices" aria-label="Linked devices" hidden></section>
+      <div id="pair-libraries"></div>
+      <div id="pair-success" hidden>
+        <button id="pair-done">Done</button>
+        <button id="pair-install" hidden>Install Bluefin</button>
+        <button id="pair-another">Link another device</button>
       </div>
       <div id="pair-ready" hidden>
         <p id="pair-review"></p>
@@ -351,20 +359,21 @@ export function installConnect(action, format) {
         <button id="pair-reset">Use a different code</button>
       </div>
       <div id="pair-share" hidden>
-        <p id="pair-time"></p>
         <div id="pair-short">
           <label for="pair-code">Connection code</label>
-          <div class="edit"><input id="pair-code" readonly spellcheck="false"><button id="pair-copy-code">${icon('copy')}Copy code</button></div>
-          <button id="pair-send-code" class="primary" hidden>${icon('share')}Share code</button>
-          <p class="small">On the other phone, open Bluefin Connect and enter this code. Keep both screens open to compare the numbers.</p>
+          <input id="pair-code" readonly spellcheck="false">
         </div>
-        <p class="small" id="pair-scan">Nearby? Scan with the other phone’s camera.</p>
-        <img id="pair-qr" alt="Private, single-use Bluefin invitation" draggable="true">
-        <div class="tools">
-          <button id="pair-system" hidden>${icon('share')}Share private link</button>
-          <button id="pair-copy">${icon('link')}Copy private link</button>
-        </div>
-        <details id="pair-advanced"><summary>QR image, invitation file and legacy code</summary>
+        <button id="pair-system" class="primary" hidden>${icon('share')}Share link</button>
+        <p id="pair-time"></p>
+        <p id="pair-manual-note" class="small">Using the code? Compare both screens before approving.</p>
+        <details id="pair-advanced"><summary>QR code and other options</summary>
+          <div class="tools">
+            <button id="pair-copy">${icon('link')}Copy private link</button>
+            <button id="pair-copy-code">${icon('copy')}Copy code</button>
+            <button id="pair-send-code" hidden>${icon('share')}Share code</button>
+          </div>
+          <p class="small" id="pair-scan">Scan with the other device.</p>
+          <img id="pair-qr" alt="Private, single-use Bluefin invitation" draggable="true">
           <div class="tools">
             <a id="pair-save" download="bluefin-connect.png">${icon('save')}Save QR</a>
             <button id="pair-send-qr" hidden>Share QR</button>
@@ -381,7 +390,7 @@ export function installConnect(action, format) {
       </div>
       <p id="pair-progress" role="status"></p>
       <button id="pair-cancel" hidden>Cancel lookup</button>
-      <button id="pair-stop" hidden>Cancel invitation</button>
+      <button id="pair-stop" hidden>Revoke invitation</button>
       <button id="pair-clear" hidden>Clear expired request</button>
       <button id="pair-refresh" hidden>Check connection</button>
       <p id="pair-check-result" role="status"></p>
@@ -390,13 +399,14 @@ export function installConnect(action, format) {
         <h3>Library sharing</h3>
         <p class="small" id="pair-audience"></p>
         <details><summary>How sharing works</summary>
-          <p>Linking a device does not share a library. The owner chooses each recipient separately.</p>
+          <p>Choose a library to invite one viewer. A device-only code shares no library.</p>
           <p>Friends can invite read-only viewers to the same library. Those viewers can play compatible files directly. They cannot invite others or use requests, server conversion or storage.</p>
         </details>
       </div>
       <details id="pair-recovery" hidden>
         <summary>Profile recovery</summary>
         <p class="small">Save settings, progress and linked device identity. Keep the latest file private. Use it with the original passkey after losing this profile. To add another device, send an invitation instead.</p>
+        <p class="small">If you lose every copy of your original passkey, you may permanently lose access to this browser profile. The backup alone can’t unlock it.</p>
         <button id="pair-backup">Save encrypted backup</button>
         <button id="pair-persist" hidden>Protect against automatic cleanup</button>
         <p id="pair-backup-note" role="status" class="small"></p>
@@ -437,7 +447,8 @@ export function installConnect(action, format) {
     visible('receive',true)
     text('message','')
     resetPanel()
-    get('show').focus({preventScroll:true})
+    const share = get('viewer').querySelector('button.primary')
+    ;(share || get('show')).focus({preventScroll:true})
   })
   on('storage', () => send('storage'))
   dialog.addEventListener('bluefin-connect-panel', event => {
@@ -463,6 +474,7 @@ export function installConnect(action, format) {
   }
   get('expiry').onchange = () => {
     visible('custom',get('expiry').value === 'custom')
+    text('duration-label', get('expiry').selectedOptions[0].textContent)
     note()
   }
   // Ask for eviction protection only when the user chooses to link.
@@ -476,7 +488,12 @@ export function installConnect(action, format) {
     const seconds = get('expiry').value === 'custom'
       ? get('length').valueAsNumber * Number(get('unit').value)
       : Number(get('expiry').value)
-    send('show', seconds)
+    if (state?.viewer) {
+      const picker = get('folder')
+      if (!picker || picker.selectedIndex < 1 || !state.viewer.folders.length) return
+      if (!Number.isInteger(seconds) || seconds < 30 || seconds > 86400) return note('Choose 30 seconds to 24 hours.')
+      send('showViewer', JSON.stringify([state.viewer.id, picker.selectedIndex - 1, seconds]))
+    } else send('show', seconds)
   })
   on('install', () => window.dispatchEvent(new Event('bluefin-install')))
   on('stop', () => { finishReview(false); send('stop') })
@@ -519,12 +536,17 @@ export function installConnect(action, format) {
     event.preventDefault()
     submit()
   }, {passive:false})
-  on('accept', () => { retain(); send('claim') })
+  on('accept', () => {
+    if (get('ready').hidden || get('accept').hidden) return
+    retain()
+    send(state.received === 'account' ? 'acceptAccount' : 'claim')
+  })
   on('cancel', () => { finishReview(false); send('cancelLookup') })
   on('reset', () => { clearEntry(); note(); send('reset') })
   on('copy-code', () => copy(get('code')))
   on('long-copy', () => copy(get('long')))
   on('copy', () => {
+    if (!expires || Date.now() >= expires) return
     if (!navigator.clipboard?.writeText) get('advanced').open = true
     copy(get('link'))
   })
@@ -604,7 +626,7 @@ export function installConnect(action, format) {
   })
   on('backup', async () => {
     get('backup').disabled = true
-    text('backup-note','Preparing encrypted backup…')
+    text('backup-note','Verify with your original passkey to save this backup.')
     const generation = sequence
     try {
       const blob = await globalThis.bluefinSaveProfile()
@@ -616,27 +638,41 @@ export function installConnect(action, format) {
       setTimeout(() => URL.revokeObjectURL(anchor.href), 60000)
       text('backup-note','Keep this .bf profile private. It contains links and settings. Back up media separately.')
     } catch {
-      text('backup-note','Couldn’t save a backup. Finish any connection changes and check browser storage, then retry.')
+      text('backup-note','Couldn’t save a backup. Verify with the original passkey, finish any connection changes and check browser storage.')
     } finally { get('backup').disabled = false }
   })
   for (const action of ['system','send-qr','send-code']) on(action, async () => {
     try {
       const url = get('link').value
-      if (!url || get('share').hidden) return
+      if (!url || get('share').hidden || !state?.issuing || Date.now() >= expires) return
+      if (action === 'system' && typeof navigator.share !== 'function') {
+        get('copy').click()
+        return
+      }
       const payload = action === 'send-qr' ? {files:[qrFile]} : action === 'send-code' ?
         {text:get('code').value} : {url}
       await navigator.share({title:'Bluefin Connect', ...payload})
-    } catch (e) { if (e.name !== 'AbortError') note('Use Save QR or Copy link instead.') }
+    } catch (e) {
+      if (e.name !== 'AbortError' && state?.issuing) {
+        get('advanced').open = true
+        note('Sharing is unavailable. Choose Copy private link.')
+      }
+    }
   })
   window.addEventListener('pagehide', closeConnect)
   window.addEventListener('bluefin-lock', closeConnect)
 }
 
+let expires = 0
 export function showInvitation(locator, link, side, pixels, deadline, manual) {
   const version = ++sequence
   get('code').value = groupedCode(locator)
+  get('code').toggleAttribute('data-numeric', /^[0-9]{3}$/.test(locator))
   get('link').value = link
-  visible('system', typeof navigator.share === 'function')
+  expires = deadline
+  get('system').innerHTML = typeof navigator.share === 'function' ?
+    icon('share')+'Share link' : icon('copy')+'Copy link'
+  visible('system',true)
   visible('copy-code', !!locator)
   visible('send-code', !!locator && typeof navigator.share === 'function')
   visible('send-qr',false)
@@ -676,6 +712,7 @@ export function showInvitation(locator, link, side, pixels, deadline, manual) {
 
 export function clearInvitation() {
   if (!dialog) return
+  expires = 0
   inspectingLinks = false
   visible('inspect',false)
   sequence++
@@ -751,15 +788,16 @@ function receiveOnly() {
   return profile?.restricted || profile?.temporary
 }
 
+function element(tag, value) {
+  const node = document.createElement(tag)
+  node.textContent = value
+  return node
+}
+
 function deviceRow(device, share, statusOnly = false) {
   const row = document.createElement('article')
   row.className = 'peer'
   const actions = document.createElement('div')
-  const element = (tag, value) => {
-    const node = document.createElement(tag)
-    node.textContent = value
-    return node
-  }
   const button = (title, click) => {
     const b = element('button', title)
     b.onclick = click
@@ -860,8 +898,58 @@ export function updateConnect(raw) {
   renderConnect(JSON.parse(raw))
 }
 
+// Only indices and display labels cross this picker. The Rust owner keeps
+// the original route, account generation, collection IDs and authorization.
+function renderViewer(next) {
+  const box = get('viewer')
+  const routes = receiveOnly() ? [] : next.shareable || []
+  const choice = next.viewer
+  const create = get('show')
+  create.disabled = !!choice
+  text('purpose',routes.length ? 'Share with another person' : 'Link a device')
+  create.classList.toggle('device-only', !!routes.length && !choice)
+  text('create', choice ? 'Create library link' : routes.length ? 'Link device only' : 'Create a code')
+  box.replaceChildren()
+  box.hidden = !routes.length
+  if (box.hidden) return
+  if (!choice) {
+    for (const index of routes) {
+      const btn = element('button', routes.length === 1 ? 'Share library' : 'Share from ' + next.libraries[index])
+      btn.className = 'primary'
+      btn.onclick = () => {
+        send('viewer', index)
+        note()
+      }
+      box.append(btn)
+    }
+    return
+  }
+  const cancel = element('button','Cancel')
+  cancel.onclick = () => send('viewer', null)
+  if (choice.loading || choice.error) {
+    const status = element('p',choice.error || 'Finding libraries…')
+    status.setAttribute('role','status')
+    box.append(status,cancel)
+    return
+  }
+  const picker = document.createElement('select')
+  picker.id = 'pair-folder'
+  picker.add(new Option('Choose a library',''))
+  choice.folders.forEach((name,index) => picker.add(new Option(name,String(index))))
+  // A single authorized collection needs no extra picker interaction.
+  // Never guess among multiple libraries or grant a friend role here.
+  if (choice.folders.length === 1) picker.selectedIndex = 1
+  create.disabled = picker.selectedIndex < 1
+  picker.onchange = () => { create.disabled = picker.selectedIndex < 1 }
+  const label = element('label',next.libraries[choice.library] || 'Library')
+  label.htmlFor = picker.id
+  box.append(label,picker,element('p','One person can watch or listen after host approval. No Remote, storage, requests, server conversion or resharing.'),cancel)
+}
+
 function renderConnect(next) {
   const opening = !dialog.open
+  const view = s => JSON.stringify([s?.viewer,s?.shareable,s?.libraries])
+  if (opening || view(next) !== view(state)) renderViewer(next)
   const hasQR = !!get('link').value && next.issuing
   // Checking saved links must not cancel an invitation or expose its private
   // contents alongside the device list. The host keeps listening in both views.
@@ -900,7 +988,7 @@ function renderConnect(next) {
     'Library access approved. The recipient can open their library in Connect.' :
     latest?.outgoing.length ? 'See sharing status below. Keep both screens open until approval finishes.' :
     missing ? incoming ? 'Waiting for library approval. Keep Bluefin open on both screens.' :
-    'No library shared yet. Ask the sender to choose Share next to this device in Connect. You don’t need another code.' :
+    'Waiting for library access. If you received a library link, the host can approve it now.' :
     canShare ? 'Device linked. Choose Share below, then confirm the library and access level.' :
     'Review your library access below.'
   text('linked-info', instructions)
@@ -942,9 +1030,21 @@ function renderConnect(next) {
   visible('receive', idle && !next.received && !success)
   get('submit').disabled = !codeField().value.trim()
   visible('ready', idle && next.received)
-  if (next.received) text('review','Invitation ready. Connect only if you trust the sender.')
+  if (next.received) {
+    note()
+    const account = next.received === 'account'
+    const device = next.received === 'device'
+    visible('accept',account || device)
+    text('accept',account ? 'Enroll this browser' : 'Link device')
+    text('review',account ? 'Library account invitation. Enroll only if you trust the sender.' :
+      device ? 'Link only to a device you trust. This does not share your libraries or desktop.' :
+      'This account invitation requires a saved passkey profile. Ask for a device link instead.')
+  }
   visible('share',hasQR && !inspectingLinks)
-  visible('short',!!get('code').value && !next.inactive)
+  const numeric = !!get('code').value && !next.inactive
+  visible('short',numeric)
+  visible('manual-note',numeric)
+  visible('copy-code',numeric)
   visible('send-code',typeof navigator.share === 'function' && !!get('code').value && !next.inactive)
   visible('stop',!inspectingLinks && (hasQR || next.preparing))
   visible('cancel',next.lookup)
@@ -974,7 +1074,7 @@ function renderConnect(next) {
     next.retrying ? 'Reconnecting to your library…' : ''
   const invitationStatus = inspectingLinks ? 'Your invitation is still open. Finish linking before changing access.' :
     next.inactive ? 'Short code unavailable. Use the QR or link.' :
-    'Invitation open. Choose what to share after the device links.'
+    'Invitation open. Send the link privately.'
   const message = hasQR && !next.error && !next.message?.startsWith('Confirm request ') ? invitationStatus :
     saved && !next.error ? (fallback || 'Library access saved') : next.message || fallback
   text('message',success && !message ? 'Device linked.' : showRoute ? route : message)
@@ -997,13 +1097,15 @@ function renderConnect(next) {
   if (changedStep && !review) resetPanel()
   if (opening) {
     get('expiry').value='1800'
+    text('duration-label','30 minutes')
+    get('duration').open = get('other').open = false
     visible('custom', false)
     dialog.showModal()
     fitPanel()
     window.visualViewport?.addEventListener('resize', resizePanel)
     window.visualViewport?.addEventListener('scroll', fitPanel)
     resetPanel()
-    if (idle) get(next.received ? 'accept' : 'title').focus({preventScroll:true})
+    if (idle) get(next.received && !get('accept').hidden ? 'accept' : 'title').focus({preventScroll:true})
     if (manageOnOpen && !next.received) send('storage')
     else manageOnOpen = false
   }

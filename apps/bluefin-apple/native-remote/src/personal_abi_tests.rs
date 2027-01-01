@@ -3,7 +3,10 @@
 use super::*;
 use mesh_connect::{
     account::{
-        authority::{Action, Request, ledger::Checkpoint},
+        authority::{
+            Action, PublicKey, Request,
+            ledger::{Checkpoint, History},
+        },
         vault::VaultKey,
     },
     resource_grant::{Grant, Liveness, Scope, Subject},
@@ -1121,8 +1124,19 @@ fn personal_c_abi_layout_and_consumed_bad_confirmation_are_explicit() {
 
 #[test]
 fn legitimate_browser_membership_never_becomes_native_personal_custody() {
+    assert_restricted_member_denied(Role::Browser);
+}
+
+#[test]
+fn player_and_server_members_cannot_obtain_personal_remote_input() {
+    for role in [Role::Player, Role::Server] {
+        assert_restricted_member_denied(role);
+    }
+}
+
+fn assert_restricted_member_denied(role: Role) {
     let root = std::env::temp_dir().join(format!(
-        "bf-browser-not-personal-{}-{}",
+        "bf-restricted-remote-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1140,28 +1154,55 @@ fn legitimate_browser_membership_never_becomes_native_personal_custody() {
     let wrapping = VaultKey::generate().unwrap();
     let wrapping = Zeroizing::new(*wrapping.for_storage());
     let (mut authority, _) = Ledger::create(
-        &root.0.join("issuer"),
+        &root.0.join("membership.redb"),
         VaultKey::from_bytes(wrapping.clone()).unwrap(),
         &host,
     )
     .unwrap();
-    let request = Request::prepare(
-        authority.checkpoint().head,
-        &member,
-        &install,
-        Role::Browser,
+    let prior = authority.checkpoint();
+    let request = Request::prepare(prior.head, &member, &install, role).unwrap();
+    let device = request.device_id();
+    let paired = PublicKey::of(&install).unwrap().id();
+    let change = if role == Role::Browser {
+        assert!(authority.approve_browser(request.clone(), device).is_err());
+        authority.approve_browser(request, paired).unwrap()
+    } else {
+        assert!(authority.approve_browser(request.clone(), paired).is_err());
+        authority
+            .approve(Action::Enroll(Box::new(request)))
+            .unwrap()
+    };
+    let tip = authority.successor(&change).unwrap();
+    assert!(authority.checkpoint() == prior);
+    assert!(authority.commit(&change).unwrap() == tip);
+
+    // Replay the public delivery against both pins before testing Apple custody.
+    let public = serde_json::to_vec(&authority.history(tip.sequence).unwrap()).unwrap();
+    let received: History = serde_json::from_slice(&public).unwrap();
+    let mut conflict = prior;
+    conflict.head[0] ^= 1;
+    assert!(received.verify_extension(conflict, tip).is_err());
+    let account = received.verify_extension(prior, tip).unwrap();
+    assert!(account.active_role(&device) == Some(role));
+    assert!(account.active_installation(&device) == Some(install.public_key().as_slice()));
+
+    // Even a current signed enrollment cannot make this installation a
+    // personal viewer. Check the host's decision before any policy is issued.
+    drop(authority);
+    let issuer = custody::Custody::reopen(
+        &root.0.join("membership.redb"),
+        VaultKey::from_bytes(wrapping.clone()).unwrap(),
+        host,
+        tip,
     )
     .unwrap();
-    let change = authority
-        .approve(Action::Enroll(Box::new(request)))
-        .unwrap();
-    let tip = authority.commit(&change).unwrap();
-    let changes: Vec<_> = (1..=tip.sequence)
-        .map(|i| authority.change(i).unwrap())
-        .collect();
-    let public =
-        serde_json::to_vec(&serde_json::json!({"root":authority.public_root(),"changes":changes}))
-            .unwrap();
+    let viewer = Peer {
+        endpoint_id: install.listener_endpoint_id().unwrap(),
+        certificate_sha256: install.certificate_sha256(),
+    };
+    for rights in [Permissions::default(), Permissions::new(1).unwrap()] {
+        assert!(issuer.share_policy(viewer, rights, 60_000).is_err());
+    }
     assert!(
         custody::Custody::enroll(
             &path,

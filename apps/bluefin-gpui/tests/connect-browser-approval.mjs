@@ -70,6 +70,7 @@ try {
       label:/^Bluefin [a-f0-9]{8} · [a-f0-9]{12}$/.test(state.browserLabel),
       distinct:!!request && !!second.browserRequest && request!==second.browserRequest,
       missing:!missing.browserRequest && await denied({id:missing.id,request},'Pair this browser'),
+      unselected:await denied({id:first.id},'Invalid device operation'),
       mismatch:await denied({id:first.id,request:second.browserRequest},'linked device changed'),
       policy:await denied({id:first.id,request},'approved relay route'),
       noGrant:(await send('status')).peers.length===3 && JSON.parse(await storage.loadDeviceLinkVault()).revision===1,

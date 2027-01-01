@@ -32,7 +32,13 @@ private fun deviceLinkArray(hex: String): JSONArray {
 /** A pinned peer identity, never a library account, URL, token or media grant. */
 internal data class DeviceLinkPeer(val endpointId: String, val certificateSha256: String) {
     init { require(deviceLinkHex(endpointId) && deviceLinkHex(certificateSha256)) }
-    val label get() = "Bluefin device " + endpointId.take(8)
+    // Display only. Grants and removals use the complete pinned peer.
+    val label: String by lazy {
+        val identity = (endpointId + certificateSha256).chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val alias = java.security.MessageDigest.getInstance("SHA-256").digest(identity)
+            .take(6).joinToString("") { "%02x".format(it) }
+        "Bluefin device $alias"
+    }
     fun json() = JSONObject().put("endpoint_id", deviceLinkArray(endpointId))
         .put("certificate_sha256", deviceLinkArray(certificateSha256))
     companion object {

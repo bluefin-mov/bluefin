@@ -221,5 +221,13 @@ async fn client_endpoint_identity_survives_recreation() {
     );
 }
 
+#[cfg(any(feature = "native-account", feature = "mesh-protocols"))]
+#[path = "native/hybrid_proofs.rs"]
+mod hybrid_proofs;
+
 #[path = "native/relay_recovery.rs"]
 mod relay_recovery;
+
+#[cfg(all(feature = "native-account", feature = "update-host"))]
+#[path = "native/account_lifecycle.rs"]
+mod account_lifecycle;

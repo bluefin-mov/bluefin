@@ -79,6 +79,10 @@ wasm-bindgen = { version = "0.2", optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }
 getrandom = { workspace = true, default-features = true, features = ["sys_rng", "wasm_js"], optional = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Read Iroh's negotiated group from the public rustls handshake data in probes.
+noq-proto = { version = "=1.7.0", default-features = false, features = ["rustls"] }
+
 [dev-dependencies]
 tokio = { workspace = true, default-features = true, features = ["macros", "rt-multi-thread"] }
 

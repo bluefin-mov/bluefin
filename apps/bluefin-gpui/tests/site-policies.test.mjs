@@ -26,3 +26,10 @@ test('storage disclosures cover linked downloads and recovery with a passkey', (
     assert.doesNotMatch(document, /stay on the original device/)
   }
 })
+
+test('profile recovery explains permanent loss before offering the backup', () => {
+  const recovery = read('connect.js').match(/<details id="pair-recovery"[^>]*>([\s\S]*?)<\/details>/)[1]
+  const backup = recovery.indexOf('<button id="pair-backup">')
+  assert(backup > 0)
+  assert.match(recovery.slice(0, backup), /original passkey[^.]*permanently lose access to this browser profile/)
+})

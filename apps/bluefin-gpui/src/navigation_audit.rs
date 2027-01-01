@@ -353,8 +353,10 @@ fn settings_subpages_edit_cancel_and_public_source_rows() {
     a.more(Shelf::Settings);
     a.press("enter");
     a.read(|ui| assert_eq!(ui.settings.title(), "bluefin Connect"));
-    // The first action displays a QR. Move to manual entry instead.
-    a.press("down");
+    // Skip both recipient choices and the invitation action to enter a received code.
+    for _ in 0..3 {
+        a.press("down");
+    }
     a.press("enter");
     a.read(|ui| assert!(ui.searching && ui.settings.entering_code() && ui.settings.secret()));
     a.press("escape");

@@ -223,7 +223,8 @@ async fn serve(endpoint: PqcEndpoint, group: Weak<Group>) {
                             if retirement.as_mut().poll(cx).is_ready() {
                                 return Poll::Ready(Err(Error::Closed));
                             }
-                            if deadline.as_mut().poll(cx).is_ready() {
+                            // A pending frame can be polled again after host suspend.
+                            if authority.retired() || deadline.as_mut().poll(cx).is_ready() {
                                 return Poll::Ready(Err(Error::Expired));
                             }
                             reads.as_mut().poll(cx)

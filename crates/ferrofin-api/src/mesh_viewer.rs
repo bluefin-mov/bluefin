@@ -222,6 +222,34 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    impl Viewer {
+        // Compare the sponsor and guest from the same live handoff.
+        pub(crate) fn assert_guest_routes(self, friend: Self) {
+            let item = Uuid::new_v4();
+            for (method, path) in [
+                (Method::POST, "/Bluefin/Discovery/Requests"),
+                (Method::GET, "/Bluefin/Discovery/Requests/movie/1"),
+                (Method::GET, "/Bluefin/Discovery/Requests/tv/1"),
+            ] {
+                let uri = path.parse().unwrap();
+                assert!(friend.personal(&method, &uri));
+                assert!(!self.personal(&method, &uri), "{method} {uri}");
+            }
+            for (method, path) in [
+                (Method::POST, format!("/Items/{item}/PlaybackInfo")),
+                (Method::GET, format!("/Videos/{item}/master.m3u8")),
+                (Method::GET, format!("/Videos/{item}/main.m3u8")),
+                (Method::GET, format!("/Videos/{item}/hls1/main/1.ts")),
+                (Method::GET, format!("/Audio/{item}/stream.mp3")),
+            ] {
+                let uri = path.parse().unwrap();
+                assert!(friend.transcode(&method, &uri));
+                assert!(!self.transcode(&method, &uri), "{method} {uri}");
+                assert!(!self.personal(&method, &uri), "{method} {uri}");
+            }
+        }
+    }
+
     #[test]
     fn mesh_viewer_checks_explicit_references_even_for_signed_playback() {
         let first = Uuid::new_v4();

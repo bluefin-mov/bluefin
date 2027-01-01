@@ -484,3 +484,138 @@ fn c_bootstrap_export_then_load_commit_uses_exact_protected_checkpoint() {
         );
     }
 }
+
+#[test]
+fn bootstrap_enroll_review_and_recover_without_platform_passkeys() -> Result<()> {
+    use mesh_connect::account::authority::{Action, Recovery, Request, ledger::History};
+    use personal_custody::Custody;
+    use personal_review::NativeApproval;
+
+    // The fixture supplies independent local custody and explicit user choices.
+    // Exercise the same native Remote review before and after replacing all devices.
+    fn enroll_and_review(
+        mut ledger: Ledger,
+        path: &std::path::Path,
+        wrapping: VaultKey,
+        host: DeviceIdentity,
+        retired_viewer: Option<Peer>,
+    ) -> Result<(Checkpoint, History, Peer)> {
+        let dir = work();
+        let viewer_db = dir.0.join("membership.redb");
+        let member = DeviceIdentity::generate()?;
+        let viewer = DeviceIdentity::generate()?;
+        let viewer_key = VaultKey::generate()?;
+        let request = Request::prepare(ledger.checkpoint().head, &member, &viewer, Role::Personal)?;
+        let change = ledger.approve(Action::Enroll(Box::new(request)))?;
+        let current = ledger.commit(&change)?;
+        let history = ledger.history(current.sequence)?;
+        Custody::enroll(
+            &viewer_db,
+            VaultKey::from_bytes(Zeroizing::new(*viewer_key.for_storage()))?,
+            &viewer,
+            member,
+            current,
+            &serde_json::to_vec(&history).unwrap(),
+        )?;
+        drop(ledger);
+
+        let (host_pin, viewer_pin) = (peer(&host), peer(&viewer));
+        let sender = Custody::reopen(path, wrapping, host, current)?;
+        let receiver = Custody::reopen(&viewer_db, viewer_key, viewer, current)?;
+        let rights = Permissions::default();
+        assert_eq!(rights.bits(), 0);
+        if let Some(retired) = retired_viewer {
+            assert!(sender.share_policy(retired, rights, 60_000).is_err());
+        }
+        let share = sender.share_policy(viewer_pin, rights, 60_000)?;
+        let view = receiver.view_policy(host_pin, share.receipt()?)?;
+        for (local, policy, remote, role) in [
+            (&sender, &share, viewer_pin, ScreenRole::Share),
+            (&receiver, &view, host_pin, ScreenRole::View),
+        ] {
+            let input = Permissions::new(1).unwrap();
+            assert!(local.prepare(policy, remote, role, input).is_err());
+            let review = local.prepare(policy, remote, role, rights)?;
+            let details = review.details()?;
+            assert!(details.current == current && details.peer == remote);
+            let approval = review.confirm(details)?;
+            NativeApproval::validate(approval.claim()?, remote, role, rights)?;
+            assert!(approval.claim().is_err());
+        }
+        Ok((current, history, viewer_pin))
+    }
+
+    let original = work();
+    let db = original.0.join("membership.redb");
+    let host = DeviceIdentity::generate()?;
+    // As in OwnerSlot, defer publication until the exported kit reopens setup.
+    let path = original.0.join("pending-bootstrap.sealed");
+    let mut protected = None;
+    let start = Bootstrap::create(
+        &path,
+        &key(),
+        host.clone(),
+        |details, archive, credential| {
+            protected = Some((
+                details,
+                archive.to_vec(),
+                Zeroizing::new(credential.to_owned()),
+            ));
+            Err(Error::CredentialStore)
+        },
+    );
+    assert!(matches!(start, Err(Error::CredentialStore)));
+    assert!(!db.try_exists().unwrap());
+    let (first, archive, mut credential) = protected.unwrap();
+    let pending = Bootstrap::reopen(
+        &path,
+        &key(),
+        host.clone(),
+        first.current,
+        &archive,
+        &credential,
+    )?;
+    let kit = Recovery {
+        archive,
+        credential: std::mem::take(&mut *credential).into(),
+    };
+    let staged = std::cell::Cell::new(None);
+    let initial = pending.commit(
+        &db,
+        key(),
+        |target, bytes| {
+            assert!(target == first.current);
+            serde_json::from_slice::<History>(bytes)
+                .unwrap()
+                .verify(target)?;
+            staged.set(Some(target));
+            Ok(())
+        },
+        |target| {
+            assert!(staged.get() == Some(target));
+            Ok(())
+        },
+    )?;
+    drop(pending);
+    let owner = Ledger::open(&db, key(), initial, &host)?;
+    let (trusted, history, old_viewer) = enroll_and_review(owner, &db, key(), host, None)?;
+    drop(original);
+
+    let replacement = work();
+    let db = replacement.0.join("membership.redb");
+    let fresh = DeviceIdentity::generate()?;
+    let wrapping = VaultKey::generate()?;
+    let recovered = Ledger::restore(
+        &db,
+        VaultKey::from_bytes(Zeroizing::new(*wrapping.for_storage()))?,
+        &fresh,
+        trusted,
+        history,
+        &kit,
+    )?;
+    assert!(recovered.checkpoint().account == initial.account);
+    assert!(recovered.account().active_role(&first.member).is_none());
+    let (latest, _, _) = enroll_and_review(recovered, &db, wrapping, fresh, Some(old_viewer))?;
+    assert_eq!(latest.sequence, trusted.sequence + 2);
+    Ok(())
+}

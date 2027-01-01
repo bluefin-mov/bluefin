@@ -68,9 +68,9 @@ impl Owner {
         ledger: Arc<Ledger>,
         policy: tokio::sync::watch::Receiver<Policy>,
     ) -> Result<Self> {
-        let member = ledger.device_id()?;
-        if !matches!(ledger.account().active_role(&member), Some(Role::Personal | Role::Administrator))
-            || ledger.account().active_installation(&member) != Some(device.public_key().as_slice())
+        if !ledger
+            .account()
+            .personal_installation(ledger.device_id()?, &device)
             || ledger.checkpoint() != policy.borrow().current
             || !matches!(policy.has_changed(), Ok(false))
         {

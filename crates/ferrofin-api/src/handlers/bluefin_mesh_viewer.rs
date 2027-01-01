@@ -335,14 +335,16 @@ impl Service {
             .map_err(storage)?;
         self.live_tx(&mut tx).await?;
         let account = guid_to_db(library);
+        // A retained sponsor alias has no private profile until isolation commits.
         let rows = sqlx::query(
-            "SELECT s.Id,json_extract(h.value,'$.peer.endpoint_id') AS endpoint,s.ValidFrom AS Created,v.VerifiedAt,v.VerifiedKey,v.ViewerId
+            "SELECT json_extract(h.value,'$.peer.endpoint_id') AS endpoint,s.ValidFrom AS Created,v.VerifiedAt,v.VerifiedKey
              FROM BluefinCurrentSessions s JOIN BluefinSessionViewers v ON v.SessionId=s.Id
+             JOIN BluefinScopedViewers x ON x.SessionId=s.Id AND x.ViewerId=v.ViewerId AND x.FolderId=s.FolderId
              JOIN BluefinDeviceAccess a ON a.SessionId=s.Id AND a.State='consumed'
              JOIN BluefinDeviceLinkState d ON d.Id=1 JOIN json_each(d.Peers,'$.library_handoffs') h
                 ON json_extract(h.value,'$.notice.registrationId')=lower(hex(a.Id))
              WHERE s.Shared=1 AND s.ValidUntil>?1 AND s.UserId=?2 AND a.ParentSessionId IS NULL
-               AND v.VerifiedKey IS NOT NULL AND v.VerifiedAt>?3 AND v.ViewerId IS NOT NULL
+               AND v.VerifiedKey IS NOT NULL AND v.VerifiedAt>?3
                AND json_extract(h.value,'$.introducedBy') IS NULL
                AND json_extract(h.value,'$.approved')=1 AND json_extract(h.value,'$.withdrawn')=0
                AND json_extract(h.value,'$.removed')=0 AND coalesce(json_extract(d.Peers,'$.mesh_paused'),0)=0
@@ -362,12 +364,11 @@ impl Service {
                 .chain_update(library.as_bytes())
                 .chain_update(&key)
                 .finalize()[..6]);
-            let current: String = r.get("ViewerId");
             let endpoint: [u8; 32] =
                 serde_json::from_str(&r.get::<String, _>("endpoint")).map_err(storage)?;
             profiles.push(
                 json!({"endpoint":endpoint,"account":alias,"created":r.get::<i64,_>("Created"),
-                "verified":r.get::<i64,_>("VerifiedAt"),"owner":current==account}),
+                "verified":r.get::<i64,_>("VerifiedAt"),"owner":false}),
             );
         }
         tx.commit().await.map_err(storage)?;

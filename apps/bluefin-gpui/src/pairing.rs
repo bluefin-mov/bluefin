@@ -134,7 +134,7 @@ impl Pairing {
                 }
                 if matches!(
                     self.after_status,
-                    Some(Action::Show(_) | Action::ShowDeviceOnly(_))
+                    Some(Action::Show(_) | Action::ShowDeviceOnly(_) | Action::ShowViewer(..))
                 ) {
                     self.after_status = None;
                     return;
@@ -166,7 +166,7 @@ impl Pairing {
                 _ => self.browser_approval = None,
             }
             self.view.busy = !matches!(action, Action::Status);
-            self.preparing = matches!(action, Action::Show(_) | Action::ShowDeviceOnly(_));
+            self.preparing = matches!(action, Action::Show(_) | Action::ShowDeviceOnly(_) | Action::ShowViewer(..));
             let operation = connect::Devices::on_screen(
                 action,
                 super::host::persistent_connect(),
@@ -179,7 +179,7 @@ impl Pairing {
         {
             // A background refresh must never eat an explicit tap. Retain one
             // action only, never replaying duplicate approval presses.
-            self.preparing = matches!(action, Action::Show(_) | Action::ShowDeviceOnly(_));
+            self.preparing = matches!(action, Action::Show(_) | Action::ShowDeviceOnly(_) | Action::ShowViewer(..));
             self.after_status = Some(action);
         }
     }

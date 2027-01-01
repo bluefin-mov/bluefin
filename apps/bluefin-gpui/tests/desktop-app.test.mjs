@@ -115,3 +115,45 @@ test('retired ports cannot send, approve or close their replacement', () => {
     assert.deepEqual(calls,[['screen-start','one'],['screen-end','one'],['screen-start','two'],['screen-frame','two',[0]]])
   }
 })
+
+test('a display choice alone cannot forward keyboard or mouse input', () => {
+  for (const action of [[2,4,1], [3,0,1]]) {
+    const {bridge,channels,calls}=preload()
+    channels['screen-choice']('display')
+    const port=bridge.connect(id,{name:version})
+    port.onMessage.addListener(()=>assert.fail('late approval'))
+    channels['screen-reply']('other',true)
+    port.postMessage(action)
+    assert.deepEqual(calls,[['screen-start','display'],['screen-end','display']])
+    channels['screen-reply']('display',true)
+  }
+})
+
+test('only one affirmative input decision can activate a port', () => {
+  for (const replies of [[false], ['yes'], [true,true]]) {
+    const {bridge,channels,calls}=preload()
+    channels['screen-choice']('display')
+    const port=bridge.connect(id,{name:version})
+    let approved=0
+    port.onMessage.addListener(()=>approved++)
+    for (const reply of replies) channels['screen-reply']('display',reply)
+    port.postMessage([2,4,1])
+    assert.equal(approved,replies[0]===true ? 1 : 0)
+    assert.deepEqual(calls,[['screen-start','display'],['screen-end','display']])
+  }
+})
+
+test('approved input forwards keys and buttons but refuses unsupported frames', () => {
+  for (const bad of [[6], [7], [255], ['0'], [3,-1,1], [2,256,1], [5,1.5]]) {
+    const {bridge,channels,calls}=preload()
+    channels['screen-choice']('display')
+    const port=bridge.connect(id,{name:version})
+    channels['screen-reply']('display',true)
+    port.postMessage([2,4,1])
+    port.postMessage([3,0,1])
+    port.postMessage(bad)
+    port.postMessage([3,0,0])
+    assert.deepEqual(calls,[['screen-start','display'],['screen-frame','display',[2,4,1]],
+      ['screen-frame','display',[3,0,1]],['screen-end','display']])
+  }
+})

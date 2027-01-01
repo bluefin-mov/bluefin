@@ -91,6 +91,8 @@ impl Service {
         if !session_current(start, end, now()) {
             return Err(failed());
         }
-        Ok(())
+        // Custody can expire or a signed withdrawal can land while SQL is
+        // pending. Recheck the exact binding before releasing this record.
+        self.check_membership(peer, session, admitted.library_user, admitted.viewer)
     }
 }

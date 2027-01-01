@@ -31,6 +31,49 @@ fn independent_binary_fixture_and_all_text_entry_forms_agree() {
     }
 }
 
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+#[test]
+fn numeric_locator_requires_a_live_device_invitation_and_cannot_replace_it() {
+    use mesh_connect::native::device_link::{SERVICE, web_match};
+    use mesh_connect::{ConnectCode, launch::WebLaunchBase};
+
+    let (mut invite, _) = fixture();
+    invite.service = SERVICE.into();
+    invite.authority_id = invite.endpoint_id;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    invite.expires_at_unix_ms = u64::try_from(now.as_millis()).unwrap() + 60_000;
+    let locator = web_match::numeric_locator(&invite).unwrap();
+    assert_eq!(locator.len(), 3);
+    assert!(locator.bytes().all(|b| b.is_ascii_digit()));
+    let base = WebLaunchBase::parse("https://example.org/").unwrap();
+    let link = base.invitation_url(&invite).unwrap();
+    let restored = ConnectInvite::parse(&link).unwrap();
+    assert_eq!(web_match::numeric_locator(&restored).unwrap(), locator);
+
+    for n in 0..1000 {
+        let digits = format!("{n:03}");
+        assert!(ConnectCode::parse(&digits).is_err());
+        assert!(ConnectCode::parse(&format!("bluefin://connect/{digits}")).is_err());
+        let url = format!("https://example.org/#bluefin-connect={digits}");
+        assert!(ConnectCode::parse(&url).is_err());
+    }
+
+    let reject = |change: fn(&mut ConnectInvite)| {
+        let mut other = invite.clone();
+        change(&mut other);
+        other.validate().unwrap();
+        assert!(web_match::numeric_locator(&other).is_err());
+    };
+    reject(|i| i.intent = InviteIntent::Signup);
+    reject(|i| i.account_hint = Some([9; 32]));
+    reject(|i| i.authority_id[0] ^= 1);
+    reject(|i| i.service = "bluefin/connect/1".into());
+    reject(|i| i.relay_urls.clear());
+    reject(|i| i.expires_at_unix_ms = 1);
+}
+
 #[test]
 fn approved_device_capsule_and_enroll_cannot_enter_the_passkey_begin_path() {
     let (mut invite, _) = fixture();

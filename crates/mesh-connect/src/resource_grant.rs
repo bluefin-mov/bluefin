@@ -150,8 +150,106 @@ operations! {
     AppControl = 21 => Remote,
 }
 
+// A new operation must choose its audience explicitly. Private files have
+// no shareable classification yet, so only the exact owner may read them.
+enum Audience {
+    Owner,
+    SameAccount,
+    Pairwise,
+}
+
+impl Scope {
+    fn audience(self) -> Audience {
+        match self {
+            Self::AccountOwner | Self::PrivateFileRead => Audience::Owner,
+            Self::AccountAdmin
+            | Self::DeviceEnroll
+            | Self::DeviceRevoke
+            | Self::RemoteView
+            | Self::RemoteInput
+            | Self::RemoteClipboard
+            | Self::RemoteFileRead
+            | Self::RemoteFileTransfer
+            | Self::RemoteAdmin
+            | Self::RemoteAudio
+            | Self::AppPreview
+            | Self::AppControl => Audience::SameAccount,
+            Self::CatalogRead
+            | Self::MediaRead
+            | Self::MediaDownload
+            | Self::MediaModify
+            | Self::LibraryShare
+            | Self::NetworkConnect
+            | Self::StorageCapacity => Audience::Pairwise,
+        }
+    }
+}
+
 /// Non-serializable, single-operation evidence, scoped to a live owner read.
 /// The owner must retain the revocation fence until the effect completes.
+///
+/// Each library operation needs its own permit, even for the same resource.
+///
+/// ```
+/// use mesh_connect::resource_grant::{
+///     CatalogRead, Grant, LibraryShare, Liveness, MediaDownload, MediaModify, MediaRead,
+///     Operation, Permit, Scope, Subject,
+/// };
+///
+/// fn check<O: Operation>(scope: Scope) {
+///     let owner = Subject { account: [1; 32], endpoint: [2; 32] };
+///     let peer = Subject { account: [3; 32], endpoint: [4; 32] };
+///     let resource = [5; 32];
+///     let grant = Grant {
+///         id: [6; 32], issuer: owner, subject: peer, resource, scope,
+///         generation: 1, not_before_ms: 10, expires_ms: 20,
+///     };
+///     let live = Liveness::Active { generation: 1 };
+///     let permit: Permit<'_, O> = grant.permit(owner, peer, resource, 10, live).unwrap();
+///     assert_eq!(permit.resource(), resource);
+///     assert!(grant.permit::<O>(owner, peer, [7; 32], 10, live).is_none());
+/// }
+/// check::<CatalogRead>(Scope::CatalogRead);
+/// check::<MediaRead>(Scope::MediaRead);
+/// check::<MediaDownload>(Scope::MediaDownload);
+/// check::<MediaModify>(Scope::MediaModify);
+/// check::<LibraryShare>(Scope::LibraryShare);
+/// ```
+///
+/// A resource ID cannot stand in for the permit that names it.
+///
+/// ```compile_fail,E0308
+/// use mesh_connect::resource_grant::{MediaRead, Permit};
+/// fn play(_: Permit<'_, MediaRead>) {}
+/// fn replay(read: Permit<'_, MediaRead>) { play(read.resource()); }
+/// ```
+///
+/// Browsing does not authorize playback, and playback does not authorize
+/// downloading, modifying or sharing.
+///
+/// ```compile_fail,E0308
+/// use mesh_connect::resource_grant::{CatalogRead, MediaRead, Permit};
+/// fn play(_: Permit<'_, MediaRead>) {}
+/// fn browse_only(catalog: Permit<'_, CatalogRead>) { play(catalog); }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use mesh_connect::resource_grant::{MediaDownload, MediaRead, Permit};
+/// fn download(_: Permit<'_, MediaDownload>) {}
+/// fn play_only(read: Permit<'_, MediaRead>) { download(read); }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use mesh_connect::resource_grant::{MediaModify, MediaRead, Permit};
+/// fn modify(_: Permit<'_, MediaModify>) {}
+/// fn play_only(read: Permit<'_, MediaRead>) { modify(read); }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use mesh_connect::resource_grant::{LibraryShare, MediaRead, Permit};
+/// fn share(_: Permit<'_, LibraryShare>) {}
+/// fn play_only(read: Permit<'_, MediaRead>) { share(read); }
+/// ```
 ///
 /// ```compile_fail,E0308
 /// use mesh_connect::resource_grant::{Permit, MediaRead, RemoteView};
@@ -228,14 +326,14 @@ pub fn authorize(
         return false;
     };
     let valid_subject = |s: Subject| s.account != [0; 32] && s.endpoint != [0; 32];
+    let audience = scope.audience();
     valid_subject(owner)
         && valid_subject(peer)
         && g.id != [0; 32]
         && resource != [0; 32]
         // Linking a library is never a route to another person's devices.
-        && (!matches!(scope.service(), Service::Account | Service::Device | Service::Remote)
-            || peer.account == owner.account)
-        && (scope != Scope::AccountOwner || peer == owner)
+        && (matches!(audience, Audience::Pairwise) || peer.account == owner.account)
+        && (!matches!(audience, Audience::Owner) || peer == owner)
         && (scope != Scope::DeviceEnroll || peer.endpoint != owner.endpoint)
         && g.issuer == owner
         && g.subject == peer

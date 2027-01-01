@@ -503,12 +503,11 @@ impl HostReview {
         require(current.sequence <= MAX_CHANGES)?;
         let mut budget = 0usize;
         for i in 1..=current.sequence {
-            let change = ledger.change(i)?;
-            budget = budget
-                .checked_add(crate::protocol::encode(&change)?.len())
-                .ok_or(Error::TooLarge)?;
+            // Charge the exact frame we send, encoding each signed change once.
+            let frame = crate::protocol::encode(&ledger.change(i)?)?;
+            budget = budget.checked_add(frame.len()).ok_or(Error::TooLarge)?;
             require(budget <= MAX_HISTORY)?;
-            channel.send(&change).await?;
+            channel.send_frame(&frame).await?;
         }
         let request: Request = channel.receive().await?;
         let already = ledger.account().validate_personal_join(

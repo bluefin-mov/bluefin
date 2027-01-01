@@ -120,6 +120,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opens_v1_hkdf_sha384_aes256gcm_fixture() {
+        // Node crypto.hkdfSync + createCipheriv, with a synthetic key, salt and IV.
+        // Freeze the v1 context and byte order independently of seal().
+        let key = VaultKey::from_bytes(Zeroizing::new([1; 32])).unwrap();
+        let mut envelope = b"BFCV\x01".to_vec();
+        envelope.extend_from_slice(&[2; 32]);
+        envelope.extend_from_slice(&[3; 12]);
+        envelope.extend_from_slice(&[
+            92, 142, 226, 153, 76, 177, 77, 138, 225, 202, 68, 48, 222, 192, 92, 155, 225, 243,
+            245, 236, 58, 35, 65,
+        ]);
+        let record = Record::Account(0x0102_0304_0506_0708);
+        assert_eq!(&**key.open(record, &envelope).unwrap(), b"fixture");
+    }
+
+    #[test]
     fn envelope_authenticates_every_byte_the_store_and_revision() {
         let key = VaultKey::generate().unwrap();
         let plain = b"disposable fixture";

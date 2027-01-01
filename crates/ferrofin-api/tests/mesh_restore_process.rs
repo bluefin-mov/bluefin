@@ -765,8 +765,11 @@ async fn denied(endpoint: &PqcEndpoint, address: &ServerAddress, session: &str) 
 }
 
 async fn revoke(endpoint: &PqcEndpoint, address: &ServerAddress, session: &str) -> Value {
-    let mut connection = endpoint.connect_server(address).await.unwrap();
-    let request_id = [71u8; 32];
+    let connection = endpoint.connect_server(address).await.unwrap();
+    revoke_on(connection, session, [71; 32]).await
+}
+
+async fn revoke_on(mut connection: PqcConnection, session: &str, request_id: [u8; 32]) -> Value {
     let request = json!({"version":1,"body":{
         "type":"revoke_session","session_id":session,
         "request_id":request_id,"binding":connection.binding()
@@ -775,6 +778,7 @@ async fn revoke(endpoint: &PqcEndpoint, address: &ServerAddress, session: &str) 
     let response: Value = connection.receive().await.unwrap();
     assert_eq!(response["body"]["type"], "session_revoked");
     assert_eq!(response["body"]["session_id"], session);
+    assert_eq!(response["body"]["request_id"], json!(request_id));
     connection.close().await;
     response
 }
@@ -1976,14 +1980,79 @@ async fn actual_binary_device_approval_enrolls_and_recovers_without_passkey_prof
         rpc(&second_endpoint, &address, &second_enroll).await,
         second_receipt
     );
+
+    // Vary only the tablet clock. Reject a five-minute lead, then accept a
+    // thirty-second lead without extending the server's 300-second window.
+    let tablet = DeviceIdentity::generate().unwrap();
+    let tablet_endpoint = PqcEndpoint::client(&tablet).await.unwrap();
+    let request_ahead = |ms: u64| {
+        let mut request = device_request(&tablet, "Actual receiver tablet");
+        request.issued_at_unix_ms += ms;
+        request.expires_at_unix_ms += ms;
+        request
+    };
+    expect_http(
+        &client,
+        &base,
+        "POST",
+        "/Bluefin/Accounts/Mesh/DeviceRequest/Preview",
+        admin,
+        json!({"code":request_ahead(300_000).to_code().unwrap()}),
+        400,
+    )
+    .await;
+
+    // Race the reviewed HTTP retry against withdrawal on a connected PQ
+    // channel. The two decisions must both persist in either commit order.
+    let tablet_request = request_ahead(30_000);
+    let path = "/Bluefin/Accounts/Mesh/Invite";
+    let body = json!({"intent":"device_approval","deviceRequest":tablet_request.to_code().unwrap(),
+        "lifetimeSeconds":300,"includeImages":false});
+    let prompt = expect_http(&client, &base, "POST", path, admin, body.clone(), 428).await;
+    approve_fixture(root, "POST", path, &body, "Issue an invitation", prompt).await;
+    let retiring = second_endpoint.connect_server(&address).await.unwrap();
+    let (approved, _) = tokio::time::timeout(DEADLINE, async {
+        tokio::join!(
+            expect_http(&client, &base, "POST", path, admin, body, 200),
+            revoke_on(retiring, second_session, [73; 32]),
+        )
+    })
+    .await
+    .expect("approval and withdrawal must both finish");
+    assert_review_consumed(root).await;
+    let invite = approval_invite(&approved, &tablet_request);
+    let tablet_enroll = device_enroll(&invite, 120, "Actual receiver tablet");
+    let tablet_receipt = rpc(&tablet_endpoint, &address, &tablet_enroll).await;
+    assert_eq!(tablet_receipt["body"]["type"], "finish_result");
+    let tablet_session = tablet_receipt["body"]["session"]["id"].as_str().unwrap();
+    assert_ne!(tablet_session, session);
+    assert_ne!(tablet_session, second_session);
+    for restart in [false, true] {
+        if restart {
+            restart_process(&context, &mut process).await;
+        }
+        assert_eq!(
+            me(&tablet_endpoint, &address, tablet_session).await["Id"],
+            user
+        );
+        assert_eq!(
+            rpc(&tablet_endpoint, &address, &tablet_enroll).await,
+            tablet_receipt
+        );
+        denied(&second_endpoint, &address, second_session).await;
+        assert_rejected(&rpc(&second_endpoint, &address, &second_enroll).await);
+        denied(&endpoint, &address, session).await;
+        assert_rejected(&rpc(&endpoint, &address, &enroll).await);
+    }
+    tablet_endpoint.close().await;
     endpoint.close().await;
     second_endpoint.close().await;
-    process.stop_after_lifetimes(&client, admin, 2).await;
+    process.stop_after_lifetimes(&client, admin, 3).await;
     eprintln!(
         "actual-binary approved-device Connect passed: no native passkey profile; authenticated \
-         request preview and explicit approval; wrong key and unbound bearer denied; two receivers; \
+         request preview and explicit approval; wrong key and unbound bearer denied; three receivers; \
          peer-to-peer approval; exact DeviceEnroll retry; endpoint replacement; real library/media; \
-         server restart; isolated idempotent revocation; zero OS/WebAuthn passkeys"
+         concurrent approval and withdrawal; revoked sessions refused after restart; zero OS/WebAuthn passkeys"
     );
 }
 

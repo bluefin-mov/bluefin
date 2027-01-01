@@ -33,6 +33,8 @@ pub(super) struct Browser {
     last: String,
     failed: bool,
     share: Option<Share>,
+    viewer: Option<Share>,
+    choice_id: u32,
 }
 
 struct Share {
@@ -252,6 +254,56 @@ impl Bluefin {
                 mesh::library_return::find();
                 pairing.action(connect::Action::Status);
             }
+            "viewer" if ready && host::accepts_account_invitation() => {
+                let panel = &mut self.settings.web_pair;
+                panel.viewer = None;
+                self.settings.note.clear();
+                let Some(index) = data.as_f64().filter(|n| n.fract() == 0. && *n >= 0.) else {
+                    return;
+                };
+                let Some((route, _)) = pairing.view.libraries.get(index as usize)
+                    .filter(|(key, _)| pairing.view.shareable.contains(key))
+                else {
+                    self.settings.note = "Review the library again before sharing.".into();
+                    return;
+                };
+                panel.choice_id = panel.choice_id.wrapping_add(1);
+                panel.viewer = Some(Share {
+                    key: route.clone(),
+                    loading: Some(instance::run(connect::share_choices(route.clone()))),
+                    choices: None,
+                    error: String::new(),
+                });
+            }
+            "showViewer" if ready && host::accepts_account_invitation() => {
+                let Some((id, index, duration)) = data.as_string().and_then(|s| {
+                    serde_json::from_str::<(u32, usize, u64)>(&s).ok()
+                }) else { return };
+                let Some(seconds) = connect::invitation_seconds(duration) else {
+                    self.settings.note = "Choose a duration between 30 seconds and 24 hours.".into();
+                    return;
+                };
+                let panel = &mut self.settings.web_pair;
+                let Some(viewer) = panel.viewer.as_ref()
+                    .filter(|v| id == panel.choice_id && pairing.view.shareable.contains(&v.key))
+                else {
+                    self.settings.note = "The library changed. Choose it again.".into();
+                    return;
+                };
+                let Some(choices) = &viewer.choices else { return };
+                let Some((collection, _)) = choices.folders.get(index) else { return };
+                if collection.friend_access { return; }
+                let action = connect::Action::ShowViewer(
+                    seconds, viewer.key.clone(), *collection, choices.selection.clone()
+                );
+                if let Err(error) = host::remember_connect(true) {
+                    self.settings.note = error;
+                    return;
+                }
+                self.settings.restore_saved = false;
+                self.settings.note.clear();
+                pairing.action(action);
+            }
             "show" if ready => {
                 let Some(seconds) = data
                     .as_f64()
@@ -303,6 +355,25 @@ impl Bluefin {
                 pairing.error.clear();
                 self.settings.note.clear()
             }
+            "review" if ready => {
+                let Some(text) = data.as_string() else { return };
+                if mesh::check_invitation(&text).is_ok()
+                    || connect::compare_received(&text).is_some()
+                {
+                    pairing.code = Zeroizing::new(text);
+                    pairing.error.clear();
+                    self.settings.note.clear();
+                } else {
+                    self.settings.note = "Choose a valid, unexpired Bluefin invitation.".into();
+                }
+            }
+            "acceptAccount"
+                if ready
+                    && host::accepts_account_invitation()
+                    && mesh::check_invitation(&pairing.code).is_ok() =>
+            {
+                self.settings_op(Op::Claim);
+            }
             "claim" if ready => {
                 if let Some(text) = data.as_string().filter(|text| !text.trim().is_empty()) {
                     pairing.code = Zeroizing::new(text.trim().to_string());
@@ -314,14 +385,12 @@ impl Bluefin {
                     self.settings.web_pair.lookup = Some(instance::run(async move {
                         web_match::find(&locator, |v| confirm(v, false)).await
                     }));
-                } else if mesh::check_invitation(input).is_ok()
-                    || connect::device_code(input).is_ok()
-                {
+                } else if connect::device_code(input).is_ok() {
                     self.settings_op(Op::Claim);
                 } else {
                     pairing.code = Zeroizing::default();
                     self.settings.note =
-                        "Enter all six letters or numbers, or paste a private link.".into();
+                        "Enter the three digits or paste a private invitation link.".into();
                 }
             }
             _ => {}
@@ -404,9 +473,13 @@ impl Bluefin {
         }) {
             panel.share = None;
         }
-        if let Some(share) = &mut panel.share
-            && let Some(job) = &mut share.loading
-        {
+        if panel.viewer.as_ref().is_some_and(|s| {
+            v.issuing || v.pending || !v.shareable.contains(&s.key) || !host::accepts_account_invitation()
+        }) {
+            panel.viewer = None;
+        }
+        for share in [&mut panel.share, &mut panel.viewer].into_iter().flatten() {
+            let Some(job) = &mut share.loading else { continue };
             job.notify_on_completion(cx);
             if let Some(result) = job.poll() {
                 share.loading = None;
@@ -421,12 +494,34 @@ impl Bluefin {
             "allowFriend": s.choices.as_ref().is_some_and(|c| c.allow_friend),
             "folders": s.choices.iter().flat_map(|c| c.folders.iter().map(|(_,label)|label)).collect::<Vec<_>>(),
         }));
+        let viewer = panel.viewer.as_ref().map(|s| json!({
+            "id": panel.choice_id,
+            "library": v.libraries.iter().position(|(key, _)| key == &s.key),
+            "loading": s.loading.is_some(), "error": s.error,
+            "folders": s.choices.iter().flat_map(|c| c.folders.iter().map(|(_,label)|label)).collect::<Vec<_>>(),
+        }));
         let message = [&p.error, &self.settings.note, &v.message]
             .into_iter()
             .find(|s| !s.is_empty())
             .map_or("", String::as_str);
-        let preview = connect::compare_received(&p.code);
+        let received = if p.code.is_empty() {
+            None
+        } else if connect::compare_received(&p.code).is_some() {
+            Some("device")
+        } else if mesh::check_invitation(&p.code).is_ok() {
+            Some(if host::accepts_account_invitation() {
+                "account"
+            } else {
+                "passkeyRequired"
+            })
+        } else {
+            None
+        };
         let packet = json!({
+            "viewer":viewer,
+            "shareable":v.libraries.iter().enumerate().filter_map(|(i,(key,_))|
+                (host::accepts_account_invitation() && v.shareable.contains(key)).then_some(i)
+            ).collect::<Vec<_>>(),
             "share":share, "canCancel": v.can_cancel,
             "pending": v.pending, "resolving":v.resolving, "issuing":v.issuing, "expired":v.expired,
             "preparing":p.preparing, "busy":v.busy || self.settings.job.is_some(),
@@ -443,7 +538,7 @@ impl Bluefin {
             "retrying": self.settings.restore_waiting, "verifying": self.settings.restoring.is_some(),
             "enrolling": v.enrolling,
             "libraries":v.libraries.iter().map(|(_,label)|label).collect::<Vec<_>>(),
-            "received":!p.code.is_empty() && (preview.is_some() || mesh::check_invitation(&p.code).is_ok()),
+            "received":received,
         }).to_string();
         if packet != panel.last {
             updateConnect(&packet);

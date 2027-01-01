@@ -2,7 +2,7 @@
 //! A recipient profile is approved out of band by the local owner. A share
 //! address or grant ID alone is insufficient to authorize any read.
 
-use super::{DeviceIdentity, PqcConnection, PqcEndpoint, RelayPolicy};
+use super::{DeviceIdentity, PqcConnection, PqcEndpoint, RelayPolicy, SystemTime};
 #[path = "native/media_group.rs"]
 mod group;
 use crate::{
@@ -12,7 +12,7 @@ use crate::{
 #[cfg(target_arch = "wasm32")]
 use n0_future::{
     task::{JoinHandle, spawn},
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, timeout},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,7 +25,7 @@ use tokio::sync::Mutex;
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::{
     task::{JoinHandle, spawn},
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, timeout},
 };
 
 const SERVICE: &str = "bluefin/peer-media/2";
@@ -35,6 +35,25 @@ const MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 /// A bounded wire read. Construction checks the exclusive end without overflow.
 /// This is a size constraint, not evidence of permission to read the resource.
+///
+/// ```
+/// use mesh_connect::native::peer_media::{MAX_READ, MediaReadRange};
+/// for count in 1..=MAX_READ {
+///     let last = u64::MAX - count as u64;
+///     for offset in [0, last] {
+///         let range = MediaReadRange::new(offset, count).unwrap();
+///         assert_eq!((range.offset(), range.count()), (offset, count));
+///     }
+///     assert!(MediaReadRange::new(last + 1, count).is_err());
+/// }
+/// ```
+///
+/// Even a valid range must go through the checked constructor.
+///
+/// ```compile_fail,E0451
+/// use mesh_connect::native::peer_media::MediaReadRange;
+/// let _ = MediaReadRange { offset: 0, count: 1 };
+/// ```
 #[derive(Debug, PartialEq, Eq)]
 pub struct MediaReadRange {
     offset: u64,
@@ -170,6 +189,7 @@ struct Authority {
     signer: DeviceIdentity,
     grant: Grant,
     owner: Subject,
+    issued_at: SystemTime,
     started: Instant,
     deadline: Instant,
     live: Mutex<Liveness>,
@@ -180,7 +200,24 @@ struct Authority {
 
 impl Authority {
     fn retired(&self) -> bool {
-        *self.retirement.borrow()
+        self.retired_at(Instant::now(), SystemTime::now())
+    }
+
+    // A monotonic clock can pause during suspend. An observed expiry on
+    // either owner clock must survive a clock correction and a reconnect.
+    fn retired_at(&self, now: Instant, wall: SystemTime) -> bool {
+        if *self.retirement.borrow() {
+            return true;
+        }
+        if now < self.deadline
+            && wall
+                .duration_since(self.issued_at)
+                .is_ok_and(|age| age.as_millis() < u128::from(self.grant.expires_ms))
+        {
+            return false;
+        }
+        self.retirement.send_replace(true);
+        true
     }
 }
 
@@ -267,10 +304,15 @@ impl PeerMediaHost {
             }
         };
         let deadline = authority.deadline;
+        let mut retired = authority.retirement.subscribe();
         let expiring = Arc::downgrade(&authority);
         let retiring_group = Arc::downgrade(&group);
         let worker = spawn(async move {
-            sleep_until(deadline).await;
+            let _ = timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                retired.wait_for(|done| *done),
+            )
+            .await;
             if let Some(authority) = expiring.upgrade() {
                 authority.retirement.send_replace(true);
             }
@@ -297,9 +339,7 @@ impl PeerMediaHost {
     }
 
     pub fn is_active(&self) -> bool {
-        !self.worker.is_finished()
-            && !self.authority.retired()
-            && Instant::now() < self.authority.deadline
+        !self.worker.is_finished() && !self.authority.retired()
     }
 
     pub async fn revoke(mut self) {
@@ -332,6 +372,10 @@ fn authority(
     if id == [0; 32] {
         return Err(Error::Randomness);
     }
+    let issued_at = SystemTime::now();
+    if issued_at <= SystemTime::UNIX_EPOCH {
+        return Err(Error::Expired);
+    }
     let started = Instant::now();
     Ok(Arc::new(Authority {
         signer: identity.clone(),
@@ -346,6 +390,7 @@ fn authority(
             expires_ms: lifetime.as_millis() as u64,
         },
         owner,
+        issued_at,
         started,
         deadline: started + lifetime,
         live: Mutex::new(Liveness::Active { generation: 1 }),
@@ -356,7 +401,7 @@ fn authority(
 }
 
 /// Server authorization for the first read on this channel. The lifetime is
-/// relative to issuance on the owner's monotonic clock, not the client's clock.
+/// relative to issuance, bounded by both clocks on the owner.
 /// The compact offer is a locator. Never accept a signed receipt as a bearer.
 fn statement(g: &Grant, binding: &[u8; 32]) -> Vec<u8> {
     [
@@ -458,12 +503,15 @@ async fn serve_reads(
         if let Some(range) = range {
             if !sent_receipt {
                 let proof = receipt(&authority.signer, &authority.grant, &connection.binding())?;
-                if authority.retired() || Instant::now() >= authority.deadline {
+                if authority.retired() {
                     return Err(Error::Expired);
                 }
                 timeout(SEND_TIMEOUT, connection.send_frame(&proof))
                     .await
                     .map_err(|_| Error::Timeout)??;
+                if authority.retired() {
+                    return Err(Error::Expired);
+                }
                 sent_receipt = true;
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -494,7 +542,6 @@ async fn serve_reads(
         // deadline: a zero timeout can still poll an immediately ready future.
         if frame[0] == 1
             && (authority.retired()
-                || Instant::now() >= authority.deadline
                 || authority
                     .grant
                     .permit::<MediaRead>(
@@ -679,6 +726,26 @@ fn validate_input(approved: Recipient, resource: [u8; 32], lifetime: Duration) -
 #[cfg(test)]
 mod resource_tests {
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn suspended_media_grant_retires_once_on_either_owner_clock() {
+        let owner = DeviceIdentity::generate().unwrap();
+        let recipient = Recipient::from_device(&DeviceIdentity::generate().unwrap()).unwrap();
+        let ttl = Duration::from_secs(10);
+        let issue = || authority(&owner, recipient, [1; 32], ttl, Box::new(|_, _| Ok(0))).unwrap();
+        let a = issue();
+        let end = a.issued_at + ttl;
+        assert!(!a.retired_at(a.started, end - Duration::from_millis(1)));
+        assert!(a.retired_at(a.started, end));
+        assert!(a.retired_at(a.started, a.issued_at));
+        assert!(*a.retirement.subscribe().borrow());
+
+        let b = issue();
+        assert!(b.retired_at(b.deadline, b.issued_at));
+        let c = issue();
+        assert!(c.retired_at(c.started, c.issued_at - Duration::from_secs(1)));
+    }
+
     #[test]
     fn read_range_bounds_are_checked_before_transport() {
         assert!(MediaReadRange::new(0, 0).is_err());

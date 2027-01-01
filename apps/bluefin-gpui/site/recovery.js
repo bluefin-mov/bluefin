@@ -41,11 +41,31 @@ function params(profile, i, iv) {
   return [{ name: 'AES-GCM', iv, additionalData: encoder.encode(context || name(profile, source)) },
     source === 'mesh' ? profile.libraryKey : profile.deviceKey]
 }
+// Keep portable fields explicit even for the installation record. New journal
+// fields need review before either export or restore can carry them.
+const portableV1 = [
+  ['version', 'seed', 'browser_member', 'browser_targets', 'peers', 'pending', 'issue',
+    'issuer_state', 'notification_groups', 'mesh_paused', 'peer_routes', 'manual_lookup'],
+  ['version', 'seed'],
+  ['version', 'seed', 'state', 'approval_return'],
+  ['version', 'receivers', 'approvals', 'offer', 'lookup', 'handoffs', 'provisional',
+    'available', 'selectedRoute', 'authorities', 'automaticSession', 'contacts']
+]
 function check(records) {
-  const [device, , mesh, links, outbox] = records.map((v, i) => i === 1 || !v ? null : JSON.parse(v))
-  if (device?.issue || device?.pending || device?.issuer_state || outbox ||
+  if (records[4] !== null) throw Error('Unfinished connection')
+  const [device, , mesh, links] = records.map((value, i) => {
+    if (value === null) return null
+    if (typeof value !== 'string') throw Error('Invalid record')
+    const record = JSON.parse(value)
+    if (record?.version !== 1 || Object.keys(record).some(key => !portableV1[i].includes(key))) {
+      throw Error('Invalid record')
+    }
+    return record
+  })
+  if (device?.issue || device?.pending || device?.issuer_state || device?.manual_lookup ||
       (mesh && (mesh.state.phase !== 'connected' || mesh.state.logout_id || mesh.approval_return)) ||
       (links?.lookup && !links.lookup.complete && links.lookup.code) ||
+      links?.handoffs?.viewers?.length ||
       links?.handoffs?.intents.some(i => i.peer && !i.cancelled && i.consent &&
         !i.consent.available && !i.consent.completedRegistration) ||
       links?.receivers.some(r => r.removing || r.state === 'pending' || (r.state === 'approved' && (!r.adopted || !r.session))) ||

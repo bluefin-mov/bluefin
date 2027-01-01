@@ -330,6 +330,122 @@ mod tests {
         assert!(check_negotiated(&receiver, service).is_err());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    // Exercise the same Tokio TLS APIs used by browser.rs without an outer QUIC channel.
+    #[tokio::test]
+    async fn inner_tls_reconnect_requires_a_fresh_hybrid_handshake() {
+        let service = "bluefin/connect/1";
+        let a = DeviceIdentity::generate().unwrap();
+        let b = DeviceIdentity::generate().unwrap();
+        let dial =
+            tokio_rustls::TlsConnector::from(client(&a, b.certificate_sha256(), service).unwrap());
+        let accept = tokio_rustls::TlsAcceptor::from(server(&b, service).unwrap());
+        let mut previous = None;
+        for _ in 0..2 {
+            let (left, right) = tokio::io::duplex(64 * 1024);
+            let (client, server) = tokio::try_join!(
+                dial.connect(SERVER_NAME.try_into().unwrap(), left),
+                accept.accept(right)
+            )
+            .unwrap();
+            let client = client.get_ref().1;
+            let server = server.get_ref().1;
+            let states: [&CommonState; 2] = [client, server];
+            for state in states {
+                check_negotiated(state, service).unwrap();
+                assert_eq!(state.handshake_kind(), Some(rustls::HandshakeKind::Full));
+                assert_eq!(
+                    state.negotiated_key_exchange_group().map(|kx| kx.name()),
+                    Some(NamedGroup::X25519MLKEM768)
+                );
+            }
+            let binding = client
+                .export_keying_material([0u8; 32], EXPORTER_LABEL, Some(service.as_bytes()))
+                .unwrap();
+            let peer = server
+                .export_keying_material([0u8; 32], EXPORTER_LABEL, Some(service.as_bytes()))
+                .unwrap();
+            assert!(binding == peer && previous != Some(binding));
+            previous = Some(binding);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn reconnect_rejects_incompatible_peers_and_keeps_the_pinned_profile() {
+        use super::super::handshake_error;
+        use rustls::CipherSuite::{TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384};
+        use rustls::NamedGroup::{X25519, X25519MLKEM768};
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        let service = "bluefin-test";
+        let a = DeviceIdentity::generate().unwrap();
+        let b = DeviceIdentity::generate().unwrap();
+        let connector = TlsConnector::from(client(&a, b.certificate_sha256(), service).unwrap());
+        let strict = server(&b, service).unwrap();
+
+        // Reuse the real Connect client and pin. Only the test peer's offered
+        // group or cipher changes between attempts, including the controls.
+        let attempt = async |group, suite| {
+            let mut peer = rustls_provider_rustcrypto_pq::provider();
+            peer.kx_groups.retain(|g| g.name() == group);
+            peer.cipher_suites.retain(|s| s.suite() == suite);
+            let mut config = ServerConfig::builder_with_provider(Arc::new(peer))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_client_cert_verifier(Arc::new(PossessionOnlyDevice {
+                    provider: provider().unwrap(),
+                }))
+                .with_cert_resolver(strict.cert_resolver.clone());
+            config.alpn_protocols = strict.alpn_protocols.clone();
+            let acceptor = TlsAcceptor::from(Arc::new(config));
+            let (outgoing, incoming) = tokio::io::duplex(64 * 1024);
+            let (client, server) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(
+                    connector.connect(SERVER_NAME.try_into().unwrap(), outgoing),
+                    acceptor.accept(incoming)
+                )
+            })
+            .await
+            .expect("in-memory handshake must complete or explicitly fail");
+            (
+                client.map_err(handshake_error),
+                server.map_err(handshake_error),
+            )
+        };
+        let full_session = async || {
+            let (client, server) = attempt(X25519MLKEM768, TLS13_AES_256_GCM_SHA384).await;
+            let (client, server) = (client.unwrap(), server.unwrap());
+            check_negotiated(client.get_ref().1, service).unwrap();
+            check_negotiated(server.get_ref().1, service).unwrap();
+            client
+                .get_ref()
+                .1
+                .export_keying_material([0; 32], EXPORTER_LABEL, Some(service.as_bytes()))
+                .unwrap()
+        };
+
+        let first = full_session().await;
+        for (group, suite) in [
+            (X25519, TLS13_AES_256_GCM_SHA384),
+            (X25519MLKEM768, TLS13_AES_128_GCM_SHA256),
+        ] {
+            let (client, server) = attempt(group, suite).await;
+            assert!(
+                matches!(client, Err(Error::Authentication)),
+                "client: {group:?} {suite:?}"
+            );
+            assert!(
+                matches!(server, Err(Error::Authentication)),
+                "server: {group:?} {suite:?}"
+            );
+        }
+        assert!(
+            first != full_session().await,
+            "reconnect reused a channel binding"
+        );
+    }
+
     /// Exercise the actual inner TLS configs, independent of Iroh's outer
     /// transport or a machine-wide default crypto provider.
     #[test]

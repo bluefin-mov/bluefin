@@ -18,6 +18,7 @@ pub use crate::library_handoff::Collection;
 pub struct ShareChoices {
     pub folders: Vec<(Collection, String)>,
     pub allow_friend: bool,
+    pub selection: String,
 }
 #[cfg(target_arch = "wasm32")]
 pub async fn share_choices(route: String) -> Result<ShareChoices> {
@@ -68,11 +69,28 @@ pub enum Action {
     #[cfg(target_arch = "wasm32")]
     ShowDeviceOnly(u64),
     #[cfg(target_arch = "wasm32")]
+    ShowViewer(u64, String, Collection, String),
+    #[cfg(target_arch = "wasm32")]
     ClaimDeviceOnly(String),
     #[cfg(target_arch = "wasm32")]
     Forget(String),
     #[cfg(target_arch = "wasm32")]
     JoinBrowser { id: String, request: String },
+}
+
+// Comparison text only. Selection and consent still use the full pins.
+#[cfg(any(target_arch = "wasm32", feature = "ui", test))]
+pub(crate) fn browser_pairing_label(endpoint: &[u8; 32], certificate: &[u8; 32]) -> String {
+    use crate::device_link_journal::hex;
+    format!("Bluefin {} · {}", hex(&endpoint[..4]), hex(&certificate[..6]))
+}
+
+#[test]
+fn browser_pairing_label_matches_the_review_display() {
+    assert_eq!(
+        browser_pairing_label(&[0xab; 32], &[0x05; 32]),
+        "Bluefin abababab · 050505050505"
+    );
 }
 
 // A short label can collide and the same endpoint can be paired again with
@@ -178,6 +196,8 @@ pub struct View {
     pub libraries: Vec<(String, String)>,
     #[cfg(target_arch = "wasm32")]
     pub automatic: Option<String>,
+    #[cfg(target_arch = "wasm32")]
+    pub shareable: Vec<String>,
     #[cfg(target_arch = "wasm32")]
     current: Option<String>,
 }
@@ -455,6 +475,9 @@ impl Devices {
                 json!({"operation":"libraryAccess","id":id,"route":route,"grant":collection.is_some(),"collection":collection})
             }
             Action::StopSharing(id) => json!({"operation":"stopSharing","id":id}),
+            Action::ShowViewer(seconds, route, collection, selection) => {
+                json!({"operation":"issueViewer","lifetimeSeconds":seconds,"route":route,"collection":collection,"selection":selection})
+            }
             Action::ShowDeviceOnly(seconds) => {
                 json!({"operation":"issue","lifetimeSeconds":seconds,"deviceOnly":true})
             }
@@ -529,6 +552,10 @@ impl Devices {
             recent: links["recent"].as_u64().unwrap_or_default() as usize,
             known: links["known"].as_u64().unwrap_or_default() as usize,
             reachable: links["reachable"].as_u64().unwrap_or_default() as usize,
+            shareable: links["libraries"].as_array().into_iter().flatten()
+                .filter(|_| remember && !crate::web_device_links::restricted_browser())
+                .filter(|row| row["canShare"] == true)
+                .filter_map(|row| row["id"].as_str().map(str::to_owned)).collect(),
             automatic: links["automatic"].as_str().map(str::to_owned),
             libraries: library_list(&links),
             current: links["libraries"]
@@ -564,7 +591,7 @@ pub mod web_match {
     use mesh_connect::browser::{RelayPolicy, device_link::web_match as transport};
     use std::future::Future;
 
-    pub use transport::{normalize_locator, pairing_locator};
+    pub use transport::{normalize_locator, numeric_locator as pairing_locator};
 
     /// The label is derived locally from the validated invitation. It never
     /// replaces the single-use capability in a pasted Connect request.
@@ -581,7 +608,7 @@ pub mod web_match {
         invite: ConnectInvite,
         confirm: impl Fn(String) -> F,
     ) -> Result<()> {
-        transport::offer_matching(invite, policy().await?, confirm)
+        transport::offer_numeric(invite, policy().await?, confirm)
             .await
             .map_err(|_| "Short code unavailable. Use the QR or invitation link.".into())
     }

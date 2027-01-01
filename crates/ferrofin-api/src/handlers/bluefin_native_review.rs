@@ -493,3 +493,44 @@ pub(in crate::handlers) async fn pair_passkey(
             .request(service, user, action, summary, intent, now_ms()?)?;
     Ok(pending.map(|id| prompt(id, action)))
 }
+
+#[test]
+fn native_review_preserves_the_scope_and_admin_requirement_for_each_change() {
+    use Scope::{AccountAdmin, DeviceEnroll, DeviceRevoke, LibraryShare};
+
+    let check = |method: Method, path: &str, scope, admin| {
+        assert_eq!(
+            policy(&method, path).map(|(scope, _, admin)| (scope, admin)),
+            Some((scope, admin)),
+            "{method} {path}",
+        );
+    };
+    check(Method::DELETE, "/Devices", DeviceRevoke, true);
+    check(
+        Method::PUT,
+        "/Bluefin/Accounts/Settings",
+        AccountAdmin,
+        true,
+    );
+    check(Method::POST, "/Bluefin/Connect/Devices", AccountAdmin, true);
+    check(
+        Method::POST,
+        "/Bluefin/Connect/Devices/Scan",
+        DeviceEnroll,
+        true,
+    );
+    for (resource, scope, admin) in [
+        ("Invite", DeviceEnroll, false),
+        ("Requests/{id}/Approve", AccountAdmin, true),
+        ("Requests/{id}/Deny", AccountAdmin, true),
+        ("DeviceAccess/Approve", LibraryShare, false),
+        ("DeviceAccess/Withdraw", DeviceRevoke, false),
+    ] {
+        check(
+            Method::POST,
+            &format!("/Bluefin/Accounts/Mesh/{resource}"),
+            scope,
+            admin,
+        );
+    }
+}

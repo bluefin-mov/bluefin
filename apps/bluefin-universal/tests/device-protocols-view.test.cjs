@@ -282,3 +282,51 @@ test('browser connect retains failed input and exposes saved request recovery ou
  await t.owner.act('claim',{code:'MC1-RETRY'});assert.equal(input(t.owner.view(),'bluefin-device-code').value,'');
  t.owner.destroy();
 });
+
+test('browser approval follows the selected pairing across a refresh',async()=>{
+ const t=fixture();
+ t.context.bluefinConnectStorage={restricted:true};
+ t.state.browserLabel='Bluefin 12345678 · abcdef123456';
+ const [first,second]=t.state.peers;
+ first.label=second.label;
+ first.browserRequest=id('e');second.browserRequest=id('f');
+ await t.owner.act('status');
+ const controls=()=>walk(t.owner.view()).filter(item=>item.tagName==='BUTTON'&&item.textContent==='Request browser approval');
+ const stale=controls()[1];
+ second.certificate=id('9');second.browserRequest=id('8');
+ await t.owner.act('status');
+ await stale.onclick();
+ assert.equal(t.calls.some(call=>call.operation==='joinBrowser'),false);
+ assert.equal(controls().length,2); // The third peer has no approval route.
+ assert(t.owner.view().textContent.includes(t.state.browserLabel));
+ await controls()[1].onclick();
+ assert.deepEqual(t.calls.at(-1),{operation:'joinBrowser',id:second.id,request:second.browserRequest});
+ t.owner.destroy();
+});
+
+for(const variant of ['browser','tv','connected library']){
+ test(variant+' retries a saved confirmation after interruption without starting another claim',async()=>{
+  let offline=true;
+  const expiresAtUnixMs=Date.now()+60000;
+  const t=variant==='connected library'?serverFixture((body,state)=>{
+   if(offline&&body.action==='resume')throw Error('Synthetic offline');
+   return {...state,state:'linking',pendingPhase:'confirming',expiresAtUnixMs};
+  }):fixture(variant);
+  if(variant!=='connected library'){
+   t.state.pending={phase:'confirming',expiresAtUnixMs};
+   const send=t.api.webDeviceLinks;
+   t.api.webDeviceLinks=async raw=>{
+    const reply=await send(raw);
+    if(offline&&JSON.parse(raw).operation==='resume')throw Error('Synthetic offline');
+    return reply;
+   };
+  }
+  await t.owner.act('status');
+  await button(t.owner.view(),'Resume device link').onclick();
+  assert.match(t.owner.view().textContent,/Synthetic offline/);
+  offline=false;
+  await button(t.owner.view(),'Resume device link').onclick();
+  assert.deepEqual(t.calls.map(c=>c.action||c.operation),['status','resume','status','resume']);
+  await t.owner.destroy();
+ });
+}

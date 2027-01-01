@@ -389,7 +389,10 @@ impl View {
         }
         for peer in &snapshot.peers {
             ui.horizontal_wrapped(|ui| {
-                ui.label(desktop_device_links::label(peer));
+                ui.label(crate::connect::browser_pairing_label(
+                    &peer.endpoint_id,
+                    &peer.certificate_sha256,
+                ));
                 if snapshot.browser_review.is_none() && ui.add_enabled(
                     ready && snapshot.pending.is_none() && snapshot.invitation.is_none(),
                     egui::Button::new("Review browser"),
@@ -412,7 +415,10 @@ impl View {
         }
         if let Some((peer, decision)) = snapshot.browser_review {
             ui.group(|ui| {
-                ui.label(format!("Browser approval for {}", desktop_device_links::label(&peer)));
+                ui.label(format!(
+                    "Browser approval for {}",
+                    crate::connect::browser_pairing_label(&peer.endpoint_id, &peer.certificate_sha256)
+                ));
                 if let Some(id) = decision.decision() {
                     ui.label("Approve this linked browser only if you requested it. Libraries require separate permission. Remote and administration stay off.");
                     if ui.add_enabled(ready, egui::Button::new("Approve this browser")).clicked() {

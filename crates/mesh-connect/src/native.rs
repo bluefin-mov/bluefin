@@ -642,6 +642,21 @@ impl PqcConnection {
     pub fn peer_device(&self) -> Option<&AuthenticatedDevice> {
         self.peer_device.as_ref()
     }
+    /// Use the application TLS peer even when a forwarding hop owns the outer connection.
+    #[cfg(feature = "native-account")]
+    pub(crate) fn peer_installation_key(&self) -> Result<Vec<u8>> {
+        use library_link::forward::Wire;
+        let state: &rustls::CommonState = match &self.stream {
+            Wire::Direct(tls, _) => tls.get_ref().1,
+            Wire::Forwarded(tls, ..) => tls.get_ref().1,
+            Wire::Handshaking => return Err(Error::Authentication),
+        };
+        let Some([certificate]) = state.peer_certificates() else {
+            return Err(Error::Authentication);
+        };
+        tls::certificate_key(certificate).map_err(|_| Error::Authentication)
+    }
+
     /// Untrusted routing label, suitable for rate-limiter keys; never an IP
     /// address or local-network proof. Auth decisions use peer_device instead.
     pub fn remote_endpoint(&self) -> String {
@@ -793,6 +808,20 @@ mod handshake_failure_tests {
 mod relay_probe_tests {
     use super::*;
 
+    // Read the completed outer handshake independently of the pinned inner TLS stream.
+    fn hybrid_group(connection: &PqcConnection) -> Result<rustls::NamedGroup> {
+        connection
+            .outer
+            .handshake_data()
+            .and_then(|data| {
+                data.downcast::<noq_proto::crypto::rustls::HandshakeData>()
+                    .ok()
+            })
+            .and_then(|data| data.negotiated_key_exchange_group)
+            .filter(|group| *group == rustls::NamedGroup::X25519MLKEM768)
+            .ok_or(Error::Authentication)
+    }
+
     /// Exchanges QUIC control traffic on the existing authenticated channel.
     /// This sends no application frame and changes only this connection's
     /// receive credit, from 1 MiB to 1 MiB plus one byte.
@@ -861,9 +890,27 @@ mod relay_probe_tests {
             .unwrap();
         let mut connection = client.connect_server(&address).await.unwrap();
         let mut remote = accepted.await.unwrap().unwrap();
+        let initial = hybrid_group(&connection).unwrap();
+        assert_eq!(hybrid_group(&remote).unwrap(), initial);
+        let binding = connection.binding();
+        assert!(binding == remote.binding());
         let health = network_change_health(&client, &connection).await;
         connection.close().await;
         remote.close().await;
+
+        // A path change on a live connection does not perform a new handshake.
+        let (dial, accept) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            tokio::join!(client.connect_server(&address), server.accept())
+        })
+        .await
+        .unwrap();
+        let (mut dial, mut accept) = (dial.unwrap(), accept.unwrap());
+        let reconnect = hybrid_group(&dial).unwrap();
+        assert_eq!(hybrid_group(&accept).unwrap(), reconnect);
+        assert!(dial.binding() == accept.binding() && dial.binding() != binding);
+        eprintln!("mesh_direct_probe initial={initial:?} reconnect={reconnect:?}");
+        dial.close().await;
+        accept.close().await;
         client.close().await;
         server.close().await;
         assert!(
@@ -904,6 +951,7 @@ mod relay_probe_tests {
                 return Err(Error::Network);
             }
             let mut connection = endpoint.connect_server(&address).await?;
+            let group = hybrid_group(&connection)?;
             let peer = connection.remote_endpoint();
             let elapsed_us = started.elapsed().as_micros();
             // The path snapshot is actor-published. Wait briefly for its first
@@ -939,7 +987,7 @@ mod relay_probe_tests {
             if !still_relay_only {
                 return Err(Error::Network);
             }
-            Ok((peer, elapsed_us, recovery_us))
+            Ok((peer, elapsed_us, recovery_us, group))
         })
         .await
         .map_err(|_| Error::Timeout)
@@ -948,8 +996,8 @@ mod relay_probe_tests {
         // the handshake or path proof failed. The Forge job bounds this process.
         endpoint.close().await;
         match result {
-            Ok((peer, elapsed_us, recovery_us)) => eprintln!(
-                "mesh_relay_probe transport=relay_only pq_handshake=ok peer={peer} elapsed_us={elapsed_us} network_change=same_channel_live recovery_us={recovery_us}"
+            Ok((peer, elapsed_us, recovery_us, group)) => eprintln!(
+                "mesh_relay_probe transport=relay_only pq_handshake=ok quic_group={group:?} peer={peer} elapsed_us={elapsed_us} network_change=same_channel_live recovery_us={recovery_us}"
             ),
             Err(error) => panic!("relay-only pinned PQ handshake failed: {error:?}"),
         }

@@ -53,6 +53,13 @@ pub enum Action {
     },
 }
 
+impl Action {
+    // Restrict issuance only. Signed history must still replay unchanged.
+    fn require_non_browser_enrollment(&self) -> Result<()> {
+        require(!matches!(self, Self::Enroll(r) if r.role() == Role::Browser))
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Vote {
@@ -100,12 +107,31 @@ impl Change {
 
 /// Keep the archive and the credential in separate offline locations.
 /// Neither is a device key. No secret conversion is exported through account::call.
+///
+/// ```compile_fail,E0277
+/// use mesh_connect::account::authority::Recovery;
+/// fn send_kit(kit: &Recovery) { let _ = serde_json::to_vec(kit); }
+/// ```
 pub struct Recovery {
     pub archive: Vec<u8>,
     pub credential: SecretString,
 }
 
 /// No Clone, serde, Debug or seed export for an open account root.
+/// Use the public key in serialized records.
+///
+/// ```no_run
+/// use mesh_connect::account::authority::Root;
+/// fn public_record(root: &Root) { let _ = serde_json::to_vec(&root.public().unwrap()); }
+/// ```
+/// ```compile_fail,E0277
+/// use mesh_connect::account::authority::Root;
+/// fn send_root(root: &Root) { let _ = serde_json::to_vec(root); }
+/// ```
+/// ```compile_fail,E0599
+/// use mesh_connect::account::authority::Root;
+/// fn export_seed(root: &Root) { let _ = root.export_seed(); }
+/// ```
 pub struct Root(DeviceIdentity);
 impl Root {
     pub fn create() -> Result<(Self, Recovery)> {
@@ -143,6 +169,7 @@ impl Root {
         Ok(root)
     }
     pub fn approve(&self, account: &Account, action: Action) -> Result<Change> {
+        action.require_non_browser_enrollment()?;
         require(self.public()? == account.root)?;
         account.sign(&self.0, action, Vec::new())
     }
@@ -197,6 +224,25 @@ impl Account {
             .map(|d| d.role)
     }
     pub fn approve(&self, administrator: &DeviceIdentity, action: Action) -> Result<Change> {
+        action.require_non_browser_enrollment()?;
+        self.approve_as_administrator(administrator, action)
+    }
+    fn approve_browser(
+        &self,
+        administrator: &DeviceIdentity,
+        request: Request,
+        paired_installation: Id,
+    ) -> Result<Change> {
+        require(
+            request.role() == Role::Browser && request.installation_id() == paired_installation,
+        )?;
+        self.approve_as_administrator(administrator, Action::Enroll(Box::new(request)))
+    }
+    fn approve_as_administrator(
+        &self,
+        administrator: &DeviceIdentity,
+        action: Action,
+    ) -> Result<Change> {
         require(
             self.active_role(&PublicKey::of(administrator)?.id()) == Some(Role::Administrator),
         )?;
@@ -418,12 +464,12 @@ impl Account {
     /// route. The supplied proof is bound to this exact live channel exporter.
     pub fn verify_personal_session(&self, connection: &PqcConnection, endpoint: Id, proof: &SessionProof) -> Result<()> {
         require(!connection.is_closed())?;
-        let member = self.devices.get(&proof.device).ok_or(Error::Authentication)?;
-        require(!member.revoked && matches!(member.role, Role::Personal | Role::Administrator)
-            && member.installation.ed == endpoint)?;
-        let message = session_message(self.id(), self.head, proof.device, connection.binding());
-        member.installation.verify(&message, &proof.installation_proof)?;
-        member.device.verify(&message, &proof.device_proof)
+        self.authenticate_personal(
+            proof,
+            connection.binding(),
+            endpoint,
+            &connection.peer_installation_key()?,
+        )
     }
 
     pub fn personal_endpoint(&self, endpoint: Id) -> bool {
@@ -435,7 +481,6 @@ impl Account {
     /// For a pinned outgoing channel the peer certificate is obtained from
     /// the TLS stream, while incoming channels carry an authenticated device.
     /// Both also need current membership and both proofs of key possession.
-    #[cfg(feature = "mesh-protocols")]
     pub(crate) fn authenticate_personal(
         &self,
         proof: &SessionProof,
@@ -674,8 +719,9 @@ mod tests {
         let (mut account, admin, _) = setup();
         let device = key();
         let install = key();
+        let request = Request::prepare(account.head(), &device, &install, Role::Browser).unwrap();
         let add = account
-            .approve(&admin, enroll(&account, &device, &install, Role::Browser))
+            .approve_browser(&admin, request, PublicKey::of(&install).unwrap().id())
             .unwrap();
         account.apply(&add).unwrap();
         let server = PqcEndpoint::server(
@@ -793,8 +839,14 @@ mod tests {
             .approve(&admin, enroll(&a, &device, &install, Role::Personal))
             .unwrap();
         a.apply(&change).unwrap();
+        let host = key();
+        let host_install = key();
+        let host_change = a
+            .approve(&admin, enroll(&a, &host, &host_install, Role::Personal))
+            .unwrap();
+        a.apply(&host_change).unwrap();
         let server = PqcEndpoint::server(
-            &key(),
+            &host_install,
             "127.0.0.1:0".parse().unwrap(),
             vec![],
             "bluefin/connect/1",
@@ -815,12 +867,36 @@ mod tests {
             peer.subject().unwrap().endpoint,
             install.listener_endpoint_id().unwrap()
         );
+        // Both sides share an exporter. Each must verify the opposite installation.
+        let client_id = install.listener_endpoint_id().unwrap();
+        let host_id = host_install.listener_endpoint_id().unwrap();
+        let mut reply = SessionProof::create(a.id(), a.head(), &host, &host_install, &s).unwrap();
+        a.verify_personal_session(&s, client_id, &proof).unwrap();
+        a.verify_personal_session(&c, host_id, &reply).unwrap();
+        assert!(a.verify_personal_session(&c, client_id, &proof).is_err());
+        assert!(a.verify_personal_session(&s, host_id, &reply).is_err());
+
         let wrong = SessionProof::create(a.id(), a.head(), &device, &key(), &c).unwrap();
         assert!(a.authenticate(&s, &wrong).is_err());
         let (second, another) = tokio::join!(client.connect_server(&address), server.accept());
         let second = second.unwrap();
         let another = another.unwrap();
         assert!(a.authenticate(&another, &proof).is_err());
+        assert!(a.verify_personal_session(&second, host_id, &reply).is_err());
+        let mut renewed =
+            SessionProof::create(a.id(), a.head(), &host, &host_install, &another).unwrap();
+        a.verify_personal_session(&second, host_id, &renewed)
+            .unwrap();
+        // Neither half of the previous session can complete a new one.
+        std::mem::swap(
+            &mut reply.installation_proof,
+            &mut renewed.installation_proof,
+        );
+        assert!(a.verify_personal_session(&second, host_id, &reply).is_err());
+        assert!(
+            a.verify_personal_session(&second, host_id, &renewed)
+                .is_err()
+        );
         let revoked = a.approve(&admin, Action::Revoke(proof.device)).unwrap();
         a.apply(&revoked).unwrap();
         assert!(a.authenticate(&s, &proof).is_err());

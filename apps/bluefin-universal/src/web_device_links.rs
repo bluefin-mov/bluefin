@@ -236,12 +236,9 @@ impl Owner {
         };
         let identity = DeviceIdentity::from_seed(profile.seed).map_err(failure)?;
         let browser_label = if remember && remembered_browser() {
-            use crate::device_link_journal::hex;
-            let endpoint = identity.listener_endpoint_id().map_err(failure)?;
-            Some(format!(
-                "Bluefin {} · {}",
-                hex(&endpoint[..4]),
-                hex(&identity.certificate_sha256()[..6]),
+            Some(crate::connect::browser_pairing_label(
+                &identity.listener_endpoint_id().map_err(failure)?,
+                &identity.certificate_sha256(),
             ))
         } else {
             None
@@ -444,12 +441,21 @@ impl Owner {
         lifetime_seconds: u64,
         device_only: bool,
         screen: Option<&ConnectScreen>,
+        viewer: Option<(String, crate::library_handoff::Collection, String)>,
     ) -> Result<()> {
         let consent_epoch = crate::mesh::library_links::consent_epoch();
         self.reconcile().await?;
         ensure_current()?;
         if self.host.is_some() {
-            return Ok(());
+            return if viewer.is_some() {
+                Err("Close the current invitation before creating another.".into())
+            } else {
+                Ok(())
+            };
+        }
+        if viewer.is_some() && (!self.remember || restricted_browser() || self.profile.mesh_paused)
+        {
+            return Err("Use your remembered trusted owner profile to share a library.".into());
         }
         if self.profile.issue.is_some() {
             return Err("Close the saved invitation before creating another code.".into());
@@ -475,14 +481,33 @@ impl Owner {
         next.issuer_state = Some(snapshot);
         // Consent is a local snapshot of eligible peers. Do not sign in or
         // open a media session to prepare a device invitation.
-        crate::mesh::library_links::capture(
-            &next,
-            operation,
-            self.remember,
-            consent_epoch,
-            device_only,
-        )
-        .await?;
+        if let Some((route, collection, selection)) = viewer {
+            let expires = next
+                .issuer_state
+                .as_ref()
+                .ok_or("Missing invitation state.")?
+                .invitation
+                .expires_at_unix_ms;
+            crate::mesh::library_links::capture_viewer(
+                &next,
+                operation,
+                &route,
+                collection,
+                &selection,
+                expires,
+                consent_epoch,
+            )
+            .await?;
+        } else {
+            crate::mesh::library_links::capture(
+                &next,
+                operation,
+                self.remember,
+                consent_epoch,
+                device_only,
+            )
+            .await?;
+        }
         if cancelled() {
             return Ok(());
         }
@@ -508,6 +533,11 @@ impl Owner {
         Ok(())
     }
     async fn retire(&mut self) -> Result<()> {
+        if let Some(operation) = self.profile.issue {
+            // Cancel saved library intent before closing the issuance transport.
+            // A later listener reconciliation cannot revive this invitation.
+            crate::mesh::library_links::cancel_viewer(operation).await?;
+        }
         if self.host.is_none()
             && self.profile.issue.is_some()
             && self
@@ -772,11 +802,8 @@ impl Owner {
                     .find(|route| crate::device_link_journal::hex(&route.peer.endpoint_id) == id
                         && self.profile.peers.contains(&route.peer))
                     .ok_or("Pair this browser with the approving device first.")?;
-                // The standalone web client sends the full endpoint directly.
-                // GPUI also pins the exact row presented before its queued tap.
-                if request.as_ref().map_or(screen.is_some(), |selected| {
-                    *selected != crate::connect::browser_request_key(&route.peer)
-                }) {
+                // Recheck both saved pins even if the endpoint survived re-pairing.
+                if request != crate::connect::browser_request_key(&route.peer) {
                     return Err("The linked device changed. Choose it again in Connect.".into());
                 }
                 let check_screen = || {
@@ -843,7 +870,20 @@ impl Owner {
                     .map_err(
                         |_| "Choose a connection code duration between 30 seconds and 24 hours.",
                     )?;
-                self.issue(lifetime, device_only, screen).await?;
+                self.issue(lifetime, device_only, screen, None).await?;
+            }
+            Command::IssueViewer {
+                lifetime_seconds,
+                route,
+                collection,
+                selection,
+            } => {
+                let lifetime = mesh_connect::device_invite_seconds(lifetime_seconds.as_ref())
+                    .map_err(
+                        |_| "Choose a connection code duration between 30 seconds and 24 hours.",
+                    )?;
+                self.issue(lifetime, true, screen, Some((route, collection, selection)))
+                    .await?;
             }
             Command::Retire => self.retire().await?,
             Command::Claim { code, device_only } => self.begin(code, device_only).await?,
@@ -1021,8 +1061,7 @@ enum Command {
     Status,
     JoinBrowser {
         id: String,
-        #[serde(default)]
-        request: Option<String>,
+        request: String,
     },
     RequestMembership {
         server: String,
@@ -1034,6 +1073,13 @@ enum Command {
         device_only: bool,
         #[serde(rename = "lifetimeSeconds")]
         lifetime_seconds: Option<Value>,
+    },
+    IssueViewer {
+        #[serde(rename = "lifetimeSeconds")]
+        lifetime_seconds: Option<Value>,
+        route: String,
+        collection: crate::library_handoff::Collection,
+        selection: String,
     },
     Retire,
     Claim {
@@ -1198,13 +1244,22 @@ pub(crate) async fn dispatch_for_screen(
         return Err("Device request size limit.".into());
     }
     let command: Command = serde_json::from_str(input).map_err(|_| "Invalid device operation.")?;
-    if restricted_browser() && matches!(
-        command,
-        Command::Issue { device_only: false, .. }
-            | Command::Claim { device_only: false, .. }
-            | Command::AutomaticSharing { enabled: true, .. }
-            | Command::LibraryAccess { grant: true, .. }
-    ) {
+    if restricted_browser()
+        && matches!(
+            command,
+            Command::IssueViewer { .. }
+                | Command::Issue {
+                    device_only: false,
+                    ..
+                }
+                | Command::Claim {
+                    device_only: false,
+                    ..
+                }
+                | Command::AutomaticSharing { enabled: true, .. }
+                | Command::LibraryAccess { grant: true, .. }
+        )
+    {
         return Err("Use a trusted device to grant access.".into());
     }
     // The receipt pump holds the same owner across transport awaits.

@@ -28,7 +28,10 @@ video[data-native-player]:not([data-native-player=inline]) {
  opacity:1!important;pointer-events:auto!important;visibility:visible!important;border-radius:0!important;z-index:35!important
 }
 #bf-room [data-key=back-to-room] {display:none}
-body:has(video[data-native-player]) #bf-room {visibility:hidden;pointer-events:none}
+body:has(video[data-native-player]:not([data-native-player=pip])) #bf-room {visibility:hidden;pointer-events:none}
+/* PiP owns the decoder, while the room and its controls remain available
+   in the page. Do not put the inline decoder over the room's controls. */
+video[data-native-player=pip] {pointer-events:none!important;z-index:34!important}
 body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
  display:flex;position:absolute;top:max(12px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));
  align-items:center;visibility:visible;pointer-events:auto;color:white;background:#101a2ab8;backdrop-filter:blur(16px);

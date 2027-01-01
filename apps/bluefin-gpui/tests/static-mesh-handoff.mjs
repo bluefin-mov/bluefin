@@ -47,6 +47,9 @@ const earlyReload = bridge && env.BLUEFIN_TEST_EARLY_RELOAD === '1'
 const live = env.BLUEFIN_LIVE_RELEASE === '1'
 // The fixture owner always supplies the first full enrollment invitation.
 // For both later links, optionally exercise the in-page short-code flow.
+// A scoped viewer invitation still needs the trusted host review.
+const viewerInvite = env.BLUEFIN_TEST_VIEWER_INVITATION === '1'
+if (viewerInvite) assert(!bridge && !live)
 const useShortCode = env.BLUEFIN_TEST_SHORT_WEB === '1'
 let site = resolve(process.argv[2])
 const upgrade = env.BLUEFIN_TEST_FRIEND_UPGRADE
@@ -360,6 +363,8 @@ async function receive(name, code, count, issuer) {
   })
   page.on('pageerror', () => failures.push(name + ' uncaught browser error'))
   if (name === 'A') firstBrowser = page
+  // Direct bridge invitations also use the device service, even without a browser issuer.
+  const accountInvite = !issuer && !bridge
   const pasteLibrary = !issuer && env.BLUEFIN_TEST_PASTE_LIBRARY === '1'
   await page.goto(origin + (pasteLibrary || (issuer && useShortCode) ? '/' : '/#bluefin-connect=' + code))
   assert(page.url() === origin + '/', 'Launch fragment was not removed')
@@ -376,8 +381,13 @@ async function receive(name, code, count, issuer) {
       value:{readText: async () => text}, configurable:true
     }), origin+'/#bluefin-connect='+code)
     await page.locator('#pair-paste').tap()
-    await page.locator('#pair-submit').tap()
-    console.log('Submitted a private library invitation with the input focused')
+    if (accountInvite && !upgrade) {
+      const enroll = page.getByRole('button',{name:'Enroll this browser',exact:true})
+      await enroll.waitFor()
+      assert.equal(await field.inputValue(),'')
+      await enroll.tap()
+    } else await page.locator('#pair-submit').tap()
+    console.log('Submitted the pasted invitation after explicit confirmation')
   } else if (issuer && useShortCode) {
     await wait(1400)
     await page.touchscreen.tap(307, 29)
@@ -393,6 +403,7 @@ async function receive(name, code, count, issuer) {
     console.log(name, 'entered the short code and both screens confirmed the same comparison')
   } else {
     if (!issuer && env.BLUEFIN_TEST_INTERRUPT === '1') {
+      assert(accountInvite, 'Interrupt requires a library account invitation')
       stage = 'Network interrupted after durable enrollment'
       await context.setOffline(true)
       await page.locator('#pair-accept').tap({timeout:12000})
@@ -406,7 +417,11 @@ async function receive(name, code, count, issuer) {
       await page.goto(origin + '/')
       await unlock(page)
       console.log('Reloaded an interrupted enrollment with no invitation in the URL')
-    } else await page.locator('#pair-accept').tap({timeout:12000})
+    } else if (accountInvite) await page.locator('#pair-accept').tap({timeout:12000})
+    else {
+      assert(await page.evaluate(()=>window.bluefinJoinOnUnlock === true))
+      assert(await page.locator('#pair-accept').isHidden())
+    }
   }
   if (bridge) {
     // A paired browser may help route traffic, but it cannot re-share its grant.
@@ -421,7 +436,7 @@ async function receive(name, code, count, issuer) {
       await page.goto('about:blank')
       await page.goto(origin+'/#bluefin-connect='+next.code)
       await unlock(page)
-      await page.locator('#pair-accept').tap({timeout:12000})
+      assert(await page.evaluate(()=>window.bluefinJoinOnUnlock === true))
     }
     stage = name + ' requests independent owner authorization'
     await until(async () => (await owner({action:'status'})).peers.length === count)
@@ -440,29 +455,35 @@ async function receive(name, code, count, issuer) {
     authorizedPeers.set(endpoint.join('.'),endpoint)
   } else if (issuer) {
     if (upgrade && name === 'B') await resumeMatchedBrowsers(issuer,page)
-    stage = name + ' device only, then explicit sharing'
-    const list = issuer.locator('#pair-devices')
-    const introduced = friends && name === 'C'
-    const target = introduced ? list.locator('article').filter({hasText:'Just linked'}) : list
-    const share = target.getByRole('button',{name:introduced ? /^Share / : 'Share Original library'})
-    await share.waitFor({timeout:60000})
-    assert.equal(await page.evaluate(async () => (await sources()).length), 0)
-    if (upgrade && name === 'B') {
-      // An old automatic offer may have registered a pending request.
-      // It must never become a library session without explicit review.
-      assert.equal(db.prepare('SELECT count(*) n FROM BluefinMeshSessions').get().n,1)
-      const rows = db.prepare('SELECT State FROM BluefinDeviceAccess').all()
-      assert(rows.length <= 1 && rows.every(row => row.State === 'pending'))
-    } else checkGrants(count-1)
-    await share.tap()
-    stage = name + ' library and permission selection'
-    const mode = list.getByRole('combobox',{name:'Access'})
-    await mode.waitFor({timeout:30000})
     const friend = friends && name === 'B'
-    assert.equal(await mode.locator('option[value=friend]').count(),introduced ? 0 : 1)
-    if (introduced) assert.equal(await mode.locator('option').count(),1)
-    await mode.selectOption(friend ? 'friend' : 'read')
-    await list.getByRole('button',{name:'Confirm sharing'}).tap()
+    if (!viewerInvite || friend) {
+      stage = name + ' device only, then explicit sharing'
+      const list = issuer.locator('#pair-devices')
+      const introduced = friends && name === 'C'
+      const target = introduced ? list.locator('article').filter({hasText:'Just linked'}) : list
+      const share = target.getByRole('button',{name:introduced ? /^Share / : 'Share Original library'})
+      await share.waitFor({timeout:60000})
+      assert.equal(await page.evaluate(async () => (await sources()).length), 0)
+      if (upgrade && name === 'B') {
+        // An old automatic offer may have registered a pending request.
+        // It must never become a library session without explicit review.
+        assert.equal(db.prepare('SELECT count(*) n FROM BluefinMeshSessions').get().n,1)
+        const rows = db.prepare('SELECT State FROM BluefinDeviceAccess').all()
+        assert(rows.length <= 1 && rows.every(row => row.State === 'pending'))
+      } else checkGrants(count-1)
+      await share.tap()
+      stage = name + ' library and permission selection'
+      const mode = list.getByRole('combobox',{name:'Access'})
+      await mode.waitFor({timeout:30000})
+      assert.equal(await mode.locator('option[value=friend]').count(),introduced ? 0 : 1)
+      if (introduced) assert.equal(await mode.locator('option').count(),1)
+      await mode.selectOption(friend ? 'friend' : 'read')
+      await list.getByRole('button',{name:'Confirm sharing'}).tap()
+    } else {
+      await until(async()=> (await owner({action:'pendingApprovals'})).length === 1,90000)
+      assert.equal(await page.evaluate(async () => (await sources()).length),0)
+      assert.equal(db.prepare('SELECT count(*) n FROM BluefinMeshSessions').get().n,count-1)
+    }
     stage = name + ' trusted library review'
     await until(async () => {
       const pending = await owner({action:'pendingApprovals'})
@@ -495,6 +516,7 @@ async function receive(name, code, count, issuer) {
 async function issue(page, name) {
   stage = name + ' QR issuance'
   if (!await page.locator('#connect-dialog').isVisible()) await page.touchscreen.tap(307, 29) // Connect in the phone toolbar
+  if (await page.locator('#pair-another').isVisible()) await page.locator('#pair-another').tap()
   await page.locator('#pair-show').waitFor({timeout:10000})
   // Keep both screens at phone size through the comparison and library review.
   if (!useShortCode) await page.setViewportSize({ width: 1366, height: 850 })
@@ -504,14 +526,43 @@ async function issue(page, name) {
     assert.equal(await page.locator('#pair-scope').inputValue(),'device')
     assert.equal(await page.locator('#pair-auto').count(),0)
   }
-  if (friends) await page.locator('#pair-expiry').selectOption('86400')
+  if (friends) { await page.locator('#pair-duration summary').tap(); await page.locator('#pair-expiry').selectOption('86400') }
+  if (viewerInvite && (!friends || name === 'B')) {
+    await page.getByRole('button',{name:'Share library',exact:true}).tap({timeout:20000})
+    const folder = page.locator('#pair-folder')
+    await folder.waitFor()
+    if (await folder.locator('option').count() === 2) assert.equal(await folder.inputValue(),'0')
+    else await folder.selectOption('0')
+    assert.equal(await page.locator('#pair-show').innerText(),'Create library link')
+  }
   await page.locator('#pair-show').tap()
-  await page.locator('#pair-qr[src]').waitFor({timeout:6000})
+  await page.locator('#pair-qr[src]').waitFor({state:'attached', timeout:6000})
   if (useShortCode) {
     const short = await page.locator('#pair-code').inputValue()
-    assert(/^[A-Z0-9]{3}-[A-Z0-9]{3}$/.test(short), 'Missing short code')
+    assert(/^[0-9]{3}$/.test(short), 'Missing short code')
     return short
   }
+  if (viewerInvite && (!friends || name === 'B')) {
+    // Test the actual share-sheet payload locally. Never publish or log the link.
+    await page.evaluate(() => Object.defineProperty(navigator,'share',{
+      configurable:true, value:async data=>{ window.testInvitation = data }
+    }))
+    await page.locator('#pair-system').tap()
+    const shared = await page.evaluate(() => {
+      const {url,title} = window.testInvitation
+      delete window.testInvitation
+      delete navigator.share
+      if (title !== 'Bluefin Connect' || url !== document.querySelector('#pair-link').value) return null
+      const link = new URL(url)
+      return link.origin === 'https://bluefin.mov' && link.pathname === '/' && !link.search &&
+        link.hash.startsWith('#bluefin-connect=') ? link.hash.slice('#bluefin-connect='.length) : null
+    })
+    assert(shared, 'Expected one private link from the share sheet')
+    console.log(name,'verified the one-use share-sheet URL')
+    return shared
+  }
+  if (!await page.locator('#pair-advanced').evaluate(el=>el.open)) await page.locator('#pair-advanced summary').tap()
+  await page.locator('#pair-qr').evaluate(img=>img.scrollIntoView({block:'center'}))
   let code
   await until(async () => {
     const image = new Uint8Array(await page.screenshot())
@@ -956,9 +1007,10 @@ try {
   if (env.BLUEFIN_TEST_INVITE_RESTORE === '1') {
     stage = 'Restore verified Home while a 24-hour invitation is open'
     await a.touchscreen.tap(307,29)
+    await a.locator('#pair-duration summary').tap()
     await a.locator('#pair-expiry').selectOption('86400')
     await a.locator('#pair-show').tap()
-    await a.locator('#pair-qr[src]').waitFor()
+    await a.locator('#pair-qr[src]').waitFor({state:'attached'})
     const original = await a.locator('#pair-link').inputValue()
     assert(original.length > 0)
     // Hold only this test's disposable library. A retry must preserve the
@@ -980,7 +1032,7 @@ try {
     await loadClient(a)
     await verifyMedia(a,'Restored library with invitation open')
     await a.touchscreen.tap(307,29)
-    await a.locator('#pair-qr[src]').waitFor()
+    await a.locator('#pair-qr[src]').waitFor({state:'attached'})
     assert(original === await a.locator('#pair-link').inputValue(), 'Invitation changed on reload')
     stage = 'Close Connect and play from the restored Home with the invitation still active'
     await a.locator('#pair-close').tap()

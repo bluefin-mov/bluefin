@@ -8,10 +8,13 @@ fn exact_service_and_lifetime() {
     let requested: u8 = kani::any();
     let Some(scope) = Scope::decode(tag) else { assert!(tag == 0 || tag > 21); return };
     let Some(action) = Scope::decode(requested) else { return };
-    let owner = Subject { account: [1;32], endpoint: [2;32] };
-    let peer = Subject { account: [kani::any();32], endpoint: [kani::any();32] };
+    // The owner lookup, authenticated peer and stored pair are independent.
+    // Quantify each byte so agreement on a prefix cannot stand in for identity.
+    let subject = || Subject { account: kani::any(), endpoint: kani::any() };
+    let owner = subject();
+    let peer = subject();
     let generation: u64 = kani::any();
-    let grant = Grant { id: [3;32], issuer: owner, subject: peer, resource: [4;32], scope,
+    let grant = Grant { id: kani::any(), issuer: subject(), subject: subject(), resource: kani::any(), scope,
         generation, not_before_ms: kani::any(), expires_ms: kani::any() };
     let now: u64 = kani::any();
     let live = match kani::any::<u8>() {
@@ -19,16 +22,24 @@ fn exact_service_and_lifetime() {
         1 => Liveness::Revoked,
         _ => Liveness::Active { generation: kani::any() },
     };
-    let resource = [kani::any();32];
+    let resource: [u8; 32] = kani::any();
     let present: bool = kani::any();
     let ok = authorize(present.then_some(&grant), owner, peer, resource, action, now, live);
     assert_eq!(tag, scope as u8);
     assert_eq!(requested, action as u8);
     if ok {
         assert!(present && tag == requested && resource == grant.resource, "exact action and resource");
+        assert!(grant.issuer.account == owner.account && grant.issuer.endpoint == owner.endpoint,
+                "exact owner identity");
+        assert!(grant.subject.account == peer.account && grant.subject.endpoint == peer.endpoint,
+                "exact authenticated peer");
+        assert!(grant.id != [0; 32] && resource != [0; 32], "nonzero grant and resource");
+        assert!(owner.account != [0; 32] && owner.endpoint != [0; 32]
+                && peer.account != [0; 32] && peer.endpoint != [0; 32], "nonzero identities");
         assert!(generation != 0 && live == Liveness::Active { generation }, "live revision");
         assert!(grant.not_before_ms <= now && now < grant.expires_ms, "half-open lifetime");
         assert!(requested != 1 || owner == peer, "ownership is never delegated");
+        assert!(requested != 18 || owner == peer, "private files require the exact owner");
         assert!(requested != 3 || owner.endpoint != peer.endpoint, "enrollment requires another key");
         if matches!(requested, 1..=4 | 10..=15 | 19..=21) {
             assert!(owner.account == peer.account, "account boundary");

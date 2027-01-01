@@ -955,6 +955,25 @@ mod tests {
             assert!(Arc::ptr_eq(&old.account, &live.tips[id].account));
         }
         assert!(next(original.clone()).is_err());
+
+        // A real signed extension can keep the remaining binding. It cannot
+        // swap it for the withdrawn one, even though the grant count is equal.
+        let ledger = &mut owners[0].0;
+        let request = bluefin_mesh_connect::membership::Request::prepare(
+            ledger.checkpoint().head,
+            &key(),
+            &key(),
+            Role::Player,
+        )
+        .unwrap();
+        let change = ledger.approve(Action::Enroll(Box::new(request))).unwrap();
+        let mut successor = narrowed.clone();
+        successor["accounts"][0]["checkpoint"] = json!(ledger.commit(&change).unwrap());
+        successor["accounts"][0]["history"] = json!(ledger.history(3).unwrap());
+        assert!(next(successor.clone()).is_ok());
+        successor["accounts"][0]["bindings"][0] = original["accounts"][0]["bindings"][0].clone();
+        assert!(next(successor).is_err());
+
         // A signed successor changes the account tip. A concurrent branch,
         // a stale tip and a revived binding must each be refused.
         let (ledger, device) = &mut owners[1];
