@@ -413,17 +413,11 @@ stay inside it. Installed web apps use the standalone viewport.
 
 Video rooms extend behind Safari’s floating bars. The controls stay
 inside the visible area. Starting video by touch also requests browser
-fullscreen when the browser permits it. Tap the four corners beside Play.
-**Full screen TV** brings the TV forward and keeps its proportions.
-Tap again to return.
-
-On iPhones with video-only fullscreen, **Full screen room** shows the
-rendered room in the system player. Bluefin sends frames locally from
-the room canvas and keeps audio on the original video. Nothing is recorded
-or uploaded. Swipe down to return to the interactive controls, seek or
-look around. Use **View → Fill with TV** to enlarge the TV in the page.
-If the video or captions need their own display layer, Bluefin keeps
-the room in the page. **Native** always opens the original video.
+fullscreen when the browser permits it. Tap the TV in the room or choose
+**Full screen** beside **Picture in Picture** to open the original video
+with the device's playback controls. Dismiss fullscreen to return to the
+same room. **View → Fill with TV** changes the framing inside the room.
+The video stays on the original decoder in all three views.
 
 On browsers that expose the Fullscreen API, choose **Full screen** in
 **More**. This action includes native video and dialogs in the same

@@ -550,6 +550,7 @@ struct RoomPlayer: View {
     private var outputs: [String] {
         layout.outputs.filter { key in
             switch key {
+            case "expand": return true
             case "pip": return AVPictureInPictureController.isPictureInPictureSupported()
             case "airplay": return !television
             case "party": return playback != nil
@@ -574,7 +575,7 @@ struct RoomPlayer: View {
         case "rewind": seek(position - PlayerJumpDuration.seconds(jumpBackward))
         case "forward": seek(position + PlayerJumpDuration.seconds(jumpForward))
         case "cc": captions.toggle()
-        case "expand":
+        case "room-immersion":
             expanded.toggle()
             if !expanded { options.fill = false }
             visible = false
@@ -603,7 +604,7 @@ struct RoomPlayer: View {
             focus = "play"
             visible = false
             options.powerOff = false
-        case "system":
+        case "system", "expand":
             resumeNative = player.rate > 0
             native = true
             visible = false
@@ -799,7 +800,8 @@ struct RoomPlayer: View {
         case "cc": return "Closed captions"
         case "rewind": return "Jump back " + (PlayerJumpDuration.normalized(jumpBackward) ?? "10") + " seconds"
         case "forward": return "Jump forward " + (PlayerJumpDuration.normalized(jumpForward) ?? "10") + " seconds"
-        case "expand": return expanded ? "Exit full screen room" : "Full screen room"
+        case "expand": return "Full screen"
+        case "room-immersion": return expanded ? "Show room interface" : "Hide room interface"
         case "minimize": return "Minimize TV"
         case "collapse": return "Minimize to mini player"
         case "close": return "Close player"
@@ -874,7 +876,8 @@ struct RoomPlayer: View {
         case "play": return playing ? "pause.fill" : "play.fill"
         case "rewind": return "gobackward"
         case "forward": return "goforward"
-        case "expand": return expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+        case "expand": return "arrow.up.left.and.arrow.down.right"
+        case "room-immersion": return expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
         case "picture": return "cube"
         case "lighting": return "lightbulb"
         case "collapse", "minimize": return "chevron.down"
@@ -891,7 +894,7 @@ struct RoomPlayer: View {
     private func selected(_ key: String) -> Bool {
         switch key {
         case "cc": return captions.enabled
-        case "expand": return expanded
+        case "room-immersion": return expanded
         case "power": return options.light > 0
         case "auto": return options.autoWhite
         case "fade": return options.light < 0
@@ -1729,7 +1732,9 @@ private extension RoomPlayer {
         if episodeControls { keys.append("autoplay") }
         #if BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS
         let otherTools = toolbar.filter { $0 != "native" && !roomTools.contains($0) }
-        return keys + ["native"] + otherTools + (flat ? [] : ["expand"]) + ["system"]
+        // Older room libraries still provide Full Screen in transport.
+        let fallback = outputs.contains("expand") ? [String]() : ["system"]
+        return keys + ["native"] + otherTools + (flat ? [] : ["room-immersion"]) + fallback
         #else
         return keys + ["system"]
         #endif

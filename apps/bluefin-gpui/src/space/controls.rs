@@ -551,7 +551,7 @@ impl Scene {
     fn capture_panel(&self, fraction: [f32; 2]) -> Option<()> {
         let doc = self.root.owner_document()?;
         let source = doc
-            .query_selector("canvas:not(#bf-room canvas):not(#bf-room-output)")
+            .query_selector("canvas:not(#bf-room canvas)")
             .ok()??
             .dyn_into::<HtmlCanvasElement>()
             .ok()?;

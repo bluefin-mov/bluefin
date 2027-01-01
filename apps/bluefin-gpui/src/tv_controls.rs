@@ -847,7 +847,7 @@ impl Controls {
                 }
                 if matches!(
                     action.as_str(),
-                    "minimize" | "collapse" | "room" | "native" | "pip" | "rotate" | "move"
+                    "minimize" | "collapse" | "room" | "expand" | "native" | "pip" | "rotate" | "move"
                 ) {
                     tray(&panel, "playback");
                 }
@@ -932,11 +932,7 @@ impl Controls {
                             Update::State
                         }
                     }
-                    "expand" => {
-                        expand(&v);
-                        Update::State
-                    }
-                    "native" => {
+                    "expand" | "native" => {
                         presentation::open(&v);
                         Update::State
                     }
@@ -1258,23 +1254,12 @@ pub(crate) fn place(video: &HtmlVideoElement, area: Bounds<Pixels>, options: Opt
         flag(&e, "disabled", !available);
     }
     playback_state(&root, video);
-    if let Some(e) = button("expand") {
-        let _ = e.set_attribute(
-            "aria-label",
-            if full {
-                "Exit full screen TV"
-            } else {
-                "Full screen TV"
-            },
-        );
-    }
     for (name, on) in [
         ("auto", options.auto),
         ("lines", options.lines),
         ("curve", options.curved),
         ("move", options.pan),
         ("cc", active),
-        ("expand", full),
     ] {
         if let Some(e) = button(name) {
             let _ = e.set_attribute("aria-pressed", if on { "true" } else { "false" });

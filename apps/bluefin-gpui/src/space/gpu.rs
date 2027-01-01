@@ -673,7 +673,6 @@ impl Pass {
             && picture
             && w as u64 * h as u64 <= 4_200_000
             && s.shutdown() == 0.
-            && s.presentation.borrow().is_none()
             && !s.remote.browse.get()
             && !s.root.has_attribute("data-composite")
             && !s.root.has_attribute("data-display-only")

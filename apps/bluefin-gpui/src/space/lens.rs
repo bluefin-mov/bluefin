@@ -196,7 +196,6 @@ impl Optics {
     ) {
         if !s.root.has_attribute("data-glass")
             || !s.root.has_attribute("data-ready")
-            || s.presentation.borrow().is_some()
             || s.root.has_attribute("data-composite")
             || s.root.has_attribute("data-party")
         {

@@ -48,33 +48,6 @@ impl Layout {
         }
         safe
     }
-    fn presentation(s: &Scene, w: f32, h: f32) -> Self {
-        let win = web_sys::window().unwrap();
-        let (w, h) = if let Ok(screen) = win.screen()
-            && let (Ok(a), Ok(b)) = (screen.width(), screen.height())
-            && a > 0
-            && b > 0
-        {
-            let (short, long) = (a.min(b) as f32, a.max(b) as f32);
-            let [left, top, right, bottom] = Self::safe_area(s);
-            if win
-                .match_media("(orientation: landscape)")
-                .ok()
-                .flatten()
-                .is_some_and(|m| m.matches())
-            {
-                ((long - left - right).max(short), short)
-            } else {
-                (short, (long - top - bottom).max(short))
-            }
-        } else {
-            (w, h)
-        };
-        Self {
-            extent: [w, h],
-            picture: [0., 0., w, h],
-        }
-    }
     fn measure(s: &Scene, w: f32, h: f32) -> Self {
         // The room uses a stable document-sized backing on mobile Safari.
         // Inset just the controls into the live visual viewport. Recompute
@@ -878,7 +851,6 @@ impl Renderer {
                     && s.look.get() == [0., 0.]
                     && s.zoom.get() == 1.
                     && s.spin.get() == 0.
-                    && s.presentation.borrow().is_none()
                     && !s.root.has_attribute("data-edit")
                     && !s.root.has_attribute("data-fill-tv");
                 flag(v, "data-room-plane", gpu.browser_picture || composite && s.song.is_none());
@@ -1091,21 +1063,10 @@ impl Renderer {
     }
     pub fn flat(&mut self, s: &Scene) -> bool {
         let c = &s.canvas;
-        let (mut w, mut h) = (
+        let (w, h) = (
             c.client_width().max(1) as f32,
             c.client_height().max(1) as f32,
         );
-        let native = s.presentation.borrow().is_some();
-        if native {
-            let layout = s.layout.get().unwrap_or_else(|| {
-                // AVKit fits wide content between the sensor cutouts. Render
-                // at that aspect so we do not also letterbox top and bottom.
-                let layout = Layout::presentation(s, w, h);
-                s.layout.set(Some(layout));
-                layout
-            });
-            [w, h] = layout.extent;
-        }
         let density = web_sys::window().map_or(1., |w| w.device_pixel_ratio() as f32);
         let density = if matches!(&self.driver, Driver::Gl(gl) if gl.software) {
             density.min(1.)

@@ -21,7 +21,6 @@ mod gpu;
 mod lens;
 mod lounge;
 mod party;
-mod presenter;
 mod render;
 mod show;
 mod voice;
@@ -125,7 +124,6 @@ struct Scene {
     canvas: HtmlCanvasElement,
     layout: Cell<Option<render::Layout>>,
     controls_changed: Cell<bool>,
-    presentation: RefCell<Option<presenter::Presentation>>,
     video: HtmlVideoElement,
     screen: bool,
     #[cfg(feature = "static-site")]
@@ -626,7 +624,7 @@ impl Scene {
                 },
             );
         }
-        for key in ["play", "rewind", "forward", "native"] {
+        for key in ["play", "rewind", "forward", "native", "expand"] {
             if let Some(b) = self.button(key) {
                 flag(&b, "disabled", follower);
             }
@@ -646,18 +644,6 @@ impl Scene {
         }
         if let Some(b) = self.button("zoom-tv") {
             flag(&b, "hidden", television::expanded(&self.video));
-        }
-        if let Some(b) = self.button("expand") {
-            let full = television::expanded(&self.video);
-            let _ = b.set_attribute("aria-pressed", if full { "true" } else { "false" });
-            let _ = b.set_attribute(
-                "aria-label",
-                if full {
-                    "Exit full screen room"
-                } else {
-                    "Full screen room"
-                },
-            );
         }
         if let Some(b) = self.button("cc") {
             flag(
@@ -854,7 +840,7 @@ impl Scene {
         self.faded.set(self.lamp.get()[3]);
         self.first_frame.set(RoomFrame::Needed);
         let _ = self.root.remove_attribute("data-interior");
-        if self.screen && self.song.is_none() && self.presentation.borrow().is_none() {
+        if self.screen && self.song.is_none() {
             flag(&self.video, "data-room-warming", true);
             flag(&self.root, "data-warming", true);
         }
@@ -1034,10 +1020,6 @@ impl Scene {
                     return;
                 }
                 renderer.update(self);
-                if self.presentation.borrow().is_some() && self.root.has_attribute("data-composite")
-                {
-                    self.stop_presentation(false);
-                }
                 if let Some(session) = xr.as_ref() {
                     renderer.stereo(&frame, session);
                 } else {
@@ -1285,9 +1267,6 @@ impl Scene {
             || (kind == "emptied" && self.video.has_attribute("data-hls-managed"))
         {
             return;
-        }
-        if kind == "pagehide" {
-            self.stop_presentation(false);
         }
         if kind == "pagehide" || kind == "emptied" || kind == "error" {
             party::leave(self);
@@ -1561,8 +1540,11 @@ impl Scene {
                     .max(self.canvas.client_height())
                     .max(1) as f32;
                 let factor = 1.64 / (span * self.zoom.get().max(1.));
+                // A thumb often rolls a few CSS pixels on release. Keep that
+                // within the tap gesture, without reducing mouse precision.
+                let slop = if e.pointer_type() == "touch" { 10. } else { 4. };
                 if matches!(kind.as_str(), "pointermove" | "pointerup")
-                    && (ax - x).hypot(ay - y) >= 4.
+                    && (ax - x).hypot(ay - y) >= slop
                 {
                     if self.tap.get() {
                         self.look_around();
@@ -1594,7 +1576,6 @@ impl Scene {
                             && matches!(hit, Some(camera::Target::Television))
                             && self.song.is_none() && !self.follower()
                         {
-                            self.stop_presentation(false);
                             host::presentation::open(&self.video);
                             return;
                         }
@@ -1701,16 +1682,6 @@ impl Scene {
                     });
                     self.tray(if active { "playback" } else { k });
                 }
-                "expand" if self.presentation.borrow().is_some() => (),
-                "expand" if !television::expanded(&self.video) && self.video_only_fullscreen() => {
-                    if self.present().is_none() {
-                        television::expand(&self.video);
-                    }
-                }
-                "expand" => {
-                    flag(&self.root, "data-fill-tv", false);
-                    television::expand(&self.video);
-                }
                 "receiver" | "walk" => {
                     self.walk_mode.set(false);
                     self.receiver.set(k == "receiver");
@@ -1757,7 +1728,9 @@ impl Scene {
                     flag(&self.root, "data-idle", false);
                     self.activity.set(motion::now());
                 }
-                "native" => {
+                // The decoded movie owns fullscreen. Capturing the portrait room
+                // canvas would give WebKit a second, silent, background-frozen video.
+                "expand" | "native" if self.screen && !self.follower() => {
                     host::presentation::open(&self.video);
                 }
                 "play" if self.remote.browse.get() || self.remote.off.get() => {
@@ -1935,7 +1908,6 @@ impl Gallery {
             canvas,
             layout: Cell::new(None),
             controls_changed: Cell::new(true),
-            presentation: RefCell::new(None),
             video: media.clone(),
             screen,
             #[cfg(feature = "static-site")]
@@ -2198,7 +2170,6 @@ impl Drop for Gallery {
         let s = &self.scene;
         s.closed.set(true);
         host::presentation::back_to_room(&s.video);
-        s.presentation.take();
         party::leave(s);
         if let Some(session) = s.xr.borrow_mut().take() {
             session.end();

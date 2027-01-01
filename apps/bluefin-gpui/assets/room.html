@@ -37,7 +37,6 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
  align-items:center;visibility:visible;pointer-events:auto;color:white;background:#101a2ab8;backdrop-filter:blur(16px);
  height:44px;border:1px solid #ffffff47;border-radius:22px;font:600 14px system-ui;padding:0 16px
 }
-#bf-room-output {position:fixed;left:0;top:0;width:1px;height:1px;pointer-events:none}
 #bf-room[data-composite] :is([data-key=vr],[data-key=ar],[data-key=curve]) {display:none}
 
 #bf-room {
@@ -261,7 +260,7 @@ video[data-room-warming]:not(:fullscreen):not([data-native-player]) {
   <div class="head">
     <div class="group"><button data-tv data-key="minimize" aria-label="Minimize TV"><svg viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></button><button data-key="close" aria-label="Back to player"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>Player</button></div>
     <div class="picker"><span class="name" aria-live="polite"></span></div>
-    <div class="group outputs"><button data-tv data-key="pip" title="Picture in Picture" aria-label="Picture in Picture"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><rect x="11" y="10" width="8" height="7" rx="1" fill="currentColor" stroke="none"/></svg></button><button data-tv data-key="airplay" aria-label="AirPlay" title="AirPlay"><svg viewBox="0 0 24 24"><path d="M5 18H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-1M6 22l6-8 6 8Z"/></svg></button><button data-key="party" aria-label="Watch together" title="Watch together"><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2 20v-2a7 6 0 0 1 14 0v2ZM16 5a3.5 3.5 0 0 1 0 7m2 2q4 1 4 6"/></svg><span>Together</span></button><button data-key="mic"><span class="closed-mic">Mic off</span><span class="open-mic">Mic on</span></button></div>
+    <div class="group outputs"><button data-tv data-key="expand" aria-label="Full screen" title="Open video in the device player"><svg viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6"/></svg></button><button data-tv data-key="pip" title="Picture in Picture" aria-label="Picture in Picture"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><rect x="11" y="10" width="8" height="7" rx="1" fill="currentColor" stroke="none"/></svg></button><button data-tv data-key="airplay" aria-label="AirPlay" title="AirPlay"><svg viewBox="0 0 24 24"><path d="M5 18H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-1M6 22l6-8 6 8Z"/></svg></button><button data-key="party" aria-label="Watch together" title="Watch together"><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2 20v-2a7 6 0 0 1 14 0v2ZM16 5a3.5 3.5 0 0 1 0 7m2 2q4 1 4 6"/></svg><span>Together</span></button><button data-key="mic"><span class="closed-mic">Mic off</span><span class="open-mic">Mic on</span></button></div>
   </div>
   <div class="guide"><span>Drag to look around · Pinch or scroll to zoom</span><button data-key="center" aria-label="Center view" title="Center view"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><path d="M12 1v5m0 12v5M1 12h5m12 0h5"/></svg>Center</button></div>
   <div class="deck">

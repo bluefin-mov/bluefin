@@ -162,6 +162,8 @@ try {
         await page.waitForFunction(() => document.querySelector('video[data-bluefin-direct]')?.currentTime > 0.4)
         assert.equal(await clip.evaluate(v => v.controls), false)
         const directTransport = page.locator('#bf-tv[data-flat]')
+        assert(await directTransport.locator('[data-action=expand]').evaluate(e =>
+          e.nextElementSibling?.dataset.action === 'pip'))
         assert(await directTransport.locator('[data-action=play]').isVisible())
         assert(await directTransport.locator('input[aria-label=Seek]').isVisible())
         await directTransport.locator('[data-action=play]').click()
@@ -232,9 +234,18 @@ try {
           const box = button.getBoundingClientRect()
           const x = box.left + box.width / 2, y = box.top + box.height / 2
           if (!button.contains(document.elementFromPoint(x,y))) throw Error('Back is covered')
+          // The compositor may still be retiring the room between
+          // hit testing and delivery. Retry only a measured wake tap.
+          window.exitTapAction = null
+          document.addEventListener('pointerdown', event => {
+            window.exitTapAction = event.target.closest('[data-action]')?.dataset.action
+          }, {capture:true, once:true})
           return {x,y}
         })
         await page.touchscreen.tap(exit.x, exit.y)
+        if (await page.evaluate(() => window.exitTapAction === 'show')) {
+          await page.touchscreen.tap(exit.x, exit.y)
+        }
         await page.waitForFunction(() => !document.querySelector('video[src^="blob:"]'))
         await page.waitForTimeout(450)
         return
@@ -257,6 +268,23 @@ try {
         assert(await scene.evaluate(e => e === document.getElementById('bf-room')))
         assert(await decoder.evaluate((v,url) => v.isConnected && v.currentSrc === url,beforeNative.url))
         console.log('TV tap entered native fullscreen and returned to the same playing decoder and room.')
+        // Fullscreen and PiP must be neighbors on both surfaces. WebKit
+        // must never receive a muted second player capturing the room.
+        const expand = page.locator('#bf-room [data-key=expand]')
+        assert(await expand.evaluate(e => e.nextElementSibling?.dataset.key === 'pip'))
+        if (await scene.evaluate(r => r.hasAttribute('data-idle'))) {
+          await page.touchscreen.tap(22,190)
+          await page.waitForSelector('#bf-room:not([data-idle])')
+        }
+        await expand.tap()
+        await page.waitForFunction(v => document.fullscreenElement === v,decoder)
+        assert(!await page.locator('#bf-room-output').count())
+        const second = await decoder.evaluate(v=>v.currentTime)
+        await page.evaluate(() => document.exitFullscreen())
+        await page.waitForFunction(([v,t]) => !v.hasAttribute('data-native-player')
+          && !v.paused && v.currentTime > t + 1, [decoder,second])
+        assert(await scene.evaluate(e => e === document.getElementById('bf-room')))
+        console.log('Full screen beside PiP used the movie decoder and returned to the mounted room.')
         const counts = await decoder.evaluate(async video => {
           const canvas = document.querySelector('#bf-room canvas')
           const queue = GPUQueue.prototype
@@ -406,7 +434,7 @@ try {
         const src = v.currentSrc, time = v.currentTime, object = v.srcObject
         const original = v.webkitEnterFullscreen
         v.webkitEnterFullscreen = () => v.dispatchEvent(new Event('webkitbeginfullscreen'))
-        document.querySelector('#bf-room [data-key=native]').click()
+        document.querySelector('#bf-room [data-key=expand]').click()
         const entered = v.getAttribute('data-native-player') === 'fullscreen'
         v.dispatchEvent(new Event('webkitendfullscreen'))
         const returned = !v.hasAttribute('data-native-player') && document.getElementById('bf-room') === room

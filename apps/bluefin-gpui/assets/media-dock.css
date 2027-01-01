@@ -88,7 +88,7 @@
   background-image:radial-gradient(circle at var(--press,50% 30%),#8088a559,transparent 42px);
   box-shadow:inset 0 0 0 1px var(--bf-player-edge);
 }
-:is(#bf-tv,#bf-room) [hidden],:is(#bf-tv,#bf-room):not([data-seekable]) .skip,:is(#bf-tv,#bf-room):not([data-seekable]) [data-guide=next],:is(#bf-tv,#bf-room):not([data-paused]) .play,:is(#bf-tv,#bf-room)[data-paused] .pause,:is(#bf-tv,#bf-room):not([data-expanded]) .shrink,:is(#bf-tv,#bf-room)[data-expanded] .grow {display:none!important}
+:is(#bf-tv,#bf-room) [hidden],:is(#bf-tv,#bf-room):not([data-seekable]) .skip,:is(#bf-tv,#bf-room):not([data-seekable]) [data-guide=next],:is(#bf-tv,#bf-room):not([data-paused]) .play,:is(#bf-tv,#bf-room)[data-paused] .pause {display:none!important}
 :is(#bf-tv[data-away],#bf-room[data-idle]) .bar {opacity:0;transform:translateY(4px)}
 @media(hover:hover){
  :is(#bf-tv,#bf-room) .bar button:not(:disabled,.primary):hover {box-shadow:inset 0 0 0 1px var(--bf-player-edge)}
