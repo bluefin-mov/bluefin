@@ -242,6 +242,7 @@ struct LiveProgram: Codable, Hashable, Identifiable {
     var StartDate: String?
     var EndDate: String?
     var IsSports: Bool?
+    var BluefinVerifiedUntil: Int64?
     var EpisodeTitle: String?
     var ChannelName: String?
     var ImageTags: [String: String]?

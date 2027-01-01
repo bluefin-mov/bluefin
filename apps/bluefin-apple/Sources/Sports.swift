@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SportsHomeSection: View {
     @ObservedObject var sports: SportsStore
+    @EnvironmentObject private var store: LibraryStore
     var body: some View {
         if let feed = sports.feed {
             TimelineView(.periodic(from: .now, by: 60)) { timeline in
@@ -19,7 +20,7 @@ struct SportsHomeSection: View {
                                 ForEach(options.prefix(8)) { option in
                                     SportsWatchButton(option: option) {
                                         SportsHomeCard(option: option, now: timeline.date)
-                                    }.bluefinMediaCardStyle()
+                                    }.bluefinMediaCardStyle().id(option.id + store.accountContext.uuidString)
                                 }
                             }.padding(.horizontal, 24).padding(.vertical, 16)
                         }
@@ -42,7 +43,7 @@ private struct SportsHomeCard: View {
         #endif
     }
     var body: some View {
-        let airing = option.isAiring(on: now)
+        let airing = option.canWatch(on: now)
         VStack(alignment: .leading, spacing: 12) {
             ZStack {
                 if let teams = option.event?.competitors, !teams.isEmpty {
@@ -89,23 +90,39 @@ struct SportsWatchButton<Content: View>: View {
     @ViewBuilder let label: () -> Content
     @EnvironmentObject private var store: LibraryStore
     @State private var watching = false
+    @State private var accountContext: UUID?
 
     var body: some View {
-        let context = store.accountContext
         Button {
-            guard let id = option.channel_id, option.isAiring(on: Date()),
+            let context = accountContext
+            guard context == store.accountContext, !store.signingOut else { return }
+            guard let id = option.channel_id, option.canWatch(on: Date()),
                   store.session != nil, !store.preview else { watching = true; return }
             Task {
-                guard context == store.accountContext, !store.signingOut, store.session != nil else { return }
-                guard option.isAiring(on: Date()) else { watching = true; return }
+                guard context == store.accountContext, !store.signingOut, store.session != nil, !store.preview else { return }
+                guard option.canWatch(on: Date()) else { watching = true; return }
                 await store.play(MediaItem(Id: id, Name: option.channel_name ?? "Live channel", Type: "TvChannel"))
             }
         } label: { label() }
         .disabled(store.startingPlayback)
-        .contextMenu { Button("Where to watch") { watching = true } }
-        .accessibilityAction(named: "Where to watch") { watching = true }
-        .sheet(isPresented: $watching) { SportsWatchSheet(option: option).environmentObject(store) }
-        .onChange(of: store.accountContext) { _ in watching = false }
+        .contextMenu {
+            Button("Where to watch") {
+                guard accountContext == store.accountContext, !store.signingOut else { return }
+                watching = true
+            }
+        }
+        .accessibilityAction(named: "Where to watch") {
+            guard accountContext == store.accountContext, !store.signingOut else { return }
+            watching = true
+        }
+        .sheet(isPresented: $watching) {
+            if accountContext == store.accountContext, !store.signingOut {
+                SportsWatchSheet(option: option).environmentObject(store)
+            }
+        }
+        .onAppear { accountContext = store.accountContext }
+        .onChange(of: store.accountContext) { _ in watching = false; accountContext = nil }
+        .onChange(of: store.signingOut) { if $0 { watching = false; accountContext = nil } }
     }
 }
 
@@ -113,6 +130,7 @@ struct SportsBroadcastRow: View {
     let option: SportsOption
     @EnvironmentObject private var store: LibraryStore
     @State private var watching = false
+    @State private var accountContext: UUID?
     @Environment(\.timeZone) private var timeZone
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -140,17 +158,26 @@ struct SportsBroadcastRow: View {
             if let date = option.scheduleDate {
                 Text(SportsSchedule.label(date, timeZone: timeZone)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
-            Button { watching = true } label: { Label("Where to watch", systemImage: "tv") }.buttonStyle(.bordered)
+            Button {
+                guard accountContext == store.accountContext, !store.signingOut else { return }
+                watching = true
+            } label: { Label("Where to watch", systemImage: "tv") }.buttonStyle(.bordered)
             if let channel = option.channel_name { Text(channel).font(.subheadline).foregroundStyle(.secondary) }
             if let status = option.recording_status { Text(status).font(.caption).foregroundStyle(.secondary) }
-            if option.canOpenChannel, let id = option.channel_id {
-                MediaNavigationLink(destination: .channel(MediaItem(Id: id, Name: option.channel_name ?? "Live channel", Type: "TvChannel"))) {
+            if option.canOpenChannel, let id = option.channel_id,
+               accountContext == store.accountContext, store.session != nil, !store.signingOut, !store.preview {
+                NavigationLink(destination: LiveChannelView(
+                    channel: MediaItem(Id: id, Name: option.channel_name ?? "Live channel", Type: "TvChannel"),
+                    sportsListing: option)) {
                     Label(option.kind == "UPCOMING" ? "View channel and schedule" : "Open channel", systemImage: "tv")
                 }.buttonStyle(.bordered)
             } else if option.kind == "RECORDING" {
                 NavigationLink(destination: DetailView(item: MediaItem(Id: option.item_id, Name: option.displayTitle, Type: "Recording"))) { Label("Open recording", systemImage: "play.rectangle") }.buttonStyle(.bordered)
             }
         }.sheet(isPresented: $watching) { SportsWatchSheet(option: option).environmentObject(store) }
+        .onAppear { accountContext = store.accountContext }
+        .onChange(of: store.accountContext) { _ in watching = false; accountContext = nil }
+        .onChange(of: store.signingOut) { if $0 { watching = false; accountContext = nil } }
         .padding(18).frame(maxWidth: .infinity, alignment: .leading).background(BluefinStyle.secondaryBackground, in: RoundedRectangle(cornerRadius: 16))
     }
 }

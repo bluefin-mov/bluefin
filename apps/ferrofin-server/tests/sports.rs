@@ -518,7 +518,7 @@ async fn guide_uses_actual_viewer_visibility_and_truthful_states() {
     let repository = ferrofin_core::FerrofinItemPersistenceService::new(db.clone());
     let channel = Uuid::new_v4();
     let now = chrono::Utc::now();
-    sqlx::query("INSERT INTO FerrofinLiveTvChannels (Id,TunerHostId,Name,StreamUrl) VALUES (?,'synthetic','Generic channel','https://example.invalid/never-fetched')").bind(guid_to_db(channel)).execute(db.writer()).await.unwrap();
+    sqlx::query("INSERT INTO FerrofinLiveTvChannels (Id,TunerHostId,Name,Number,StreamUrl) VALUES (?,'synthetic','Generic channel','22.1','https://example.invalid/never-fetched')").bind(guid_to_db(channel)).execute(db.writer()).await.unwrap();
     let mut channel_item = BaseItemEntity {
         id: guid_to_db(channel),
         type_: "MediaBrowser.Controller.LiveTv.LiveTvChannel".into(),
@@ -556,6 +556,20 @@ async fn guide_uses_actual_viewer_visibility_and_truthful_states() {
         });
     }
     repository.save_items(&programs).await.unwrap();
+    // A day of completed events must not displace the current game.
+    let earlier = now - chrono::Duration::hours(10);
+    let ended = now - chrono::Duration::hours(9);
+    sqlx::query(
+        "WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n < 410)
+        INSERT INTO FerrofinLiveTvPrograms (Id,ChannelId,StartDate,EndDate,Title,IsSports)
+        SELECT lower(hex(randomblob(16))), ?, ?, ?, 'Completed event ' || n, 1 FROM rows",
+    )
+    .bind(guid_to_db(channel))
+    .bind(ferrofin_db::store::datetime_to_db(earlier))
+    .bind(ferrofin_db::store::datetime_to_db(ended))
+    .execute(db.writer())
+    .await
+    .unwrap();
     let (status, _, feed) = call(&router, "GET", HOME, Some(&token), &[], vec![]).await;
     assert_eq!(status, StatusCode::OK, "{feed}");
     let listings = feed["local_broadcasts"].as_array().unwrap();
@@ -570,6 +584,85 @@ async fn guide_uses_actual_viewer_visibility_and_truthful_states() {
     assert!(listings.iter().all(|l| l["playback_verified"] == false));
     assert_eq!(feed["games"], json!([]));
     assert_eq!(feed["providers"], json!([]));
+    assert_eq!(listings[0]["channel_name"], "Generic channel");
+    assert!(listings[0].get("signal_state").is_none());
+    // Only the child has a signal file. No mutation of the shared environment
+    // or reliance on a household tuner during parallel tests.
+    if let Some(folder) = std::env::var_os("BLUEFIN_TEST_GUIDE_SCRATCH") {
+        let dir = std::path::PathBuf::from(folder);
+        let snapshot = dir.join("signals.json");
+        assert_eq!(
+            std::env::var_os("BLUEFIN_SPORTS_SIGNAL_FILE").as_deref(),
+            Some(snapshot.as_os_str())
+        );
+        // Use a fresh directory owned by this child process.
+        let checked = now.timestamp();
+        let data = json!({"schema":1, "generated_at":checked, "entries":[{
+            "channel_number":"22.1", "channel_name":"Generic channel", "program_title":"Generic listing 0",
+            "start":checked-3600,"end":checked+3600,"checked":checked,"audio_video_decoded":true
+        }]});
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&snapshot)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, data.to_string().as_bytes()))
+            .unwrap();
+        let (status, _, feed) = call(&router, "GET", HOME, Some(&token), &[], vec![]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            feed["local_broadcasts"][0]["playback_verified"], true,
+            "{feed}"
+        );
+        assert_eq!(feed["local_broadcasts"][0]["verified_until"], checked + 180);
+        assert_eq!(feed["local_broadcasts"][1]["playback_verified"], false);
+        let (status, _, guide) = call(
+            &router,
+            "GET",
+            "/LiveTv/Programs?Fields=ChannelInfo&IsAiring=true",
+            Some(&token),
+            &[],
+            vec![],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{guide}");
+        let current = guide["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["Name"] == "Generic listing 0")
+            .unwrap();
+        assert_eq!(current["BluefinVerifiedUntil"], checked + 180, "{current}");
+        std::fs::remove_file(&snapshot).unwrap();
+    }
+    for (label, expected) in [
+        ("Local broadcaster • Checking for signal", Some("pending")),
+        (
+            "Local broadcaster (SIGNAL UNAVAILABLE)",
+            Some("unavailable"),
+        ),
+        ("Local broadcaster", None),
+    ] {
+        sqlx::query("UPDATE FerrofinLiveTvChannels SET Name=? WHERE Id=?")
+            .bind(label)
+            .bind(guid_to_db(channel))
+            .execute(db.writer())
+            .await
+            .unwrap();
+        let (status, _, snapshot) = call(&router, "GET", HOME, Some(&token), &[], vec![]).await;
+        assert_eq!(status, StatusCode::OK);
+        let current = &snapshot["local_broadcasts"][0];
+        assert_eq!(current["item_id"], listings[0]["item_id"]);
+        assert_eq!(current["signal_state"].as_str(), expected);
+        assert_eq!(
+            current["kind"],
+            if expected.is_some() {
+                "UNKNOWN"
+            } else {
+                "ON_NOW"
+            }
+        );
+        assert_eq!(snapshot["local_broadcasts"][1]["kind"], "UPCOMING");
+    }
     let mut policy = call(
         &router,
         "GET",
@@ -992,4 +1085,28 @@ async fn provider_feeds_and_logos_use_real_authenticated_http() {
     stop.send(()).unwrap();
     server.await.unwrap();
     retire(wired).await;
+}
+
+#[test]
+fn decoded_airing_reaches_both_sports_and_live_tv() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "guide_uses_actual_viewer_visibility_and_truthful_states",
+            "--nocapture",
+        ])
+        .env("BLUEFIN_TEST_GUIDE_SCRATCH", dir.path())
+        .env(
+            "BLUEFIN_SPORTS_SIGNAL_FILE",
+            dir.path().join("signals.json"),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
 }

@@ -92,15 +92,53 @@ struct SportsOption: Codable, Identifiable {
     var provenance: String?
     var recording_status: String?
     var playback_verified: Bool?
+    var signal_state: String? = nil
+    var verified_until: Int64? = nil
+    func canWatch(on date: Date) -> Bool {
+        guard playback_verified == true, let until = verified_until, isAiring(on: date) else { return false }
+        let remaining = Double(until) - date.timeIntervalSince1970
+        return remaining > 0 && remaining <= 180
+    }
     var id: String { item_id + ":" + kind }
     var displayTitle: String { event?.name ?? title ?? native_title ?? "Sports broadcast" }
     var stateLabel: String { status.label }
     var canOpenChannel: Bool {
-        ["LIVE", "ON_NOW", "UPCOMING"].contains(kind) && channel_id?.isEmpty == false
+        (["LIVE", "ON_NOW", "UPCOMING"].contains(kind) || (kind == "UNKNOWN" && channelUnavailableReason != nil))
+            && channel_id?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    /// Explicit source evidence only. Missing guide flags and unverified playback
+    /// do not establish an outage for an OTA or upstream channel.
+    var channelUnavailableReason: String? {
+        switch signal_state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "pending": return "This channel is checking for signal. Check its schedule or another broadcaster."
+        case "unavailable": return "This channel is currently unavailable. Check its schedule or another broadcaster."
+        default: break
+        }
+        let labels = [native_title, title, channel_name].compactMap { $0 }
+        if labels.contains(where: { $0.localizedCaseInsensitiveContains("signal unavailable") }) {
+            return "This channel is currently unavailable. Check another broadcaster."
+        }
+        if labels.contains(where: Self.isSignalPlaceholder) {
+            return "This channel is checking for signal. Check its schedule or another broadcaster."
+        }
+        return nil
+    }
+
+    static func isSignalPlaceholder(_ label: String) -> Bool {
+        label.localizedCaseInsensitiveContains("signal unavailable") ||
+        label.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            .range(of: "checking for signal", options: .caseInsensitive) != nil
+    }
+
+    var channelSignalState: String? {
+        let state = signal_state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["pending", "unavailable"].contains(state ?? "") { return state }
+        return channelUnavailableReason == nil ? nil : "pending"
     }
 
     func isAiring(on date: Date) -> Bool {
-        guard canOpenChannel,
+        guard canOpenChannel, channelUnavailableReason == nil,
               let starts = SportsSchedule.date(native_start ?? start),
               let ends = SportsSchedule.date(native_end ?? end) else { return false }
         return starts <= date && date < ends

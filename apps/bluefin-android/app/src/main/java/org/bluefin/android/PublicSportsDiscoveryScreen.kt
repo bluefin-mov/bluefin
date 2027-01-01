@@ -476,9 +476,9 @@ private class DiscoveryNames {
                 TextButton(onClick = {
                     if (current() && entry in model.sportsListings) {
                         retire()
-                        if (entry.airing(java.time.Instant.now())) selectLibraryChannel(entry.channel) else model.select(entry.channel)
+                        model.select(entry.channel)
                     }
-                }) { Text(entry.timeLabel() + " · " + entry.channel.name) }
+                }) { Text("Channel guide · " + entry.timeLabel() + " · " + entry.channel.name) }
             }
         }
     }

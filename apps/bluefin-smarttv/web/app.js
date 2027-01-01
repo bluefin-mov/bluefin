@@ -254,13 +254,36 @@
     var version=epoch;content.appendChild(el('h2','Collections'));
     return readCatalog('/Users/'+encodeURIComponent(user)+'/Views').then(function(result){if(version!==epoch)return;renderItems(rows(result),content);focusFirst(content);});
   }
+  function sportsVerified(game,now){
+    var until=game.verified_until,start=Date.parse(game.native_start||game.start),end=Date.parse(game.native_end||game.end);
+    return ['LIVE','ON_NOW'].indexOf(game.kind)>=0&&game.playback_verified===true&&typeof until==='number'&&Number.isSafeInteger(until)&&
+      until>now/1000&&until-now/1000<=180&&start<=now&&now<end&&
+      ['pending','unavailable'].indexOf(game.signal_state)<0&&
+      !/checking\s+for\s+signal/i.test([game.title,game.native_title,game.channel_name].join(' '));
+  }
   function sports(){
-    var version=epoch;content.appendChild(el('h2','Sports'));
+    var version=epoch,account=token;content.appendChild(el('h2','Sports'));
     return readCatalog('/sports/api/v1/home').then(function(feed){if(version!==epoch)return;
       if(!feed||feed.schema!==1||!Array.isArray(feed.games)||!Array.isArray(feed.local_broadcasts)||feed.presentation_only!==true)throw new Error('Invalid sports feed.');
       feed.games.concat(feed.local_broadcasts).slice(0,200).forEach(function(game){var event=game.event||{},card=el('section',undefined,'sports-card');card.appendChild(el('h3',event.name||game.title||game.native_title||'Sports broadcast'));
         (event.competitors||[]).slice(0,4).forEach(function(team){card.appendChild(el('p',(team.name||team.abbreviation||'')+' '+(team.score||'')));});
-        if(event.detail)card.appendChild(el('p',event.detail));if(/^[a-f0-9-]{32,36}$/i.test(game.channel_id||''))card.appendChild(button(game.channel_name||'Open channel',function(){return details({Id:game.channel_id,Type:'TvChannel'});}));content.appendChild(card);});
+        if(event.detail)card.appendChild(el('p',event.detail));
+        if(/^[a-f0-9-]{32,36}$/i.test(game.channel_id||'')){
+          if(sportsVerified(game,Date.now())){
+            card.appendChild(el('p','Verified live playback'));
+            var watch=button('Watch '+(game.channel_name||'channel'),async function(){
+              if(version!==epoch||account!==token||!sportsVerified(game,Date.now()))throw Error('Refresh Sports to verify this broadcast.');
+              var channel=await readCatalog('/Users/'+encodeURIComponent(user)+'/Items/'+game.channel_id);
+              if(version!==epoch||account!==token||!sportsVerified(game,Date.now())||channel.Id!==game.channel_id||channel.Type!=='TvChannel')throw Error('Refresh Sports to verify this broadcast.');
+              return play(channel);
+            });card.appendChild(watch);
+            var remaining=Math.max(0,Math.min(game.verified_until*1000,Date.parse(game.native_end||game.end))-Date.now());
+            setTimeout(function(){watch.disabled=true;watch.textContent='Refresh Sports to verify playback';},remaining);
+          }
+          card.appendChild(button('Channel guide · '+(game.channel_name||'Live TV'),function(){
+            if(version!==epoch||account!==token)return;return details({Id:game.channel_id,Type:'TvChannel'});
+          }));
+        }content.appendChild(card);});
       if(!feed.games.length&&!feed.local_broadcasts.length)content.appendChild(el('p','Your server has no selected sports events right now.'));
     }).catch(function(error){if(error.status!==404)throw error;return readCatalog('/LiveTv/Programs?UserId='+encodeURIComponent(user)+'&IsSports=true&Limit=40&MinEndDate='+encodeURIComponent(new Date().toISOString())).then(function(value){if(version===epoch)renderItems(rows(value),content);});});
   }

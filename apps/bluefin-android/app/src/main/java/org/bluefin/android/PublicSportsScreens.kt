@@ -74,27 +74,33 @@ private class SportsLoad<T> {
     LaunchedEffect(games) {
         while (true) {
             now = Instant.now()
-            kotlinx.coroutines.delay(30_000)
+            kotlinx.coroutines.delay(1_000)
         }
     }
     val visible = games.filter { it.end > now }
     if (visible.isEmpty()) return
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("On your sports channels", style = MaterialTheme.typography.titleLarge)
+        Text("Sports on your channels", style = MaterialTheme.typography.titleLarge)
+        for ((heading, entries) in listOf(
+            "Verified live playback" to visible.filter { it.canWatch(now) },
+            "Channel guide and schedules" to visible.filterNot { it.canWatch(now) })) {
+        if (entries.isEmpty()) continue
+        Text(heading, style = MaterialTheme.typography.titleMedium)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            items(visible, key = { it.key }) { game ->
+            items(entries, key = { it.key }) { game ->
                 Card(onClick = {
                     if (model.core.account == owner && game in model.sportsListings) {
-                        if (game.airing(Instant.now())) play(game.channel) else model.select(game.channel)
+                        if (game.canWatch(Instant.now())) play(game.channel) else model.select(game.channel)
                     }
                 }, modifier = Modifier.width(252.dp)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(if (game.airing(now)) "Live now" else game.timeLabel(), style = MaterialTheme.typography.labelLarge)
                         Text(game.title, style = MaterialTheme.typography.titleMedium, minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text((if (game.airing(now)) "Watch " else "On ") + game.channel.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text((if (game.canWatch(now)) "Watch " else "Guide · ") + game.channel.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
+        }
         }
     }
 }
@@ -194,7 +200,7 @@ internal object SportsShortcuts {
             LazyRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val visible = shortcuts.take(if (television) 6 else 4).toMutableList()
                 if (visible.none { it.league == league }) visible[visible.lastIndex] = shortcuts.first { it.league == league }
-                items(visible, key = { it.id }) { item ->
+                items(entries, key = { it.id }) { item ->
                     FilterChip(selected = item.league == league, onClick = { choose(item) },
                         label = { Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 180.dp)) })
                 }

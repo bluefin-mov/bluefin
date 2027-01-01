@@ -40,9 +40,9 @@ test('only the selected viewer gets source controls and a scoped recording actio
  c.sportsWatchOptions(box,state.route,game);assert.equal(box.children.length,0);
  await c.loadSportsAirings(state.route,game,get,()=>{});
  c.sportsWatchOptions(box,state.route,game);
- assert.equal(box.children[0].children[0].text,'Where to watch');
+ assert.equal(box.children[0].children[0].text,'Channel guide and recording options');
  assert.equal(box.children[0].children.length,3);
- assert.equal(box.children[0].children[1].children.at(-1).label,'Record');
+ assert.ok(box.children[0].children[1].children.some(child=>child.label==='Record'));
  assert.equal(await c.sportsRecordingAccess(async()=>({Id:item.Id,Policy:{EnableLiveTvManagement:true}}),state.session.user),false);
  await c.loadSportsAirings(state.route,game,async()=>{throw Error('denied');},()=>{});
  assert.equal(state.route.airings.length,0);
@@ -72,4 +72,26 @@ test('a busy guide retries a refused read and cancels on navigation',async()=>{
  attempts=0;
  const pending=ctx.meshRead(read,()=>{},controller.signal);
  controller.abort();await assert.rejects(pending,/cancelled/);assert.equal(attempts,1);
+});
+
+test('Sports direct watch requires a current LIVE event and bounded current server verification',()=>{
+ const {context:c}=harness(),now=Date.now(),live={...game,date:new Date(now-60000).toISOString(),status:{state:'in'}};
+ const current={...item,StartDate:live.date,EndDate:new Date(now+60000).toISOString(),BluefinVerifiedUntil:Math.floor(now/1000)+120};
+ assert.equal(c.sportsVerifiedAiring(live,current,now),true);
+ for(const patch of [{BluefinVerifiedUntil:null},{BluefinVerifiedUntil:String(current.BluefinVerifiedUntil)},
+  {BluefinVerifiedUntil:Math.floor(now/1000)},{BluefinVerifiedUntil:Math.floor(now/1000)+181},
+  {signal_state:'pending'},{signal_state:'unavailable'},{ChannelName:'Checking for signal'}])
+  assert.equal(c.sportsVerifiedAiring(live,{...current,...patch},now),false);
+ assert.equal(c.sportsVerifiedAiring({...live,status:{state:'pre'}},current,now),false);
+ const box=c.node('main');c.programmeActions(box,{...current,BluefinVerifiedUntil:null},false,true,live);
+ assert.equal(box.children.length,0);
+});
+test('Sports expiry is rechecked when selected and after the channel lookup',async()=>{
+ const {context:c,calls}=harness(),now=Date.now(),live={...game,date:new Date(now-60000).toISOString(),status:{state:'in'}};
+ const current={...item,StartDate:live.date,EndDate:new Date(now+60000).toISOString(),BluefinVerifiedUntil:Math.floor(now/1000)+120};
+ const box=c.node('main');c.programmeActions(box,current,false,true,live);
+ assert.equal(box.children[0].label,'Watch now');
+ c.api=async()=>{current.BluefinVerifiedUntil=Math.floor(now/1000)-1;return {Id:item.ChannelId,Type:'TvChannel'};};
+ await assert.rejects(box.children[0].fn,/no longer available/);assert.equal(calls.length,0);
+ await assert.rejects(box.children[0].fn,/verify this broadcast/);assert.equal(calls.length,0);
 });

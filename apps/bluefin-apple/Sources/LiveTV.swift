@@ -155,8 +155,10 @@ struct NativeSportsGuide: View {
 
 struct LiveChannelView: View {
     let channel: MediaItem
+    var sportsListing: SportsOption? = nil
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.bluefinCategoryIsActive) private var active
+    @State private var playbackAccount: UUID?
     @State private var programmes: [LiveProgram] = []
     @State private var failure: String?
     @State private var loading = false
@@ -166,6 +168,14 @@ struct LiveChannelView: View {
     private struct Page: Decodable { var Items: [LiveProgram] }
     private var identity: String {
         "\(store.accountContext)|\(store.session.map(OfflineLibrary.identity) ?? "")|\(channel.Id)|\(retry)"
+    }
+    private var unavailableReason: String? {
+        if let listing = sportsListing, !listing.canWatch(on: Date()) {
+            return listing.channelUnavailableReason ?? "Guide listing only. Waiting for a verified live signal."
+        }
+        return ([channel.title, channel.CurrentProgram?.title ?? ""]
+            .contains(where: SportsOption.isSignalPlaceholder)
+            ? "This channel is checking for signal. Check its schedule or another broadcaster." : nil)
     }
     var body: some View {
         List {
@@ -180,11 +190,20 @@ struct LiveChannelView: View {
                         }
                     }
                 }.padding(.vertical, 8)
-                Button { Task { await store.play(channel) } } label: {
-                    Label("Watch live", systemImage: "play.fill")
+                if let reason = unavailableReason {
+                    Text(reason).foregroundStyle(.secondary)
+                } else {
+                    Button {
+                        let context = playbackAccount
+                        Task {
+                            guard context == store.accountContext, store.session != nil,
+                                  !store.signingOut, !store.preview, unavailableReason == nil else { return }
+                            await store.play(channel)
+                        }
+                    } label: { Label("Watch live", systemImage: "play.fill") }
+                    .buttonStyle(.borderedProminent).tint(BluefinStyle.primaryFill)
+                    .foregroundStyle(BluefinStyle.onPrimary).disabled(store.startingPlayback)
                 }
-                .buttonStyle(.borderedProminent).tint(BluefinStyle.primaryFill)
-                .foregroundStyle(BluefinStyle.onPrimary).disabled(store.startingPlayback)
             }
             Section("Schedule") {
                 if loading { ProgressView("Loading programme schedule") }
@@ -223,6 +242,9 @@ struct LiveChannelView: View {
         .listStyle(.plain)
         .navigationTitle(channel.title)
         .bluefinScreenSurface()
+        .onAppear { playbackAccount = store.accountContext }
+        .onChange(of: store.accountContext) { _ in playbackAccount = nil }
+        .onChange(of: store.signingOut) { if $0 { playbackAccount = nil } }
         .bluefinRefresh { retry = UUID() }
         .task(id: "\(identity)|\(active)") {
             let token = UUID()

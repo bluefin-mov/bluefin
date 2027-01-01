@@ -74,6 +74,7 @@ import UIKit
     private var issued: [UUID: MediaItem] = [:]
     private var programs: [UUID: LiveProgram] = [:]
     private var programKeys: [String: UUID] = [:]
+    private var programSignalStates: [UUID: String] = [:]
     private var scheduled = Set<UUID>()
     private var scheduling = Set<UUID>()
     private struct ProgressReport: Codable, Sendable {
@@ -106,6 +107,7 @@ import UIKit
         issued.removeAll()
         programs.removeAll()
         programKeys.removeAll()
+        programSignalStates.removeAll()
         scheduled.removeAll()
         scheduling.removeAll()
         tickets.removeAll()
@@ -192,7 +194,13 @@ import UIKit
         }
         func addBroadcasts(_ term: String) async throws {
             var fields: [String:Any] = ["minEndDate":Date().ISO8601Format(), "limit":200, "isSports":true]
-            if shelf == "Sports", let seconds = input["sportsAt"] as? Int {
+            let gameWindow = shelf == "Sports" && input["sportsAt"] != nil
+            if gameWindow {
+                guard let seconds = input["sportsAt"] as? Int else { throw CancellationError() }
+                // A local station may put the team names only in its episode title.
+                // GPUI checks the matchup and kickoff before offering any action.
+                fields.removeValue(forKey: "isSports")
+                fields["sportsWindow"] = true
                 guard (0...4_102_444_800).contains(seconds) else { throw CancellationError() }
                 let kickoff = Date(timeIntervalSince1970: Double(seconds))
                 fields["minStartDate"] = kickoff.addingTimeInterval(-3600).ISO8601Format()
@@ -200,12 +208,13 @@ import UIKit
                 fields["minEndDate"] = max(Date(), kickoff).ISO8601Format()
             }
             if !term.isEmpty { fields["searchTerm"] = String(term.prefix(64)) }
-            for offset in [0, 200] {
+            let first = gameWindow ? start : 0
+            for offset in [first, first + 200] {
                 fields["startIndex"] = offset
                 let page: Listings = try await store.authenticated("livePrograms", fields:fields)
                 guard current, !Task.isCancelled else { throw CancellationError() }
                 for row in page.Items where items.count < (shelf == "Sports" ? 400 : 160) {
-                    guard row.IsSports == true, let channel = row.ChannelId, !channel.isEmpty,
+                    guard gameWindow || row.IsSports == true, let channel = row.ChannelId, !channel.isEmpty,
                           let from = row.StartDate, let until = row.EndDate,
                           let start = row.start, let end = row.end, start < end, end > Date(),
                           seen.insert(row.Id).inserted else { continue }
@@ -216,9 +225,13 @@ import UIKit
                                   "summary":String((row.Overview ?? "").prefix(512)),
                                   "scheduled":UUID(uuidString:handle).map { scheduled.contains($0) } == true ? "true" : "false",
                                   "section":"Sports broadcasts","subtitle":row.ChannelName ?? "Live TV",
-                                  "start":from,"end":until,"canRecord":page.canRecord == true ? "true" : "false"])
+                                  "start":from,"end":until,"canRecord":page.canRecord == true ? "true" : "false",
+                                  "signalState":UUID(uuidString:handle).flatMap { programSignalStates[$0] } ?? "",
+                                  "verifiedUntil":String(row.BluefinVerifiedUntil ?? 0)])
                 }
-                if page.Items.count < 200 || offset + page.Items.count >= (page.TotalRecordCount ?? Int.max) { break }
+                let end = offset + page.Items.count
+                if page.Items.count < 200 || end >= (page.TotalRecordCount ?? Int.max) { break }
+                if gameWindow && offset > first && end < 3200 { next = end }
             }
         }
         if ["Live TV","Explore live"].contains(shelf) && parent == nil {
@@ -239,6 +252,7 @@ import UIKit
                 try await addBroadcasts("")
             } catch {
                 guard current, !Task.isCancelled else { throw CancellationError() }
+                guard start == 0 else { throw error }
                 // Older libraries may only expose the sports home feed.
                 let feed: SportsFeed = try await store.authenticated("sportsHome")
                 guard current else { throw CancellationError() }
@@ -249,7 +263,12 @@ import UIKit
                     let program = LiveProgram(Id:sport.item_id,Name:sport.displayTitle,ChannelId:channel,
                                               StartDate:start,EndDate:end,IsSports:true)
                     let key = programKey(program)
+                    if let handle = UUID(uuidString: key) {
+                        programSignalStates[handle] = sport.channelSignalState
+                    }
                     items.append(["key":key, "title":sport.displayTitle, "kind":"Program",
+                                  "signalState":sport.channelSignalState ?? "",
+                                  "verifiedUntil":String(sport.playback_verified == true ? (sport.verified_until ?? 0) : 0),
                                   "section":"Sports broadcasts","subtitle":sport.channel_name ?? "Live TV",
                                   "start":start,"end":end])
                 }
@@ -464,6 +483,8 @@ import UIKit
         let handle = programKeys[identity] ?? UUID()
         programKeys[identity] = handle
         programs[handle] = program
+        programSignalStates[handle] = [program.title, program.ChannelName ?? ""]
+            .contains(where: SportsOption.isSignalPlaceholder) ? "pending" : nil
         if program.TimerId?.isEmpty == false { scheduled.insert(handle) }
         return handle.uuidString.lowercased()
     }
@@ -484,6 +505,7 @@ import UIKit
                     (listing.start ?? .distantFuture) < upper
             }
             programKeys = programKeys.filter { programs[$0.value] != nil }
+            programSignalStates = programSignalStates.filter { programs[$0.key] != nil }
             scheduled = scheduled.intersection(programs.keys)
         }
         let channels = try raw.map { try item(["key":$0]) }
@@ -514,7 +536,8 @@ import UIKit
                 let id = programKey(listing)
                 results.append(["channel":handle,"key":id,"title":String(listing.title.prefix(240)),
                                 "summary":String((listing.Overview ?? "").prefix(500)), "start":a.ISO8601Format(),
-                                "end":b.ISO8601Format(),"scheduled":scheduled.contains(UUID(uuidString:id)!)])
+                                "end":b.ISO8601Format(),"scheduled":scheduled.contains(UUID(uuidString:id)!),
+                                "signalState":UUID(uuidString:id).flatMap { programSignalStates[$0] } ?? ""])
             }
         }
         return try JSONSerialization.data(withJSONObject:["programs":results])
@@ -690,6 +713,8 @@ import UIKit
             #endif
             response = try JSONSerialization.data(withJSONObject: ["started": store.offline.failure == nil])
         case "play":
+            if let raw = input["key"] as? String, let id = UUID(uuidString: raw),
+               programSignalStates[id] != nil { throw CancellationError() }
             let media: MediaItem
             if input["tuneChannel"] as? Bool == true {
                 guard input.count == 3, let raw = input["key"] as? String, let id = UUID(uuidString:raw),
@@ -701,6 +726,8 @@ import UIKit
                let channel = p.ChannelId, let a = p.start, let b = p.end, a <= Date(), Date() < b {
                 media = MediaItem(Id:channel,Name:p.title,Type:"TvChannel")
             } else { media = try item(input) }
+            if media.Type == "TvChannel", [media.title, media.CurrentProgram?.title ?? ""]
+                .contains(where: SportsOption.isSignalPlaceholder) { throw CancellationError() }
             guard store.signedIn, !media.isContainer, media.playsVideoOnSelection || media.Type == "Audio",
                   !store.startingPlayback else { throw CancellationError() }
             let queue = try Self.shuffleQueue(input, issued: issued)

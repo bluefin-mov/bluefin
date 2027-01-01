@@ -2878,6 +2878,14 @@ function watchSportsAirings(route,game,get,current,signal){
  signal.addEventListener('abort',()=>{clearTimeout(timer);document.removeEventListener?.('visibilitychange',visible);},{once:true});
  schedule();
 }
+function sportsVerifiedAiring(game,item,now=Date.now()){
+ const until=item?.BluefinVerifiedUntil;
+ return ['in','live','in_progress'].includes(String(game?.status?.state||'').toLowerCase())&&
+  sportsAiring(game,item,now)&&Date.parse(item.StartDate)<=now&&now<Date.parse(item.EndDate)&&
+  typeof until==='number'&&Number.isSafeInteger(until)&&until>now/1000&&until-now/1000<=180&&
+  !['pending','unavailable'].includes(item.signal_state)&&
+  !/checking\s+for\s+signal/i.test([item.Name,item.ChannelName,item.EpisodeTitle].join(' '));
+}
 function sportsWatchOptions(main,route,game){
  if(!state.session)return;
  const matches=(route.airings||[]).filter(item=>sportsAiring(game,item));
@@ -2888,12 +2896,15 @@ function sportsWatchOptions(main,route,game){
   return;
  }
  const box=node('section',undefined,'sports-detail-card');
- box.append(node('h2','Where to watch'));
- for(const item of matches){
+ const verified=matches.filter(item=>sportsVerifiedAiring(game,item));
+ box.append(node('h2',verified.length?'Verified live playback':'Channel guide and recording options'));
+ for(const item of [...verified,...matches.filter(item=>!sportsVerifiedAiring(game,item))]){
+  if(verified.length&&item===matches.find(item=>!sportsVerifiedAiring(game,item)))box.append(node('h3','Channel guide and recording options'));
   const row=node('article',undefined,'sports-discovery-row'),future=Date.parse(item.StartDate)>Date.now();
   row.append(node('strong',item.ChannelName||item.Name),node('p',[future?'Upcoming':null,programmeTime(item),item.Name].filter(Boolean).join(' · '),'secondary'));
   if(item.Overview)row.append(node('small',item.Overview));
-  programmeActions(row,item,route.canRecord,true);
+  programmeActions(row,item,route.canRecord,true,game);
+  row.append(action('View channel guide',()=>selectGuideResult(item),'plain'));
   box.append(row);
  }
  main.append(box);
@@ -3339,7 +3350,7 @@ function programmeView(main,item){
  if(state.route.changed){main.append(node('p','This listing changed. Reopen it from the guide.'));return;}
  programmeActions(main,item,state.route.canRecord===true,false);
 }
-function programmeActions(main,item,canRecord,brief){
+function programmeActions(main,item,canRecord,brief,sportsGame=null){
  const now=Date.now(),start=Date.parse(item.StartDate),end=Date.parse(item.EndDate);
  if(canRecord&&state.session&&uuid(item.ChannelId)&&uuid(item.Id)&&start<end&&end>now){
   const scheduled=uuid(item.TimerId);
@@ -3360,14 +3371,16 @@ function programmeActions(main,item,canRecord,brief){
    main.append(action('DVR',()=>openDvr(),'plain'));
   }
  }
- if(state.mode==='mesh'&&uuid(item.ChannelId)&&start<=now&&now<end){
-  main.append(action(brief?'Watch now':'Watch live channel',async()=>{
-   if(Date.now()>=end)throw Error('This programme has ended.');
+ if(state.mode==='mesh'&&uuid(item.ChannelId)&&start<=now&&now<end&&(!sportsGame||sportsVerifiedAiring(sportsGame,item,now))){
+  const watch=action(brief?'Watch now':'Watch live channel',async()=>{
+   if(Date.now()>=end||sportsGame&&!sportsVerifiedAiring(sportsGame,item))throw Error('Refresh Sports to verify this broadcast.');
    const route=state.route,session=state.session;
    const channel=await api('Users/'+session.user+'/Items/'+id(item.ChannelId));
-   if(route!==state.route||session!==state.session||Date.now()>=end||!uuid(channel?.Id)||id(channel.Id)!==id(item.ChannelId)||!['TvChannel','LiveTvChannel'].includes(channel.Type))throw Error('This channel is no longer available.');
+   if(route!==state.route||session!==state.session||Date.now()>=end||sportsGame&&!sportsVerifiedAiring(sportsGame,item)||!uuid(channel?.Id)||id(channel.Id)!==id(item.ChannelId)||!['TvChannel','LiveTvChannel'].includes(channel.Type))throw Error('This channel is no longer available.');
    return play({...channel,Type:'TvChannel'});
-  },'primary','play'));
+  },'primary','play');
+  main.append(watch);
+  if(sportsGame&&typeof setTimeout==='function')setTimeout(()=>watch.remove?.(),Math.max(0,Math.min(end,item.BluefinVerifiedUntil*1000)-Date.now()));
  }
 }
 function empty(title,message){const d=node('section',undefined,'empty-state');d.append(icon('library'),node('h2',title),node('p',message,'secondary'));return d;}

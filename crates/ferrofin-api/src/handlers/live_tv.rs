@@ -860,11 +860,18 @@ async fn query_programs_inner(
             query.name = series.name;
         }
     }
-    Ok(if recommended {
+    let mut result = if recommended {
         manager.get_recommended_programs(&query, options).await?
     } else {
         manager.get_programs(&query, options).await?
-    })
+    };
+    if !result.items.is_empty() && options.fields.contains(&ItemFields::ChannelInfo) {
+        let signals = super::sports::signal::Signals::current(chrono::Utc::now().timestamp()).await;
+        for item in &mut result.items {
+            item.bluefin_verified_until = signals.valid_until(item);
+        }
+    }
+    Ok(result)
 }
 
 /// `POST /LiveTv/TunerHosts` — add (or update) an M3U tuner host.

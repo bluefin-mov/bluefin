@@ -36,6 +36,78 @@ final class SportsPresentationTests: XCTestCase {
         item.channel_id = nil
         XCTAssertFalse(item.isAiring(on: start))
     }
+    func testUnavailableSignalKeepsScheduleButCannotWatch() throws {
+        for state in ["pending", "unavailable", " PENDING "] {
+            var item = SportsFixtures.game(kind: "UNKNOWN")
+            item.signal_state = state
+            item.native_start = "2026-11-08T00:00:00Z"
+            item.native_end = "2026-11-08T01:00:00Z"
+            XCTAssertTrue(item.canOpenChannel)
+            XCTAssertNotNil(item.channelUnavailableReason)
+            XCTAssertFalse(item.isAiring(on: try XCTUnwrap(SportsSchedule.date(item.native_start))))
+        }
+    }
+    func testLegacySignalPlaceholderCannotWatch() throws {
+        var item = SportsFixtures.game(kind: "ON_NOW")
+        item.native_start = "2026-11-08T00:00:00Z"
+        item.native_end = "2026-11-08T01:00:00Z"
+        let now = try XCTUnwrap(SportsSchedule.date(item.native_start))
+        for label in ["Example sports · Checking for signal", "CHECKING  FOR  SIGNAL"] {
+            item.channel_name = label
+            XCTAssertEqual(item.channelSignalState, "pending")
+            XCTAssertFalse(item.isAiring(on: now))
+        }
+        item.channel_name = "Example sports"
+        item.native_title = "Checking for signal"
+        XCTAssertFalse(item.isAiring(on: now))
+        item.native_title = nil
+        item.title = "Checking for signal"
+        XCTAssertFalse(item.isAiring(on: now))
+    }
+    func testUnverifiedOTAAndUpstreamListingsRemainPlayable() throws {
+        for channel in ["Example OTA", "Example upstream"] {
+            var item = SportsFixtures.game(kind: "ON_NOW")
+            item.channel_name = channel
+            item.native_start = "2026-11-08T00:00:00Z"
+            item.native_end = "2026-11-08T01:00:00Z"
+            item.playback_verified = false
+            item.signal_state = "unknown"
+            XCTAssertNil(item.channelUnavailableReason)
+            XCTAssertTrue(item.isAiring(on: try XCTUnwrap(SportsSchedule.date(item.native_start))))
+        }
+    }
+    func testSignalStateDecodesWithoutRequiringItForOlderFeeds() throws {
+        let current = Data(#"{"kind":"ON_NOW","item_id":"example","channel_id":"example-channel","signal_state":"pending","IsLive":false}"#.utf8)
+        let pending = try JSONDecoder().decode(SportsOption.self, from: current)
+        XCTAssertEqual(pending.channelSignalState, "pending")
+        XCTAssertNotNil(pending.channelUnavailableReason)
+        let older = Data(#"{"kind":"ON_NOW","item_id":"example","channel_id":"example-channel","playback_verified":false,"IsLive":false,"native_start":"2026-11-08T00:00:00Z","native_end":"2026-11-08T01:00:00Z"}"#.utf8)
+        let available = try JSONDecoder().decode(SportsOption.self, from: older)
+        XCTAssertNil(available.channelUnavailableReason)
+        XCTAssertTrue(available.isAiring(on: try XCTUnwrap(SportsSchedule.date(available.native_start))))
+    }
+    func testWatchNeedsFreshEvidenceInTheExactAiring() throws {
+        var item = SportsFixtures.game(kind: "ON_NOW")
+        item.native_start = "2026-11-08T00:00:00Z"
+        item.native_end = "2026-11-08T01:00:00Z"
+        let now = try XCTUnwrap(SportsSchedule.date(item.native_start))
+        XCTAssertTrue(item.isAiring(on: now))
+        XCTAssertFalse(item.canWatch(on: now))
+        item.playback_verified = true
+        XCTAssertFalse(item.canWatch(on: now))
+        item.verified_until = Int64(now.timeIntervalSince1970) + 170
+        XCTAssertTrue(item.canWatch(on: now))
+        XCTAssertFalse(item.canWatch(on: now.addingTimeInterval(170)))
+        item.signal_state = "pending"
+        XCTAssertFalse(item.canWatch(on: now))
+    }
+    func testMissingGuideWindowDoesNotClaimAnOutage() {
+        let item = SportsFixtures.game(kind: "ON_NOW")
+        XCTAssertNil(item.channelUnavailableReason)
+        XCTAssertTrue(item.canOpenChannel)
+        XCTAssertFalse(item.isAiring(on: Date()))
+    }
+
     func testHomeScheduleDeduplicatesGuideSlotsAndDropsExpiredGames() throws {
         var game = SportsFixtures.game()
         game.native_start = "2026-11-08T00:00:00Z"

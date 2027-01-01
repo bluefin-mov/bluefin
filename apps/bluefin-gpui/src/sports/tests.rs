@@ -388,12 +388,22 @@ fn contest_actions_follow_the_connected_guide_and_recording_policy() {
             let _ = root.sports_page(390.,None,SILVER,cx);
             let has = |cmd:Command| root.sports.commands.iter().flatten().any(|c| c==&cmd);
             assert!(has(Command::Broadcast(attached::SOURCE.into(),key.to_string())));
-            assert!(has(Command::Tune(attached::SOURCE.into(),key.to_string())));
             assert!(root.recording_allowed(&root.attached.rows[0]));
+            root.attached.rows[0].plan["signalState"] = json!("pending");
+            let _ = root.sports_page(390., None, SILVER, cx);
+            assert!(!root.sports.commands.iter().flatten().any(|command|
+                matches!(command, Command::Broadcast(..))));
+            // A stale command must not bypass the unavailable state.
+            root.sports_action(Command::Broadcast(attached::SOURCE.into(), key.to_string()), cx);
+            assert!(root.detail.is_none());
+            root.attached.rows[0].plan["signalState"] = json!("available");
+            let _ = root.sports_page(390., None, SILVER, cx);
+            assert!(root.sports.commands.iter().flatten().any(|command|
+                command == &Command::Broadcast(attached::SOURCE.into(), key.to_string())));
             root.sports.page.base["contest"]["status"]["state"] = json!("post");
             assert!(root.sports_start().is_none());
             let _ = root.sports_page(390.,None,SILVER,cx);
-            assert!(!root.sports.commands.iter().flatten().any(|c| matches!(c,Command::Broadcast(..) | Command::Tune(..))));
+            assert!(!root.sports.commands.iter().flatten().any(|c| matches!(c,Command::Broadcast(..))));
             root.data_pending = false;
         })
         .unwrap();

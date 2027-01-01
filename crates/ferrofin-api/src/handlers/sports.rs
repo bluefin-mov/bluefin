@@ -13,7 +13,7 @@ use axum::{
     routing::get,
 };
 use bluefin_contract::sports::{
-    Home, LocalBroadcast, MAX_BODY_BYTES, MAX_SELECTIONS, Preferences, Saved,
+    Home, LocalBroadcast, MAX_BODY_BYTES, MAX_SELECTIONS, Preferences, Saved, SignalState,
 };
 use chrono::{DateTime, Utc};
 use ferrofin_traits::{
@@ -25,6 +25,8 @@ use uuid::Uuid;
 
 #[path = "sports_feed.rs"]
 mod feed;
+#[path = "sports_signal.rs"]
+pub(super) mod signal;
 
 pub(crate) const CLIENT: &str = "bluefin-sports-v1";
 const ITEM: Uuid = Uuid::from_u128(0x626c_7565_6669_6e73_706f_7274_7300_0001);
@@ -234,15 +236,15 @@ async fn home(
         providers: vec![],
     };
     if let Some(manager) = &state.live_tv {
-        // One page only: bounded coverage, no count query. Opaque favorites
-        // cannot be matched to verified events using guide metadata alone.
-        let query = InternalItemsQuery {
+        // Query the present first. A busy day of finished events used to
+        // consume the entire page before the first current broadcast.
+        const LIMIT: i32 = 400;
+        let current = InternalItemsQuery {
             user: auth.user.clone(),
             is_sports: Some(true),
-            min_start_date: Some(now - chrono::Duration::hours(24)),
-            max_start_date: Some(now + chrono::Duration::days(7)),
-            start_index: Some(0),
-            limit: Some(256),
+            min_end_date: Some(now),
+            max_start_date: Some(now),
+            limit: Some(LIMIT),
             enable_total_record_count: false,
             order_by: vec![(
                 ferrofin_model::live_tv::ItemSortBy::StartDate,
@@ -250,35 +252,80 @@ async fn home(
             )],
             ..Default::default()
         };
-        for program in manager
-            .get_programs(&query, &DtoOptions::default())
-            .await?
-            .items
-        {
-            if program.is_sports != Some(true) || program.id.is_nil() {
+        let options = DtoOptions {
+            fields: vec![ferrofin_model::querying::ItemFields::ChannelInfo],
+            ..Default::default()
+        };
+        let mut programs = manager.get_programs(&current, &options).await?.items;
+        let remaining = LIMIT.saturating_sub(i32::try_from(programs.len()).unwrap_or(LIMIT));
+        if remaining > 0 {
+            let future = InternalItemsQuery {
+                min_start_date: Some(now),
+                max_start_date: Some(now + chrono::Duration::days(7)),
+                min_end_date: None,
+                limit: Some(remaining),
+                ..current
+            };
+            programs.extend(manager.get_programs(&future, &options).await?.items);
+        }
+        let signals = signal::Signals::current(now.timestamp()).await;
+        let mut seen = std::collections::HashSet::new();
+        // This cache lasts one response for one viewer. Tune and DVR requests
+        // still perform their own current authorization.
+        let mut visible = HashMap::new();
+        for program in programs {
+            if program.is_sports != Some(true)
+                || program.id.is_nil()
+                || program.end_date.is_some_and(|end| end <= now)
+                || !seen.insert(program.id)
+            {
                 continue;
             }
             let Some(channel) = program.channel_id.filter(|id| !id.is_nil()) else {
                 continue;
             };
-            if state
-                .library
-                .get_item_by_id_for_user(program.id, auth.user.as_deref())
-                .await?
-                .is_none()
+            let allowed = match visible.get(&channel) {
+                Some(&allowed) => allowed,
+                None => {
+                    let allowed = state
+                        .library
+                        .get_item_by_id_for_user(channel, auth.user.as_deref())
+                        .await?
+                        .is_some();
+                    visible.insert(channel, allowed);
+                    allowed
+                }
+            };
+            if !allowed
                 || state
                     .library
-                    .get_item_by_id_for_user(channel, auth.user.as_deref())
+                    .get_item_by_id_for_user(program.id, auth.user.as_deref())
                     .await?
                     .is_none()
             {
                 continue;
             }
-            if program.end_date.is_some_and(|end| end <= now) {
-                continue;
-            }
+            let verified_until = signals.valid_until(&program);
+            let signal_state = SignalState::from_labels(
+                [
+                    program.channel_name.as_deref(),
+                    program.name.as_deref(),
+                    program.episode_title.as_deref(),
+                ]
+                .into_iter()
+                .flatten(),
+            );
+            let kind = listing_kind(program.start_date, program.end_date, now);
+            // Earlier clients tune ON_NOW automatically. Keep schedule details
+            // while withholding that action for pending or unavailable channels.
+            let kind = if kind == "ON_NOW" && signal_state.is_some() {
+                "UNKNOWN"
+            } else {
+                kind
+            };
             feed.local_broadcasts.push(LocalBroadcast {
-                kind: listing_kind(program.start_date, program.end_date, now),
+                kind,
+                signal_state,
                 item_id: program.id.to_string(),
                 channel_id: channel.to_string(),
                 channel_name: program.channel_name,
@@ -286,7 +333,8 @@ async fn home(
                 native_start: program.start_date.map(|date| date.to_rfc3339()),
                 native_end: program.end_date.map(|date| date.to_rfc3339()),
                 provenance: "local_guide",
-                playback_verified: false,
+                playback_verified: verified_until.is_some(),
+                verified_until,
                 coverage: bluefin_catalog::sports::connected_guide_evidence(
                     program.id.to_string(),
                     channel.to_string(),

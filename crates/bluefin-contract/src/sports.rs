@@ -116,6 +116,41 @@ pub struct Saved {
     pub version: u64,
     pub preferences: Preferences,
 }
+/// Negative evidence supplied by a tuner. A scheduled program without a
+/// marker remains unverified. Guide flags such as IsLive do not measure signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalState {
+    Pending,
+    Unavailable,
+}
+
+impl SignalState {
+    /// Older guide adapters put their health marker in the program or channel label.
+    #[must_use]
+    pub fn from_labels<'a>(labels: impl IntoIterator<Item = &'a str>) -> Option<Self> {
+        let mut state = None;
+        for label in labels {
+            let lower = label.to_ascii_lowercase();
+            if lower.contains("signal unavailable") {
+                return Some(Self::Unavailable);
+            }
+            if lower.contains("checking for signal") {
+                state = Some(Self::Pending);
+            }
+        }
+        state
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
 /// Deliberately contains no verified event or provider identity.
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalBroadcast {
@@ -128,6 +163,10 @@ pub struct LocalBroadcast {
     pub native_end: Option<String>,
     pub provenance: &'static str,
     pub playback_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_until: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signal_state: Option<SignalState>,
     pub coverage: bluefin_catalog::sports::GuideCoverage,
 }
 #[derive(Debug, Serialize)]

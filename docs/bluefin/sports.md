@@ -34,18 +34,71 @@ valid 200. Both programme and channel visibility are checked through Core for
 the actual viewer on every request. Stream/adoption authorization remains at its
 existing boundaries.
 
-Coverage is finite and may be truncated: only the first 256 sports-classified
-guide rows ordered by start date are considered, from 24 hours before the request
-through seven days ahead. Ended rows and invisible rows are omitted after paging;
-this does not refill the page or promise all events/channels. Listings lacking a
-start date are outside this bounded query. Missing/uncertain end dates produce
-UNKNOWN, which is non-actionable. Known current intervals are ON_NOW and future
-intervals UPCOMING. A guide listing is never a verified LIVE game, and
-`playback_verified` is always false. IDs, titles and dates come from the local
-guide; scores, teams and event/provider identities are not synthesized.
+The server queries current sports first and fills the remaining space with
+upcoming sports through seven days ahead. Up to 400 rows are considered
+before visibility filtering. A completed event cannot consume the page.
+The game view also searches the viewer's connected guide in the kickoff
+window, including channels that omit the Sports flag. It checks participants
+or the event name and start time. The browser's hosted scores and the native
+competition schedules have different coverage.
+
+A guide interval supplies `ON_NOW`, `UPCOMING` or `UNKNOWN`. A current signal
+placeholder has `kind: UNKNOWN` and a pending or unavailable `signal_state`.
+A playable action in Sports additionally needs `playback_verified: true`
+and an unexpired `verified_until` in Unix seconds. The guide endpoint
+`LiveTv/Programs?Fields=ChannelInfo` carries the same deadline as
+`BluefinVerifiedUntil`. No recent evidence means no direct Watch action.
+Guide access, scheduling and ordinary Live TV still use their own policy.
+
+The optional local verifier described below supplies the evidence. Existing
+trusted decoders may instead publish the same schema using a private,
+atomically replaced JSON file. Include integer `schema` 1, generation time
+`generated_at`, and an `entries` array of objects with `channel_number`,
+`channel_name`, `program_title`, `start`, `end`, `checked` and Boolean
+`audio_video_decoded`. All times are UTC Unix seconds. Channel and program
+labels and times must match exactly. The server accepts a regular file up to
+512 KiB with at most 1,024 rows. Keep separate stations distinguishable by
+number and name. Only the operator's trusted decoder should write this file.
+The evidence grants no permissions and contains no media URLs or credentials.
+
+Broadcaster links are separate from verified Watch actions. On the public
+HTTPS site the viewer can select Prime Video on Twitch to open the official
+player. Twitch receives the public origin and controls eligibility and
+playback. A small viewport or unsupported host uses the official channel
+link. Bluefin never treats a Twitch page or channel name as a successful
+decoder check.
 
 Opaque favorites are retained but cannot be matched to verified events with the
 available guide metadata. This feed therefore makes no personalized-event-match
 claim. `sports_only` is presentation state and grants no access. A licensed event
 feed and verified identity matching are separate future extensions. No external
 provider fetch occurs in these endpoints.
+
+### Optional playback checks for a personal OTA tuner
+
+A self-hosted operator can check reception for current sports listings on a tuner they are authorized to use. This consumes a tuner slot while checking. The check confirms that the mapped feed decoded audio and video. It cannot identify the game, confirm rights or guarantee playback on a viewer’s device. Bluefin still applies normal tuning and access rules.
+
+Install Python 3.10+ and FFmpeg 6+ on the server. Keep the guide, map and output in a private local directory accessible only to the service account. On Windows, use a directory with a restricted access control list. Use the same XMLTV file imported by the server. For example, save a private `stations.json` with one row per station, replacing the sample values with your own.
+
+```json
+[
+  {
+    "station_id": "local.example",
+    "channel_number": "22.1",
+    "channel_name": "Regional",
+    "url": "http://<tuner-ip>:5004/auto/v22.1"
+  }
+]
+```
+
+Use the XMLTV channel ID, the server’s exact channel number and name, and a direct single-channel MPEG-TS URL over HTTP on your trusted private IPv4 LAN. Use a numeric RFC 1918 address. Do not include credentials, queries, playlists or redirects. Only map stations you can tune. Keep your private map out of source control.
+
+Run the following command from the checkout with the service account. Set `BLUEFIN_SPORTS_SIGNAL_FILE` in the server environment to the same absolute output path. In PowerShell use `python` and an absolute Windows path.
+
+```sh
+python3 tools/verify-sports-signals.py --stations stations.json --guide guide.xml --output /absolute/private/signals.json
+```
+
+Add `--station local.example` to limit this run to one station. Each run atomically replaces the entire snapshot. A UTF-8 guide up to 64 MiB must include full XMLTV start and stop times with numeric offsets such as `20270115030000 +0000`. Only current, unambiguous entries tagged `Sport` or `Sports` (case insensitive) are checked. At most eight probes run sequentially, each sampling up to 8 MiB and requiring at least four distinct decoded timestamps in each stream. A larger active set needs a smaller map or a station filter.
+
+Schedule non-overlapping runs approximately once per minute if ongoing checks are desired. Evidence expires after 180 seconds or at program end, whichever comes first. Exit 0 includes the case of no applicable listings. Exit 1 means at least one airing could not be verified. Exit 2 indicates a configuration, input or output error. Invalid input clears prior observations when the snapshot can be written.

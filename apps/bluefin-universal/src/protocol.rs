@@ -553,6 +553,11 @@ pub struct Item {
     pub channel_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_sports: Option<bool>,
+    /// Explicit upstream reception state; missing metadata never means offline.
+    #[serde(rename = "BluefinSignalState", alias = "signal_state", default, skip_serializing_if = "Option::is_none")]
+    pub signal_state: Option<String>,
+    #[serde(rename = "BluefinVerifiedUntil", default, skip_serializing_if = "Option::is_none")]
+    pub verified_until: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episode_title: Option<String>,
     #[serde(default)]
@@ -1170,5 +1175,17 @@ mod music_artwork_tests {
             if matches!(status,404|410){assert_eq!(result.unwrap(),b"synthetic-raster");}
             else {assert!(result.unwrap_err().contains("not authorized"));}
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn optional_signal_state_accepts_sports_and_live_tv_contracts() {
+    for key in ["BluefinSignalState", "signal_state"] {
+        let mut value = json!({"Id":Uuid::from_u128(1), "Name":"Local channel", "Type":"TvChannel"});
+        value[key] = json!("pending");
+        let item: Item = serde_json::from_value(value).unwrap();
+        assert_eq!(item.signal_state.as_deref(), Some("pending"));
+        assert!(item.playable()); // Reception state must not remove the guide row.
     }
 }

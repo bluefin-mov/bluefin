@@ -119,6 +119,7 @@ fn project_metadata(v: &Value, details: bool) -> Value {
         "IsLive",
         "IsNews",
         "IsSports",
+        "BluefinVerifiedUntil",
         "IsSeries",
         "IsMovie",
     ] {
@@ -285,6 +286,7 @@ fn dvr_project(v: &Value) -> Value {
         "IsLive",
         "IsNews",
         "IsSports",
+        "BluefinVerifiedUntil",
         "IsMovie",
         "IsSeries",
         "IsKids",
@@ -501,7 +503,7 @@ pub(super) fn call(api: &Api<'_>, op: &str) -> Result<Value> {
                 ("limit", count(v, "limit", 50, 200)?.to_string()),
                 (
                     "fields",
-                    if op == "livePrograms" && v["isSports"] == true {
+                    if op == "livePrograms" && (v["isSports"] == true || v["sportsWindow"] == true) {
                         "ChannelInfo,Overview,Genres".into()
                     } else {
                         BROWSE_FIELDS.into()
@@ -628,7 +630,7 @@ pub(super) fn call(api: &Api<'_>, op: &str) -> Result<Value> {
                 api.get(&["LiveTv", "Programs"], q)?
             };
             let mut listings = page_by(result, browse_project)?;
-            if op == "livePrograms" && v["isSports"] == true {
+            if op == "livePrograms" && (v["isSports"] == true || v["sportsWindow"] == true) {
                 let allowed = can_manage_dvr(api, user);
                 listings["canRecord"] = json!(allowed);
             }

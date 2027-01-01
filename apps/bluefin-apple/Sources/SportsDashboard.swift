@@ -87,7 +87,7 @@ struct SportsGuideDashboard: View {
             ForEach(SportsGameStatus.allCases) { status in
                 let entries = games.filter { $0.status == status }
                 if !entries.isEmpty {
-                    Section(status.label) { ForEach(entries) { SportsBroadcastRow(option: $0) } }
+                    Section(status.label) { ForEach(entries) { SportsBroadcastRow(option: $0).id($0.id + store.accountContext.uuidString) } }
                 }
             }
             if games.isEmpty && !sports.loading {
@@ -99,7 +99,7 @@ struct SportsGuideDashboard: View {
             if let feed = sports.feed, !feed.local_broadcasts.isEmpty {
                 Section {
                     Text("Channel guide listings can include sports coverage without a verified game identity.").font(.footnote).foregroundStyle(.secondary)
-                    ForEach(SportsSchedule.sorted(feed.local_broadcasts)) { SportsBroadcastRow(option: $0) }
+                    ForEach(SportsSchedule.sorted(feed.local_broadcasts)) { SportsBroadcastRow(option: $0).id($0.id + store.accountContext.uuidString) }
                 } header: { Text("Sports on your channels") }
             }
         }
@@ -159,10 +159,10 @@ struct SportsWatchSheet: View {
                     let channel = MediaItem(Id: id, Name: option.channel_name ?? "Live channel", Type: "TvChannel")
                     Section("Your live TV") {
                         Text(channel.title).font(.headline)
-                        if !listingChanged && option.isAiring(on: Date()) {
+                        if !listingChanged && option.canWatch(on: Date()) {
                             Button {
                                 guard currentAccount, let context = accountContext,
-                                      option.isAiring(on: Date()) else { listingChanged = true; return }
+                                      option.canWatch(on: Date()) else { listingChanged = true; return }
                                 dismiss()
                                 Task {
                                     guard context == store.accountContext, !store.signingOut,
@@ -172,10 +172,13 @@ struct SportsWatchSheet: View {
                             } label: { Label("Watch channel", systemImage: "play.fill") }
                                 .disabled(store.startingPlayback)
                         }
+                        if let reason = option.channelUnavailableReason {
+                            Text(reason).foregroundStyle(.secondary)
+                        }
                         if listingChanged { Text("Check the channel schedule for the current program.").foregroundStyle(.secondary) }
-                        NavigationLink("View channel schedule", destination: LiveChannelView(channel: channel))
-                        if option.playback_verified != true {
-                            Text("Guide listing. Confirm this game's coverage on the channel.")
+                        NavigationLink("View channel schedule", destination: LiveChannelView(channel: channel, sportsListing: option))
+                        if !option.canWatch(on: Date()) && option.channelUnavailableReason == nil {
+                            Text("Guide listing only. Waiting for a verified live signal.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }

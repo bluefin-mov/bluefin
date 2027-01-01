@@ -1223,7 +1223,7 @@ private struct CatalogHitLink<Content: View>: View {
         case .channel(let station):
             NavigationLink(destination: PublicLiveChannelDetail(channel: station), label: label)
         case .sport(let option):
-            SportsWatchButton(option: option, label: label)
+            SportsWatchButton(option: option, label: label).id(option.id + store.accountContext.uuidString)
         case .library(let item):
             if item.Type == "Audio" {
                 Button {

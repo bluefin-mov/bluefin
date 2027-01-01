@@ -42,9 +42,15 @@ impl View<'_, '_> {
         for &(name, url) in rounds::OFFICIAL {
             actions = actions.child(self.pill(Command::Publisher(url), name));
         }
+        self.broadcasts();
         self.heading("League sites");
         self.add(actions);
-        self.broadcasts();
+        // Hosted scores have a separate provider catalog. Opening an official
+        // channel must never label a particular match as verified.
+        self.heading("Broadcasters");
+        let prime = self.pill(Command::Publisher(watch::PRIME_TWITCH), "Check Prime Video on Twitch");
+        self.add(prime);
+        self.message("Twitch controls live coverage and regional availability.");
     }
 }
 
@@ -93,7 +99,11 @@ fn status(row: &Value) -> String {
 // Broadcast networks schedule multiple games on the same day. Never use
 // a network name alone to tune or present a recording action.
 fn covers_game(c: &Value, title: &str, (start, end): (i64, i64)) -> bool {
-    if c["status"]["state"] == "post" {
+    let status = &c["status"];
+    let detail = text(status, "detail").to_ascii_lowercase();
+    if status["state"] == "post" || status["completed"] == true
+        || ["postponed", "cancel", "suspend"].iter().any(|word| detail.contains(word))
+    {
         return false;
     }
     let Ok(at) = chrono::DateTime::parse_from_rfc3339(text(c, "date")) else {
@@ -142,6 +152,9 @@ fn broadcast_requires_two_teams_and_the_scheduled_start() {
         (time.1, time.1 + 7200)
     ));
     assert!(!covers_game(&game, "Game day · Red City", time));
+    let mut cancelled = game;
+    cancelled["status"] = serde_json::json!({"state":"pre","detail":"Canceled"});
+    assert!(!covers_game(&cancelled, "Blue Lake at Red City", time));
 }
 
 fn team(c: &Value, side: &str) -> String {
@@ -944,6 +957,9 @@ impl View<'_, '_> {
                 continue;
             }
             let live = app.airing_now(t);
+            if watch::unavailable(t).is_some() || (live && !watch::verified(t, chrono::Utc::now().timestamp())) {
+                continue;
+            }
             let action = if live {
                 "Watch now"
             } else if app.future_show(t) {
@@ -958,14 +974,14 @@ impl View<'_, '_> {
                 continue;
             };
             if !matched {
-                self.heading("Where to watch");
+                self.heading(if live { "Where to watch" } else { "Scheduled coverage" });
                 matched = true;
             }
             let name = match t.subtitle.trim() {
                 "" | "Program" | "LiveTvProgram" => t.title.as_str(),
                 name => name,
             };
-            let state = if live { "Scheduled now" } else { "Upcoming" };
+            let state = if live { "Signal verified" } else { "Upcoming" };
             let button = self
                 .button(Command::Broadcast(t.source.clone(), t.id.clone()))
                 .flex_none()
@@ -984,13 +1000,6 @@ impl View<'_, '_> {
                 )
                 .child(div().text_sm().child(action));
             self.add(button);
-            if !live {
-                let button = self
-                    .button(Command::Tune(t.source.clone(), t.id.clone()))
-                    .flex_none()
-                    .child(format!("Tune {name} now"));
-                self.add(button);
-            }
             if name != t.title && t.title.contains(name) {
                 self.message(t.title.clone());
             }
@@ -1011,22 +1020,26 @@ impl View<'_, '_> {
                 {
                     "Couldn’t check every connected guide. Bluefin will retry."
                 } else {
-                    "No matching channel yet. Bluefin checks for new listings automatically."
+                    "No verified live feed yet. Bluefin will keep checking your guide."
                 },
             );
         }
         if !app.error.is_empty() {
             self.message(app.error.clone());
         }
-        if matched && !app.attached.error.is_empty() {
-            self.message(app.attached.error.clone());
+        if matched {
+            for error in [&app.attached.error, &app.library.error, &app.on_device.error] {
+                if !error.is_empty() {
+                    self.message(error.clone());
+                }
+            }
         }
         if !providers.is_empty() {
             self.heading(region.map_or_else(
-                || "Where to watch".to_string(),
-                |c| format!("Where to watch · {c}"),
+                || "Broadcasters".to_string(),
+                |c| format!("Broadcasters · {c}"),
             ));
-            self.message("Coverage varies by location. A subscription may be required.");
+            self.message("Provider listings only. Coverage and subscription requirements vary.");
             for link in providers {
                 let button = self
                     .button(Command::Provider(link.clone()))
@@ -1042,7 +1055,11 @@ impl View<'_, '_> {
             .app
             .results()
             .into_iter()
-            .filter(|t| t.shelf == Shelf::Sports)
+            .filter(|t| {
+                t.shelf == Shelf::Sports && watch::unavailable(t).is_none()
+                    && (self.app.future_show(t) || (self.app.airing_now(t)
+                        && watch::verified(t, chrono::Utc::now().timestamp())))
+            })
             .peekable();
         if rows.peek().is_none() {
             return;
@@ -1062,7 +1079,7 @@ impl View<'_, '_> {
                 labels.push(name);
             }
             if self.app.airing_now(t) {
-                labels.push("On now".into());
+                labels.push("Watch live".into());
             } else if let Some(date) = item
                 .and_then(|i| i.start_date.as_deref())
                 .and_then(|v| local_time(v, "%a, %b %-d · %-I:%M %p"))
@@ -1213,7 +1230,6 @@ impl Bluefin {
             target @ (Command::Event(_)
             | Command::Contest(_)
             | Command::Broadcast(_, _)
-            | Command::Tune(_, _)
             | Command::Provider(_)
             | Command::Sport(_)),
         ) = s.commands.get(old_row).and_then(|row| row.get(old_col))

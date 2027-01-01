@@ -717,6 +717,8 @@ fn broadcast(entry: &Value) -> Option<Item> {
         start_date: field("native_start").or_else(|| field("start")),
         end_date: field("native_end").or_else(|| field("end")),
         channel_name: field("channel_name"),
+        signal_state: field("signal_state"),
+        verified_until: entry["verified_until"].as_i64().filter(|_| entry["playback_verified"] == true),
         is_sports: Some(true),
         ..Default::default()
     })
@@ -724,6 +726,40 @@ fn broadcast(entry: &Value) -> Option<Item> {
 
 pub async fn sports(session: &Session) -> Result<Page> {
     sports_at(session, None).await
+}
+
+fn sports_guide_request(
+    user: Uuid,
+    at: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Request {
+    let mut req = Request {
+        path: "LiveTv/Programs".into(),
+        canonical_season: None,
+        query: vec![
+            ("UserId", user.to_string()),
+            ("MinEndDate", at.unwrap_or(now).max(now).to_rfc3339()),
+            ("SortBy", "StartDate".into()),
+            ("SortOrder", "Ascending".into()),
+            ("Fields", "ChannelInfo,Overview,Genres".into()),
+        ],
+    };
+    if let Some(at) = at {
+        req.query.push((
+            "MinStartDate",
+            (at - chrono::Duration::hours(1)).to_rfc3339(),
+        ));
+        req.query.push((
+            "MaxStartDate",
+            (at + chrono::Duration::seconds(1)).to_rfc3339(),
+        ));
+    }
+    // Exact game identity is matched by the caller. Local OTA guide entries
+    // need not carry a sports category, so scan all channels in that window.
+    if at.is_none() {
+        req.query.push(("IsSports", "true".into()));
+    }
+    req
 }
 
 /// A game's guide window is independent of the first page of Sports.
@@ -748,42 +784,22 @@ pub async fn sports_at(
     };
     // The guide includes episode titles (often the team names) and can page
     // beyond the Sports home window. Always keep the viewer on the request.
-    let mut req = Request {
-        path: "LiveTv/Programs".into(),
-        canonical_season: None,
-        query: vec![
-            ("UserId", session.user.to_string()),
-            ("IsSports", "true".into()),
-            ("MinEndDate", at.unwrap_or(now).max(now).to_rfc3339()),
-            ("SortBy", "StartDate".into()),
-            ("SortOrder", "Ascending".into()),
-            ("Fields", "ChannelInfo,Overview,Genres".into()),
-        ],
-    };
-    if let Some(at) = at {
-        req.query.push((
-            "MinStartDate",
-            (at - chrono::Duration::hours(1)).to_rfc3339(),
-        ));
-        req.query.push((
-            "MaxStartDate",
-            (at + chrono::Duration::seconds(1)).to_rfc3339(),
-        ));
-    }
+    let req = sports_guide_request(session.user, at, now);
     let mut seen = std::collections::HashSet::new();
     let mut items = Vec::new();
     let mut start = 0;
-    for _ in 0..8 {
+    let page_limit = if at.is_some() { 64 } else { 8 };
+    for page_index in 0..page_limit {
         let part = match page(session, &req, start).await {
             Ok(p) => p,
-            Err(error) if access_denied(&error) || feed.is_none() => return Err(error),
+            Err(error) if access_denied(&error) || feed.is_none() || at.is_some() => return Err(error),
             Err(_) => break,
         };
         let more = part.more();
         let previous = seen.len();
         start = part.next;
         for mut item in part.items {
-            if item.is_sports != Some(false) && upcoming_program(&item, now) && seen.insert(item.id)
+            if (at.is_some() || item.is_sports != Some(false)) && upcoming_program(&item, now) && seen.insert(item.id)
             {
                 item.is_sports = Some(true);
                 items.push(item);
@@ -791,6 +807,9 @@ pub async fn sports_at(
         }
         if !more || previous == seen.len() {
             break;
+        }
+        if at.is_some() && page_index + 1 == page_limit {
+            return Err("Could not check every connected guide listing. Refresh this game to try again.".into());
         }
     }
     if let Some(v) = feed.filter(|v| v["schema"] == 1 && v["presentation_only"] == true) {
@@ -800,8 +819,17 @@ pub async fn sports_at(
             .take(400)
         {
             if let Some(item) = broadcast(entry) {
-                if upcoming_program(&item, now) && seen.insert(item.id) {
-                    items.push(item);
+                if upcoming_program(&item, now) {
+                    if seen.insert(item.id) {
+                        items.push(item);
+                    } else if item.signal_state.is_some()
+                        && let Some(existing) = items.iter_mut().find(|existing| {
+                            existing.id == item.id && existing.channel_id == item.channel_id
+                        })
+                    {
+                        existing.signal_state = item.signal_state;
+                        existing.verified_until = None;
+                    }
                 }
             }
         }
@@ -849,6 +877,30 @@ pub async fn record_search(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn game_lookup_includes_ota_without_sports_tags_and_keeps_the_viewer_window() {
+        let user = Uuid::from_u128(1);
+        let now = chrono::Utc::now();
+        let at = now + chrono::Duration::hours(3);
+        let request = sports_guide_request(user, Some(at), now);
+        assert_eq!(request.path, "LiveTv/Programs");
+        assert!(!request.query.iter().any(|(key, _)| *key == "IsSports"));
+        let fields: std::collections::HashMap<_, _> = request.query.into_iter().collect();
+        assert_eq!(fields["UserId"], user.to_string());
+        assert_eq!(fields["MinStartDate"], (at - chrono::Duration::hours(1)).to_rfc3339());
+        assert_eq!(fields["MaxStartDate"], (at + chrono::Duration::seconds(1)).to_rfc3339());
+        assert_eq!(fields["MinEndDate"], at.to_rfc3339());
+        assert!(sports_guide_request(user, None, now).query.iter()
+            .any(|(key, value)| *key == "IsSports" && value == "true"));
+    }
+    #[test]
+    fn sports_signal_state_survives_the_home_bridge() {
+        let value = json!({"item_id":Uuid::from_u128(1), "channel_id":Uuid::from_u128(2),
+            "native_title":"Cup final", "kind":"UNKNOWN", "signal_state":"pending"});
+        let row = broadcast(&value).unwrap();
+        assert_eq!(row.signal_state.as_deref(), Some("pending"));
+        assert_eq!(row.channel_id, Some(Uuid::from_u128(2)));
+    }
     #[test]
     fn sports_airings_keep_separate_programs_on_one_channel() {
         let now = chrono::Utc::now();

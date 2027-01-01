@@ -1035,6 +1035,12 @@ pub(super) fn tile(item: &Item, label: String, current: Shelf, parent: Option<Uu
         shelf,
         plan: {
             let mut plan = Value::Null;
+            if let Some(until) = item.verified_until {
+                plan["verifiedUntil"] = until.into();
+            }
+            if let Some(state) = &item.signal_state {
+                plan["signalState"] = serde_json::json!(state);
+            }
             if matches!(item.kind.as_str(), "Audio" | "MusicAlbum" | "MusicArtist" | "Playlist") {
                 plan["genres"] = serde_json::json!(item.genres);
             }
@@ -1507,6 +1513,15 @@ impl Library {
             .ok_or("Refresh the library and try again.")?;
         if (tile.category == "Audio" || item.kind == "Audio") && !self.grants_song(tile) {
             return Err("Refresh this song in your current library.".into());
+        }
+        if matches!(item.kind.as_str(), "Program" | "LiveTvProgram" | "TvChannel" | "LiveTvChannel")
+            && let Some(reason) = super::sports::watch::signal_notice(
+                item.signal_state.as_deref(),
+                [Some(item.name.as_str()), item.channel_name.as_deref(), item.episode_title.as_deref()]
+                    .into_iter().flatten(),
+            )
+        {
+            return Err(reason.into());
         }
         let now = chrono::Utc::now();
         let item = if tune_channel {

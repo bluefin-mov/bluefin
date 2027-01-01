@@ -12,7 +12,7 @@ mod view;
 mod rounds;
 pub(crate) use rounds::ROUNDS;
 const HOSTED: bool = cfg!(all(target_family = "wasm", feature = "static-site"));
-mod watch;
+pub(super) mod watch;
 use feed::*;
 
 const STARTERS: &[(&str, &str)] = &[
@@ -72,7 +72,6 @@ enum Command {
     Plays(isize),
     Broadcast(String, String),
     Provider(availability::Link),
-    Tune(String, String),
     Read,
 }
 
@@ -542,9 +541,18 @@ impl Bluefin {
         let s = &mut self.sports;
         s.notice.clear();
         match action {
-            Command::Publisher(url) => cx.open_url(url),
+            Command::Publisher(url) => {
+                if !watch::open_embedded(url) {
+                    cx.open_url(url);
+                }
+            }
             Command::Round(code) => s.open_round(code),
-            Command::Refresh if HOSTED => s.load = true,
+            Command::Refresh if HOSTED => {
+                s.load = true;
+                self.library.refresh();
+                self.on_device.refresh();
+                self.attached.retry();
+            }
             Command::League(id) => s.select(&id),
             Command::More => s.push(directory(None)),
             Command::Search => {
@@ -598,35 +606,10 @@ impl Bluefin {
                 s.page.focus = (0, 0);
                 s.page.scroll.scroll_to_item(0);
             }
-            Command::Tune(source, id) => {
-                let selected = self
-                    .sports_programs()
-                    .find(|t| t.source == source && t.id == id && self.future_show(t))
-                    .cloned();
-                if let Some(mut t) = selected {
-                    self.error.clear();
-                    if source == attached::SOURCE {
-                        self.attached.start_playback(&t, true);
-                    } else {
-                        let owner = if source == instance::DEVICE {
-                            &self.on_device
-                        } else {
-                            &self.library
-                        };
-                        t.title = t.subtitle.clone();
-                        match owner.start_playback(&t, true) {
-                            Ok(player) => {
-                                self.player = Some(player);
-                                self.playing = Some(t);
-                            }
-                            Err(e) => self.error = e,
-                        }
-                    }
-                }
-            }
             Command::Provider(link) => {
                 let region = self.market_hint.country(&self.preferences.country);
                 if watch::links(&s.page.base, region.as_ref().map(|c| c.as_str())).contains(&link)
+                    && !watch::open_embedded(&link.url)
                     && let Err(error) = link.open(cx)
                 {
                     s.notice = error.into();
@@ -635,7 +618,10 @@ impl Bluefin {
             Command::Broadcast(source, id) => {
                 let selected = self
                     .sports_programs()
-                    .find(|t| t.source == source && t.id == id)
+                    .find(|t| {
+                        t.source == source && t.id == id && watch::unavailable(t).is_none()
+                            && (self.future_show(t) || (self.airing_now(t) && watch::verified(t, chrono::Utc::now().timestamp())))
+                    })
                     .cloned();
                 if let Some(tile) = selected {
                     self.activate(tile, cx);

@@ -22,6 +22,28 @@ class LibraryBroadcastTest {
         assertFalse(games.last().airing(now))
     }
 
+    @Test fun sportsWatchRequiresExplicitCurrentBoundedVerification() {
+        val now = Instant.parse("2026-12-15T15:00:00Z")
+        val valid = LibraryBroadcast("Harbor at Summit", LibraryItem("a", "Example OTA", "TvChannel"),
+            now.minusSeconds(60), now.plusSeconds(3600), true, now.epochSecond + 120, "LIVE")
+        assertTrue(valid.canWatch(now))
+        assertTrue(valid.copy(kind = "ON_NOW").canWatch(now))
+        val row = JSONObject().put("kind", "ON_NOW").put("channel_id", "ota")
+            .put("channel_name", "Example OTA").put("native_title", "Harbor at Summit")
+            .put("native_start", now.minusSeconds(60).toString()).put("native_end", now.plusSeconds(3600).toString())
+            .put("playback_verified", true).put("verified_until", now.epochSecond + 120)
+        assertTrue(libraryBroadcasts(JSONObject().put("local_broadcasts", org.json.JSONArray().put(row)), now).single().canWatch(now))
+        for (entry in listOf(valid.copy(playbackVerified = false), valid.copy(verifiedUntil = null),
+            valid.copy(verifiedUntil = now.epochSecond), valid.copy(verifiedUntil = now.epochSecond + 181),
+            valid.copy(kind = "UPCOMING"), valid.copy(kind = "UNKNOWN"),
+            valid.copy(signalState = "pending"), valid.copy(signalState = "unavailable"),
+            valid.copy(title = "Checking for signal"), valid.copy(start = now.plusSeconds(1)))) {
+            assertFalse(entry.canWatch(now))
+        }
+        assertFalse(valid.canWatch(now.plusSeconds(120)))
+        assertTrue(valid.copy(channel = valid.channel.copy(name = "Example upstream")).canWatch(now))
+    }
+
     @Test fun musicAndMoviesHaveSeparateHomeShelves() {
         val song = LibraryItem("1", "Track", "Audio")
         val movie = LibraryItem("2", "Movie", "Movie")

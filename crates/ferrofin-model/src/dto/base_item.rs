@@ -566,6 +566,9 @@ pub struct BaseItemDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default, deserialize_with = "crate::json::value::nullable")]
     pub is_sports: Option<bool>,
+    /// Epoch second when a tuner decode for this exact airing ceases to be fresh.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bluefin_verified_until: Option<i64>,
     /// Gets or sets a value indicating whether the item is a series.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default, deserialize_with = "crate::json::value::nullable")]

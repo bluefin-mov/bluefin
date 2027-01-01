@@ -1018,9 +1018,18 @@ impl CategoryClasses {
                     .collect()
             })
         };
+        // OTA XMLTV commonly uses the singular category. Accept it with
+        // default lists (including previously saved defaults) while keeping
+        // the provider's wire representation and custom filters unchanged.
+        let mut sports = pick(&provider.sports_categories, &defaults.sports_categories);
+        if provider.sports_categories.is_none()
+            || provider.sports_categories == defaults.sports_categories
+        {
+            sports.push(ordinal_ignore_case_key("sport"));
+        }
         Self {
             news: pick(&provider.news_categories, &defaults.news_categories),
-            sports: pick(&provider.sports_categories, &defaults.sports_categories),
+            sports,
             kids: pick(&provider.kids_categories, &defaults.kids_categories),
             movie: pick(&provider.movie_categories, &defaults.movie_categories),
         }
@@ -20154,6 +20163,7 @@ mod category_class_tests {
                 .is_sports
         };
         assert!(classify(&["Football"]));
+        assert!(!classify(&["Sport"]));
         assert!(!classify(&["news"]));
     }
 
@@ -20182,6 +20192,14 @@ mod category_class_tests {
         );
         assert_eq!(flags(&class("Childrens")), (false, false, true, false));
         assert_eq!(flags(&class("Baseball")), (false, false, false, true));
+        assert!(class("Sport").is_sports);
+        assert!(!class("Sports news").is_sports);
+        assert!(CategoryClasses::from_provider(&ListingsProviderInfo::default())
+            .classify(&crate::xmltv::XmltvProgramme {
+                categories: vec!["Sport".to_owned()],
+                ..crate::xmltv::XmltvProgramme::default()
+            })
+            .is_sports);
         assert_eq!(flags(&class("Drama")), (false, false, false, false));
     }
 }

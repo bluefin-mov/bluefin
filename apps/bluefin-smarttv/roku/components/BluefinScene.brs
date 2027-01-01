@@ -441,6 +441,13 @@ sub activate(action as Object)
         else
             loadLibrary("/Items?Limit=100&ParentId=" + action.item.Id + "&Fields=Overview,MediaStreams",0)
         end if
+    else if action.kind = "sportsWatch"
+        if not sportsVerified(action.game) then
+            m.status.text = "Refresh Sports to verify this broadcast."
+            return
+        end if
+        m.playbackScreen = screen()
+        beginPlay(action.item, invalid)
     else if action.kind = "play"
         m.playbackScreen = screen()
         beginPlay(action.item, invalid)
@@ -858,6 +865,13 @@ sub response()
             m.status.text = "Server returned an unsafe playback route."
             return
         end if
+        if m.current.BluefinSportsGame <> invalid
+            if not sportsVerified(m.current.BluefinSportsGame) then
+                api("release", data.releaseUrl, "DELETE", {})
+                m.status.text = "Refresh Sports to verify this broadcast."
+                return
+            end if
+        end if
         if m.requestKind = "singMix"
             previous = m.lease.releaseUrl
             requested = ParseJson(m.requestContext.body)
@@ -1142,6 +1156,12 @@ sub beginPublicLive(id as String)
 end sub
 
 sub beginPlay(item as Object, selection as Dynamic)
+    if item.BluefinSportsGame <> invalid
+        if not sportsVerified(item.BluefinSportsGame) then
+            m.status.text = "Refresh Sports to verify this broadcast."
+            return
+        end if
+    end if
     if m.publicPlaying then stopPlayer()
     if not m.canLease
         m.status.text = "This server needs the TV playback lease extension to play media."
@@ -1699,6 +1719,27 @@ sub renderFacet(field as String, options as Object)
     rows(title,labels,actions)
     m.status.text = "Groups and service tags come from your server. Open Collections for additional groups."
 end sub
+function sportsVerified(game as Dynamic) as Boolean
+    if game = invalid then return false
+    if (game.kind <> "LIVE" and game.kind <> "ON_NOW") or game.playback_verified <> true then return false
+    untilTime = game.verified_until
+    if untilTime = invalid then return false
+    if Type(untilTime) <> "Integer" and Type(untilTime) <> "LongInteger" and Type(untilTime) <> "Double" and Type(untilTime) <> "Float" then return false
+    now = CreateObject("roDateTime").AsSeconds()
+    if untilTime <= now or untilTime - now > 180 then return false
+    if game.signal_state = "pending" or game.signal_state = "unavailable" then return false
+    for each field in ["title","native_title","channel_name"]
+        if game[field] <> invalid
+            if Instr(1,LCase(game[field]),"checking for signal") > 0 then return false
+        end if
+    end for
+    starts = game.native_start: if starts = invalid then starts = game.start
+    ends = game.native_end: if ends = invalid then ends = game.end
+    if starts = invalid or ends = invalid then return false
+    startDate = CreateObject("roDateTime"): startDate.FromISO8601String(starts)
+    endDate = CreateObject("roDateTime"): endDate.FromISO8601String(ends)
+    return startDate.AsSeconds() <= now and now < endDate.AsSeconds()
+end function
 sub acceptSports(data as Dynamic)
     labels = []
     actions = []
@@ -1721,7 +1762,11 @@ sub acceptSports(data as Dynamic)
             title = "Sports broadcast"
             if game.title <> invalid then title = game.title
             if game.event <> invalid and game.event.name <> invalid then title = game.event.name
-            labels.Push(title)
+            if game.channel_id <> invalid and sportsVerified(game)
+                labels.Push("Verified live · Watch " + title)
+                actions.Push({kind:"sportsWatch",game:game,item:{Id:game.channel_id,Type:"TvChannel",BluefinSportsGame:game}})
+            end if
+            labels.Push("Channel guide · " + title)
             if game.channel_id <> invalid
                 actions.Push({kind:"detail",item:{Id:game.channel_id,Type:"TvChannel"}})
             else

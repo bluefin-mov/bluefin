@@ -241,6 +241,12 @@ pub(super) fn decode(row: &Value, parent: &Option<String>) -> Option<Tile> {
         parent: parent.clone(),
         plan: {
             let mut plan = Value::Null;
+            if let Some(until) = row["verifiedUntil"].as_i64().or_else(|| row["verifiedUntil"].as_str()?.parse().ok()) {
+                plan["verifiedUntil"] = until.into();
+            }
+            if let Some(state) = row["signalState"].as_str().filter(|s| !s.is_empty()).or_else(|| row["BluefinSignalState"].as_str()) {
+                plan["signalState"] = json!(state);
+            }
             if kind == "Program" {
                 plan["canRecord"] = json!(row["canRecord"] == "true");
             }
@@ -393,6 +399,12 @@ impl Library {
         self.start_playback(item, false);
     }
     pub fn start_playback(&mut self, item: &Tile, tune_channel: bool) {
+        if let Some(reason) = self.rows.iter().find(|row| row.id == item.id)
+            .and_then(super::sports::watch::unavailable)
+        {
+            self.error = reason.into();
+            return;
+        }
         if self.playing.is_none()
             && self
                 .rows

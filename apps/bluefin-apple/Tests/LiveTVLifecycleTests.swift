@@ -42,7 +42,7 @@ import UIKit
         let at = Int(Date().timeIntervalSince1970) + 86400
         let kickoff = Date(timeIntervalSince1970: Double(at))
         let fixture: [String:Any] = ["Id":"test-program","ChannelId":"test-station","Name":"Football",
-            "IsSports":true,"Type":"Program","EpisodeTitle":"Blue Lake at Red City","ChannelName":"Station",
+            "IsSports":false,"Type":"Program","EpisodeTitle":"Blue Lake at Red City","ChannelName":"Station",
             "Overview":"Coverage begins later.","StartDate":kickoff.ISO8601Format(),
             "EndDate":kickoff.addingTimeInterval(7200).ISO8601Format()]
         let data = try JSONSerialization.data(withJSONObject:["Items":[fixture],"TotalRecordCount":1])
@@ -77,7 +77,7 @@ import UIKit
         let path = try XCTUnwrap(requests.first { $0.path.lowercased().hasPrefix("/livetv/programs?") }?.path)
         let query = try XCTUnwrap(URLComponents(string:"http://fixture" + path)?.queryItems)
         func value(_ name: String) -> String? { query.first { $0.name.lowercased() == name }?.value }
-        XCTAssertEqual(value("issports"),"true")
+        XCTAssertNil(value("issports"))
         XCTAssertEqual(value("userid"),"live-fixture")
         XCTAssertEqual(value("minenddate"),kickoff.ISO8601Format())
         XCTAssertEqual(value("maxstartdate"),kickoff.addingTimeInterval(1).ISO8601Format())
