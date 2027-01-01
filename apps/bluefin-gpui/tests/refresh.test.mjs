@@ -5,7 +5,7 @@ import {runInNewContext} from 'node:vm'
 
 const id = 'a'.repeat(24), next = 'b'.repeat(24)
 const source = readFileSync(new URL('../site/release.js', import.meta.url), 'utf8')
-  .replace('export function', 'function')
+  .replaceAll('export function', 'function')
   .replaceAll('import.meta.url', JSON.stringify('https://bluefin.mov/assets/' + id + '/release.js'))
 const drain = () => new Promise(resolve => setImmediate(resolve))
 function tab() {

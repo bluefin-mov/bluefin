@@ -997,8 +997,14 @@ The browser importer reads Spotify's official Web API with Authorization Code
 and PKCE. It requests only `playlist-read-private` and `user-library-read`.
 The selection contains the signed-in user's own playlists and Liked Songs;
 followed and editorial playlists are excluded. Collections exceeding 3,000
-entries are rejected without partial import. Matching and saving use the same
-Rust parser and confirmation flow as local playlist files. There is no service
+entries are rejected without partial import. Sign-in defaults to importing
+the owned collections as one batch. Uncheck the automatic option to choose
+one collection. The batch is limited to 200 collections and 8 MiB. Only
+unambiguous library matches are saved. Repeated tracks retain their order.
+Music Assistant offers a separate opt-in for its personal playlists and
+favorites. Apple Music uses MusicKit to load library playlists on connection
+when the deployment is configured. Those entries stay account-bound and
+disappear on disconnect. There is no service
 playback or modification of the Spotify library.
 
 A Spotify developer app is required. The user can enter their own public Client

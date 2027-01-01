@@ -338,7 +338,7 @@ pub(super) fn event(video: &HtmlVideoElement, kind: &str) {
         "fullscreenchange" | "webkitfullscreenchange" => {
             if super::television::native(video) {
                 begin(video);
-                let _ = video.focus();
+                super::focus_in_place(video);
                 return;
             }
         }

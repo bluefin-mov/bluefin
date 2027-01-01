@@ -245,7 +245,7 @@ fn local_round_trip() {
                 .status
                 .plan
                 .unwrap()
-                .play_session;
+                .play_session.clone();
             view.music_button(Button::Sing, w, cx);
             assert!(view.music.lyrics);
             assert!(!view.sing.open);
