@@ -253,7 +253,9 @@ class GpuiWebPolicyTest {
     @Test fun generatedImportsKeepTheirRelativePathsAndCannotEscapeTheBundle() {
         val base = "$local/gpui/"
         val packagePath = "snippets/bluefin-universal-198e9201e2dda57b/"
-        for (file in listOf("media-worker.js", packagePath + "inline0.js", packagePath + "web-player.js")) {
+        val gpui = "snippets/bluefin-gpui-353965cf24cf1788/"
+        for (file in listOf("media-worker.js", packagePath + "inline0.js", packagePath + "web-player.js",
+            gpui + "site/sports-player.js")) {
             val route = policy.route(base + file, "GET", false)
             assertEquals(file, route.file)
             assertEquals("text/javascript", route.mime)
@@ -262,7 +264,10 @@ class GpuiWebPolicyTest {
         }
         for (bad in listOf("media-worker.js?a", "snippets/inline0.js", "snippets/other/inline0.js",
             packagePath + "../web-player.js", packagePath + "web-player.js.map",
-            packagePath + "%2e%2e%2fsecret.js", packagePath + "nested/helper.js")) {
+            packagePath + "%2e%2e%2fsecret.js", packagePath + "nested/helper.js",
+            packagePath + "site/sports-player.js", gpui + "site/other.js",
+            gpui + "site/sports-player.js.map", gpui + "site/sports-player.js?copy",
+            gpui + "site/../sports-player.js", gpui + "site%2fsports-player.js")) {
             assertEquals(GpuiRoute.DENY, policy.route(base + bad, "GET", false))
         }
     }

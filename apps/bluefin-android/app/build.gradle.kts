@@ -104,8 +104,11 @@ if (gpuiWebDir != null) {
     val imports = Regex("""(?m)^import [^\r\n]*? from ['"]\./(snippets/[^'"]+)['"]""")
     val snippets = imports.findAll(module.readText()).map { it.groupValues[1] }.toSet()
     check(snippets.size <= 64) { "Too many Bluefin GPUI snippet imports" }
+    // Keep in sync with GpuiRoute. Only Sports imports a module under site/.
+    val snippet = Regex("""snippets/[A-Za-z0-9_-]{1,80}-[0-9a-f]{16}/[A-Za-z0-9_-]{1,96}\.js""")
+    val sportsPlayer = Regex("""snippets/bluefin-gpui-[0-9a-f]{16}/site/sports-player\.js""")
     for (path in snippets) {
-        check(path.matches(Regex("""snippets/[A-Za-z0-9_-]{1,80}-[0-9a-f]{16}/[A-Za-z0-9_-]{1,96}\.js"""))) {
+        check(snippet.matches(path) || sportsPlayer.matches(path)) {
             "Unexpected Bluefin GPUI snippet path"
         }
         bundle[path] = 512 * 1024

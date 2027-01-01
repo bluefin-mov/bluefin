@@ -82,7 +82,9 @@ internal class GpuiRoute private constructor(val file: String = "", val mime: St
         val WORKER = GpuiRoute("media-worker.js", "text/javascript")
         val NETWORK = GpuiRoute()
         val DENY = GpuiRoute()
+        // Match the build's import allowlist without opening arbitrary nested paths.
         private val snippet = Regex("""snippets/[A-Za-z0-9_-]{1,80}-[0-9a-f]{16}/[A-Za-z0-9_-]{1,96}\.js""")
+        private val sportsPlayer = Regex("""snippets/bluefin-gpui-[0-9a-f]{16}/site/sports-player\.js""")
         private val roomImages = (listOf(
             "walnut", "amplifier", "heritage", "den-360", "parlor-360", "loft-360", "cinema-360",
             "auditorium-360", "oled-360", "waterfront", "still-life", "den", "parlor", "loft",
@@ -95,7 +97,9 @@ internal class GpuiRoute private constructor(val file: String = "", val mime: St
             "room-mic.js" -> GpuiRoute(path, "text/javascript")
             "heritage.bin", "furnishings.bin", "fixtures.bin", "lunar.bin" -> GpuiRoute(path, "application/octet-stream")
             in roomImages -> GpuiRoute(path, "image/webp")
-            else -> if (snippet.matches(path)) GpuiRoute(path, "text/javascript") else DENY
+            else -> if (snippet.matches(path) || sportsPlayer.matches(path)) {
+                GpuiRoute(path, "text/javascript")
+            } else DENY
         }
     }
 }
