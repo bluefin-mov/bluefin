@@ -87,9 +87,9 @@ impl Panel {
             };
         }
         match self.current(view) {
-            Some(BrowserReview::Requested { account, sequence, .. }) => format!(
-                "Connect account {} · Revision {sequence}\nApprove only if you just requested membership from this browser.",
-                fingerprint(&account),
+            Some(review @ BrowserReview::Requested { .. }) => format!(
+                "{}\nApprove only if you just requested membership from this browser.",
+                review.context().unwrap_or_default(),
             ),
             Some(BrowserReview::Waiting) =>
                 "On the linked browser, choose Request browser approval for this computer. Keep both screens open.".into(),
@@ -198,7 +198,10 @@ mod tests {
     fn request() -> BrowserReview {
         BrowserReview::Requested {
             account: [5; 32],
+            head: [6; 32],
             sequence: 7,
+            device: [7; 32],
+            installation: [9; 32],
             decision: [8; 32],
         }
     }
@@ -290,7 +293,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .message(&settings.pairing.view)
-                .contains("Revision 7")
+                .starts_with(&request().context().unwrap())
         );
         settings.pairing.view.linked_peers.clear();
         assert!(settings.browser_command(approve).is_none());

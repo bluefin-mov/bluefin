@@ -10,6 +10,8 @@ private struct MeshFinishOperationID: Decodable, Sendable { let requestId: Strin
 
 private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your NAS or connected Bluefin app. This older code requires a sign-in method that Bluefin Connect no longer opens."
 
+enum MeshShortCodePurpose { case libraryApproval, directoryLink }
+
 /// Boundary effects are injectable so resumed invitations can be checked without
 /// changing an account or opening a system authentication sheet.
 @MainActor struct MeshPairingIO {
@@ -24,6 +26,9 @@ private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your
     }
     var approveShortCode: @MainActor (String, LibraryStore) async throws -> Void = {
         try await BluefinLibraryLinks.shared.approveShortCode($0, store: $1)
+    }
+    var linkDirectoryCode: @MainActor (String, LibraryStore) async throws -> Void = {
+        try await BluefinLibraryLinks.shared.linkDirectoryCode($0, store: $1)
     }
     var decodeImage: @MainActor (Data) async throws -> MeshInvitePreview = { try await RustBridge.decodeMeshImage($0) }
     var installationIdentity: @MainActor () async throws -> MeshIdentity = { try await MeshInstallationIdentity.get() }
@@ -183,7 +188,9 @@ private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your
     @Published private(set) var presentationOwner: UUID?
     private var presentationAttached = false
     private var peerOnly = false
-    private var deviceConsent: [BluefinLibraryIssuerScope]?
+    private var sharingOnly = false
+    // Bind the review to its original selection. This snapshot is never a grant.
+    private var reviewSelection: [BluefinLibraryIssuerScope]?
     private var reconnectTarget: MeshReconnectTarget?
     private var reconnectContext: UUID?
     private var accountContext: UUID?
@@ -206,13 +213,15 @@ private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your
         problem = message
     }
 
-    func restore(owner: UUID, reconnectTarget: MeshReconnectTarget?, reconnectContext: UUID?, peerOnly: Bool = false) -> Bool {
+    func restore(owner: UUID, reconnectTarget: MeshReconnectTarget?, reconnectContext: UUID?, peerOnly: Bool = false,
+                 sharingOnly: Bool = false) -> Bool {
         guard ownsPresentation(owner), !busy else { return false }
         do {
-            self.peerOnly = peerOnly
+            self.sharingOnly = sharingOnly
+            self.peerOnly = peerOnly || sharingOnly
             pending = nil
             passkeyOptions = nil
-            if peerOnly {
+            if self.peerOnly {
                 returnJournal = nil
                 deliveryJournal = nil
             } else {
@@ -240,16 +249,20 @@ private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your
     /// Preview-only decoding is retained for protocol/presentation callers. The
     /// shipped UI supplies its account owner and continues in this same task.
     @discardableResult
-    func decode(_ text: String, owner: UUID, linkAutomatically: Bool = false, libraryCode: Bool = false,
+    func decode(_ text: String, owner: UUID, linkAutomatically: Bool = false,
+                shortCodePurpose: MeshShortCodePurpose? = nil,
                 store: LibraryStore? = nil) -> Task<Void, Never>? {
         let context = store?.accountContext
         return start(owner: owner) {
-            if libraryCode {
+            if let shortCodePurpose {
                 guard let short = BluefinShortCode.normalized(text), let store else {
-                    throw BluefinError.message("Enter the eight-character library approval code.")
+                    throw BluefinError.message("Enter the eight-character code.")
                 }
                 guard self.ownsPresentation(owner), store.accountContext == context else { throw CancellationError() }
-                try await self.io.approveShortCode(short, store)
+                switch shortCodePurpose {
+                case .libraryApproval: try await self.io.approveShortCode(short, store)
+                case .directoryLink: try await self.io.linkDirectoryCode(short, store)
+                }
                 return
             }
             let value: MeshInvitePreview
@@ -264,8 +277,7 @@ private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your
                           !store.signingOut, !store.preview else {
                         throw BluefinError.message("Finish the existing connection before using this code.")
                     }
-                    // Save a device-only request before dialing. A selected
-                    // library still requires the normal explicit grant below.
+                    // Save a device-only request before dialing.
                     try await self.io.receiveDevice(code, [])
                     self.deviceLinked = true
                     return
@@ -312,7 +324,7 @@ private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your
               context == nil || store?.accountContext == context else { throw CancellationError() }
         deviceLinked = false
         deviceRequest = nil
-        deviceConsent = nil
+        reviewSelection = nil
         preview = value
         approvalInvitation = nil
         approvedDeviceLabel = nil
@@ -333,7 +345,7 @@ private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your
             guard let store, let context else { return }
             let scopes = try BluefinLibraryIssuerScope.selected(in: store)
             approvalContext = context
-            deviceConsent = scopes
+            reviewSelection = scopes
             // A QR image or incoming URL must not itself authorize the selected NAS.
             if linkAutomatically && scopes.isEmpty { try await linkDevice(value, store: store) }
         } else if let store, let context {
@@ -348,7 +360,7 @@ private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your
             return
         }
         preview = nil
-        deviceConsent = nil
+        reviewSelection = nil
         approvalInvitation = nil
         approvedDeviceLabel = nil
         approvalContext = nil
@@ -434,7 +446,7 @@ private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your
 
     @discardableResult
     func approveDevice(store: LibraryStore, owner: UUID) -> Task<Void, Never>? {
-        guard let request = preview, request.isDeviceRequest else { return nil }
+        guard !sharingOnly, let request = preview, request.isDeviceRequest else { return nil }
         let context = store.accountContext
         return start(owner: owner) {
             let label = try request.requireDeviceRequest()
@@ -907,18 +919,27 @@ private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your
     }
 
     private func checkInvitation(_ value: MeshInvitePreview) throws {
-        if peerOnly && value.service != "bluefin/device-link/2" && !value.isDeviceRequest {
+        if value.service == "bluefin/device-link/2" {
+            guard value.singleUse, !value.accountLinked else {
+                throw BluefinError.message("Use a single-use device link.")
+            }
+            return
+        }
+        if sharingOnly {
+            throw BluefinError.message("Use a device link to share access. Choose My device to enroll your own device.")
+        }
+        if peerOnly && !value.isDeviceRequest {
             throw BluefinError.message("Use a Bluefin device link. To change accounts, sign out first.")
         }
     }
 
     private func linkDevice(_ preview: MeshInvitePreview, store: LibraryStore) async throws {
-        guard let deviceConsent, store.accountContext == approvalContext,
-              try BluefinLibraryIssuerScope.selected(in: store) == deviceConsent else {
+        guard let reviewSelection, store.accountContext == approvalContext,
+              try BluefinLibraryIssuerScope.selected(in: store) == reviewSelection else {
             throw BluefinError.message("The selected library changed. Scan the code again.")
         }
-        try await io.receiveDevice(preview.code, deviceConsent)
-        self.deviceConsent = nil
+        try await io.receiveDevice(preview.code, [])
+        self.reviewSelection = nil
         self.preview = nil
         deviceLinked = true
     }
@@ -1403,7 +1424,7 @@ private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your
                     accountContext = nil
                     approvalContext = nil; approvalInvitation = nil; approvedDeviceLabel = nil; deviceRequest = nil
                     approvalReturnState = nil; deliveryPending = false
-                    preview = nil; passkeyOptions = nil; problem = nil; deviceLinked = false; deviceConsent = nil
+                    preview = nil; passkeyOptions = nil; problem = nil; deviceLinked = false; reviewSelection = nil
                     presentationOwner = nil
                 }
             }
@@ -1421,7 +1442,7 @@ private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your
         work?.cancel()
         // Only the presenting window may clear its input.
         // Resumable device state stays in the protected pending slot.
-        preview = nil; passkeyOptions = nil; problem = nil; deviceLinked = false; deviceConsent = nil
+        preview = nil; passkeyOptions = nil; problem = nil; deviceLinked = false; reviewSelection = nil
         approvalContext = nil; approvalInvitation = nil; approvedDeviceLabel = nil; deviceRequest = nil
         approvalReturnState = nil; deliveryPending = false
         // Cancellation cannot release an in-flight FFI operation. Its completion
@@ -1466,6 +1487,7 @@ struct MeshPairingView: View {
     @State private var visible = false
     @State private var restored = false
     @State private var linkedHere = false
+    @State private var reviewingSharing = false
     var initialCode: String? = nil
     var reconnectTarget: MeshReconnectTarget? = nil
     var reconnectContext: UUID? = nil
@@ -1473,10 +1495,20 @@ struct MeshPairingView: View {
     var automaticallyRequestApproval = true
     var openCamera = false
     var embedded = false
+    var sharingOnly = false
+    var reviewSharing: (() -> Void)? = nil
     var returnToConnect: (() -> Void)? = nil
     var finishConnect: (() -> Void)? = nil
 
     var body: some View {
+        if reviewingSharing {
+            BluefinNavigation { MeshConnectionsView(reviewSharing: true) }
+        } else {
+            connection
+        }
+    }
+
+    private var connection: some View {
         Group {
             if embedded { pairingContent }
             else { BluefinNavigation { pairingContent } }
@@ -1636,6 +1668,15 @@ struct MeshPairingView: View {
                         } else {
                             Label("Device connected", systemImage: "checkmark.circle.fill")
                                 .font(.title2.bold()).accessibilityIdentifier("bluefinDeviceLinked")
+                            if BluefinLibraryIssuerScope(store.session) != nil {
+                                Text("Linking grants no library or Remote access. Choose a library and a linked device to share.")
+                                Button("Review library access") {
+                                    retirePresentation()
+                                    if let reviewSharing { reviewSharing() }
+                                    else { reviewingSharing = true }
+                                }
+                                .accessibilityIdentifier("bluefinReviewLinkedAccess")
+                            }
                         }
                         Button("Done") { close() }.buttonStyle(.borderedProminent)
                         Button("Connect another device") {
@@ -1648,20 +1689,18 @@ struct MeshPairingView: View {
                     Section(preview.isDeviceRequest ? "Approve device" : "Ready to connect") {
                         if preview.isDeviceRequest {
                             Text(preview.deviceLabel ?? "Bluefin device").font(.headline)
-                            Text("Allow this device to connect to your bluefin library?")
-                            Button("Approve device") { model.approveDevice(store: store, owner: presentationID) }
+                            Text("Only approve a device you own. To share a library with another person, use a device link instead.")
+                            Button("Approve my device") { model.approveDevice(store: store, owner: presentationID) }
                                 .disabled(model.busy || store.session == nil || store.signingOut)
                                 .accessibilityIdentifier("bluefinApproveDevice")
                         } else {
-                            let sharesLibrary = preview.service == "bluefin/device-link/2" && store.session?.meshSessionId != nil
-                            if sharesLibrary, let account = store.session {
-                                Text("Allow this device to access the selected library as \(account.username)? It will use its own sign-in.")
+                            let deviceLink = preview.service == "bluefin/device-link/2"
+                            if deviceLink {
+                                Text("Link these devices only. This does not enroll a device in your account or share library access.")
                             } else {
-                                Text(preview.service == "bluefin/device-link/2"
-                                     ? "Link this device to Bluefin"
-                                     : "Connect this device to your library")
+                                Text("Connect this device to your library")
                             }
-                            Button(sharesLibrary ? "Connect and share library" : "Connect") {
+                            Button(deviceLink ? "Link devices" : "Connect") {
                                 code = ""
                                 model.begin(store: store, owner: presentationID)
                             }
@@ -1703,9 +1742,16 @@ struct MeshPairingView: View {
                         .disabled(model.busy || inputOwner != nil || code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .accessibilityIdentifier("meshSubmitCode")
                         if BluefinShortCode.normalized(code) != nil {
-                            Button("Use as a library approval code") {
-                                model.decode(code, owner: presentationID, libraryCode: true, store: store)
-                            }.disabled(model.busy || inputOwner != nil)
+                            if libraryLinks.hasDirectory {
+                                Button("Link devices with a directory code") {
+                                    model.decode(code, owner: presentationID, shortCodePurpose: .directoryLink, store: store)
+                                }.disabled(model.busy || inputOwner != nil)
+                            }
+                            if store.session?.meshSessionId != nil {
+                                Button("Approve access to the selected library") {
+                                    model.decode(code, owner: presentationID, shortCodePurpose: .libraryApproval, store: store)
+                                }.disabled(model.busy || inputOwner != nil || store.signingOut)
+                            }
                         }
                     }
                     #if !os(tvOS)
@@ -1824,7 +1870,7 @@ struct MeshPairingView: View {
     private func claimPresentation() {
         guard visible, model.claimPresentation(presentationID) else { return }
         restored = model.restore(owner: presentationID, reconnectTarget: reconnectTarget,
-            reconnectContext: reconnectContext, peerOnly: peerOnly)
+            reconnectContext: reconnectContext, peerOnly: peerOnly, sharingOnly: sharingOnly)
         guard restored, peerOnly || !store.requiresNativeReconnect else { return }
         if model.pending?.deviceApprovalLabel != nil { model.resume(owner: presentationID, store: store) }
         else if model.pending != nil { model.resume(owner: presentationID) }

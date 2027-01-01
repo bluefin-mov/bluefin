@@ -114,12 +114,38 @@ pub enum BrowserReview {
     Waiting,
     Requested {
         account: [u8; 32],
+        head: [u8; 32],
         sequence: u64,
+        device: [u8; 32],
+        installation: [u8; 32],
         decision: [u8; 32],
     },
 }
 
 impl BrowserReview {
+    /// Verified public request context for native foreground consent. Display
+    /// complete identifiers so equal prefixes cannot conceal different keys.
+    pub fn context(self) -> Option<String> {
+        let Self::Requested { account, head, sequence, device, installation, .. } = self else {
+            return None;
+        };
+        let fingerprint = |id: &[u8; 32]| {
+            use std::fmt::Write;
+            let mut text = String::with_capacity(71);
+            for (index, byte) in id.iter().enumerate() {
+                if index > 0 && index % 4 == 0 {
+                    text.push(' ');
+                }
+                write!(text, "{byte:02x}").unwrap();
+            }
+            text
+        };
+        Some(format!(
+            "Connect account {} · Revision {sequence}\nHistory head {}\nBrowser member {}\nBrowser installation {}",
+            fingerprint(&account), fingerprint(&head), fingerprint(&device), fingerprint(&installation),
+        ))
+    }
+
     pub fn decision(self) -> Option<[u8; 32]> {
         match self {
             Self::Requested { decision, .. } => Some(decision),
@@ -180,7 +206,10 @@ impl Review {
                 display
                     .send(BrowserReview::Requested {
                         account: anchor.tip.account,
+                        head: anchor.tip.head,
                         sequence: anchor.tip.sequence,
+                        device: pending.device_id(),
+                        installation: pending.installation_id(),
                         decision: pending.decision_id(),
                     })
                     .map_err(|_| CLOSED)?;
@@ -338,6 +367,36 @@ mod tests {
         device_link_journal::Profile,
         membership::consent::BrowserJoin,
     };
+
+    #[test]
+    fn browser_review_context_retains_the_complete_verified_request() {
+        let review = BrowserReview::Requested {
+            account: [1; 32],
+            head: [2; 32],
+            sequence: 7,
+            device: [3; 32],
+            installation: [4; 32],
+            decision: [5; 32],
+        };
+        let grouped = |byte: u8| vec![format!("{byte:02x}").repeat(4); 8].join(" ");
+        assert_eq!(
+            review.context().unwrap(),
+            format!(
+                "Connect account {} · Revision 7\nHistory head {}\nBrowser member {}\nBrowser installation {}",
+                grouped(1), grouped(2), grouped(3), grouped(4),
+            )
+        );
+        assert_eq!(review.decision(), Some([5; 32]));
+        let mut changed = review;
+        if let BrowserReview::Requested { device, .. } = &mut changed {
+            device[31] = 0xfe;
+        }
+        assert!(changed.context().unwrap().contains("030303fe"));
+        assert_ne!(changed.context(), review.context());
+        assert_eq!(changed.decision(), review.decision());
+        assert!(BrowserReview::Starting.context().is_none());
+        assert!(BrowserReview::Waiting.context().is_none());
+    }
 
     struct Work(PathBuf);
     impl Drop for Work {
@@ -637,6 +696,17 @@ mod tests {
             let journal = zeroize::Zeroizing::new(serde_json::to_vec(&profile).unwrap());
             profile = serde_json::from_slice(&journal).unwrap();
             profile.validate().unwrap();
+            // Independently recover the public identifiers from a copy of
+            // the browser journal. Never mark the live profile as approved.
+            let mut expected_profile: Profile = serde_json::from_slice(&journal).unwrap();
+            let expected = expected_profile
+                .request_library_membership(
+                    server.identity(),
+                    tip.account,
+                    load(&work.0).unwrap().tip.head,
+                    &installation,
+                )
+                .unwrap();
             let browser = pending.finish(&mut profile, &mut channel);
             let desktop = async {
                 let view = wait_for(&mut devices, |v| {
@@ -650,6 +720,9 @@ mod tests {
                         decision,
                         account,
                         sequence,
+                        head,
+                        device,
+                        installation,
                     },
                 )) = view.browser_review
                 else {
@@ -659,6 +732,9 @@ mod tests {
                 assert_eq!(sequence, revision);
                 let prior = load(&work.0).unwrap();
                 assert_eq!(prior.tip.sequence, sequence);
+                assert_eq!(head, prior.tip.head);
+                assert_eq!(device, expected.device_id());
+                assert_eq!(installation, expected.installation_id());
                 assert!(view.browser_receipt.is_none());
                 assert!(
                     devices

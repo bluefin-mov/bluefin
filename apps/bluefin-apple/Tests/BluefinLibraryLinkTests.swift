@@ -183,7 +183,6 @@ import XCTest
         for image in [false, true] {
             let store = LibraryStore(loadSession: { nil })
             store.session = selectedAccount
-            let scopes = try BluefinLibraryIssuerScope.selected(in: store)
             let invitation = MeshInvitePreview(code: "MC1-SYNTHETIC", link: "bluefin://connect/MC1-SYNTHETIC",
                 expiresAtUnixMs: 4102444800000, intent: "login", accountLinked: false, singleUse: true,
                 service: "bluefin/device-link/2")
@@ -191,7 +190,7 @@ import XCTest
             io.decodeImage = { _ in invitation }
             var received = 0
             io.receiveDevice = { code, approved in
-                XCTAssertEqual(approved, scopes)
+                XCTAssertTrue(approved.isEmpty)
                 XCTAssertEqual(code, invitation.code)
                 received += 1
             }
@@ -215,6 +214,58 @@ import XCTest
             }
             model.releasePresentation(owner)
         }
+    }
+
+    func testAnotherPersonRejectsEnrollmentAndAllowsSeparateSharing() async throws {
+        let store = LibraryStore(loadSession: { nil })
+        let originalAccount = selectedAccount
+        store.session = originalAccount
+        let scope = try XCTUnwrap(BluefinLibraryIssuerScope(store.session))
+        let grants = isolatedIO().handoffs
+        let request = String(repeating: "1", count: 32)
+        let enrollment = MeshInvitePreview(code: "synthetic-device", link: "bluefin://synthetic",
+            expiresAtUnixMs: 4102444800000, intent: "device_connect", accountLinked: true,
+            singleUse: true, service: "bluefin/connect/1")
+        let approval = MeshInvitePreview(code: "synthetic-request", link: "bluefin://synthetic",
+            expiresAtUnixMs: 4102444800000, intent: "device_request", accountLinked: false,
+            singleUse: false, service: "bluefin/device-approval-request/2",
+            recipientFingerprint: String(repeating: "a", count: 64), deviceLabel: "Test device",
+            automaticReturn: true, requestHash: String(repeating: "b", count: 64))
+        let link = MeshInvitePreview(code: "synthetic-link", link: "bluefin://synthetic",
+            expiresAtUnixMs: 4102444800000, intent: "login", accountLinked: false,
+            singleUse: true, service: "bluefin/device-link/2")
+        var io = MeshPairingIO()
+        io.load = { XCTFail("A share cannot resume account enrollment"); return nil }
+        io.decodeImage = { _ in approval }
+        io.receiveDevice = { code, scopes in
+            XCTAssertEqual(code, link.code)
+            try grants.begin(request, scopes: scopes)
+            try grants.peerSaved(self.peer, requestId: request)
+        }
+        let model = MeshPairingModel(io: io) { $0 == link.code ? link : enrollment }
+        let owner = UUID()
+        XCTAssertTrue(model.claimPresentation(owner))
+        defer { model.releasePresentation(owner) }
+        XCTAssertTrue(model.restore(owner: owner, reconnectTarget: nil, reconnectContext: nil, sharingOnly: true))
+        try await XCTUnwrap(model.decode(enrollment.code, owner: owner, store: store)).value
+        XCTAssertNil(model.preview)
+        XCTAssertNotNil(model.problem)
+        try await XCTUnwrap(model.decodeImage(Data([1]), owner: owner, store: store)).value
+        XCTAssertNil(model.preview)
+        XCTAssertNil(model.approveDevice(store: store, owner: owner))
+        XCTAssertNotNil(model.problem)
+        try await XCTUnwrap(model.decode(link.code, owner: owner, linkAutomatically: true, store: store)).value
+        XCTAssertEqual(model.preview?.code, link.code)
+        model.chooseAnotherCode(owner: owner)
+        XCTAssertNil(model.begin(store: store, owner: owner))
+        try await XCTUnwrap(model.decode(link.code, owner: owner, linkAutomatically: true, store: store)).value
+        try await XCTUnwrap(model.begin(store: store, owner: owner)).value
+        XCTAssertTrue(model.deviceLinked)
+        XCTAssertFalse(try grants.hasGrant(scope, peer: peer))
+        XCTAssertFalse(try grants.pending(requestId: request))
+        try grants.share(scope, with: [peer], automatic: false)
+        XCTAssertTrue(try grants.hasGrant(scope, peer: peer))
+        XCTAssertEqual(store.session, originalAccount)
     }
 
     func testNewPairingPreemptsUnrelatedDiscoveryAndDropsItsLateReply() async throws {
@@ -552,7 +603,6 @@ import XCTest
         for signedIn in [false, true] {
             let store = LibraryStore(loadSession: { nil })
             if signedIn { store.session = selectedAccount }
-            let scopes = try BluefinLibraryIssuerScope.selected(in: store)
             var io = MeshPairingIO()
             var calls: [String] = []
             io.approveShortCode = { _, _ in XCTFail("A public locator cannot approve a library") }
@@ -568,7 +618,7 @@ import XCTest
             }
             io.receiveDevice = { code, consent in
                 calls.append(code)
-                XCTAssertEqual(consent, scopes)
+                XCTAssertTrue(consent.isEmpty)
             }
             let model = MeshPairingModel(io: io) { _ in
                 XCTFail("Never decode the locator as an invitation")
@@ -609,7 +659,7 @@ import XCTest
         }
         let owner = UUID()
         XCTAssertTrue(model.claimPresentation(owner))
-        try await XCTUnwrap(model.decode("000", owner: owner, libraryCode: true, store: store)).value
+        try await XCTUnwrap(model.decode("000", owner: owner, shortCodePurpose: .libraryApproval, store: store)).value
         XCTAssertEqual(lookups, 0)
         try await XCTUnwrap(model.decode("000", owner: owner, linkAutomatically: true, store: store)).value
         XCTAssertEqual(lookups, 1)
@@ -618,14 +668,13 @@ import XCTest
         model.releasePresentation(owner)
     }
 
-    func testManualPeerCodeUsesFullInvitationAndSameLibraryConsentAsQR() async throws {
+    func testManualPeerCodeUsesFullInvitationWithoutLibraryConsent() async throws {
         let invitation = MeshInvitePreview(code: "MC1-SYNTHETIC", link: "bluefin://connect/MC1-SYNTHETIC",
             expiresAtUnixMs: 4102444800000, intent: "login", accountLinked: false, singleUse: true,
             service: "bluefin/device-link/2")
         for signedIn in [false, true] {
             let store = LibraryStore(loadSession: { nil })
             if signedIn { store.session = selectedAccount }
-            let scopes = try BluefinLibraryIssuerScope.selected(in: store)
             var io = MeshPairingIO()
             var received = 0
             io.approveShortCode = { _, _ in XCTFail("Peer codes must bypass the directory") }
@@ -635,7 +684,7 @@ import XCTest
             }
             io.receiveDevice = { code, consent in
                 XCTAssertEqual(code, signedIn ? invitation.code : "0123456789ABCDEFGHJKMNPQRS")
-                XCTAssertEqual(consent, scopes)
+                XCTAssertTrue(consent.isEmpty)
                 received += 1
             }
             let model = MeshPairingModel(io: io) { _ in
@@ -679,7 +728,7 @@ import XCTest
         XCTAssertThrowsError(try saved.resolve(invite, now: now))
     }
 
-    func testManualLookupCannotDropShareConsentDuringResolution() async throws {
+    func testManualLookupCannotSkipReviewWhenSelectionChangesDuringResolution() async throws {
         let store = LibraryStore(loadSession: { nil })
         store.session = selectedAccount
         var io = MeshPairingIO()
@@ -718,7 +767,7 @@ import XCTest
         }
         let owner = UUID()
         XCTAssertTrue(model.claimPresentation(owner))
-        try await XCTUnwrap(model.decode(" abcd-oefl ", owner: owner, libraryCode: true, store: store)).value
+        try await XCTUnwrap(model.decode(" abcd-oefl ", owner: owner, shortCodePurpose: .libraryApproval, store: store)).value
         XCTAssertEqual(inputs, ["ABCD0EF1"])
         model.releasePresentation(owner)
     }
@@ -766,6 +815,75 @@ import XCTest
         XCTAssertEqual(saved.manual?.first?.approved, true)
     }
 
+    func testExplicitLibraryApprovalNeverConsultsDeviceDirectory() async throws {
+        let store = LibraryStore(loadSession: { nil })
+        store.session = selectedAccount
+        var saved = BluefinLibraryJournal()
+        var io = isolatedIO()
+        io.load = { saved }
+        io.save = { saved = $0 }
+        io.directory = { XCTFail("A library code is private to its selected issuer"); return self.route.serverAddress }
+        io.call = { operation, _, _ in
+            XCTAssertEqual(operation, "meshRequestIdCreate")
+            return .object(["requestId": .string(String(repeating: "c", count: 64))])
+        }
+        let links = BluefinLibraryLinks(io: io, automaticallyRecover: false)
+        try await links.approveShortCode("ABCD-EFGH", store: store)
+        XCTAssertEqual(saved.manual?.first?.shortCode, "ABCDEFGH")
+        XCTAssertEqual(saved.manual?.first?.issuerSessionId, store.session?.meshSessionId)
+        XCTAssertTrue((saved.lookups ?? []).isEmpty)
+    }
+
+    func testDirectoryMissNeverApprovesLibraryOnSignedInDevice() async throws {
+        let store = LibraryStore(loadSession: { nil })
+        store.session = selectedAccount
+        var saved = BluefinLibraryJournal()
+        var io = isolatedIO()
+        io.load = { saved }
+        io.save = { saved = $0 }
+        io.directory = { self.route.serverAddress }
+        io.call = { operation, _, _ in
+            switch operation {
+            case "meshRequestIdCreate": return .object(["requestId": .string(String(repeating: "c", count: 64))])
+            case "meshConnectOfferResolve": return .object(["kind": .string("not_found")])
+            default: XCTFail("A device code cannot approve a library"); throw CancellationError()
+            }
+        }
+        let links = BluefinLibraryLinks(io: io, automaticallyRecover: false)
+        try await links.linkDirectoryCode("ABCD-EFGH", store: store)
+        XCTAssertEqual(saved.lookups?.first?.issuerScopes, [])
+        try await links.advanceManualOnly(store: store, context: store.accountContext)
+        XCTAssertEqual(saved.lookups?.first?.state, "not_found")
+        XCTAssertTrue((saved.manual ?? []).isEmpty)
+    }
+
+    func testUnfinishedCombinedCodeRequiresFreshConsentAndKeepsSavedPeers() async throws {
+        let store = LibraryStore(loadSession: { nil })
+        store.session = selectedAccount
+        let scopes = try BluefinLibraryIssuerScope.selected(in: store)
+        for state in ["pending", "resolved", "saved"] {
+            var lookup = BluefinConnectLookup(shortCode: "ABCDEFGH", requestId: String(repeating: "c", count: 64),
+                deviceId: identity.deviceId, serverAddress: route.serverAddress,
+                issuerSessionId: selectedAccount.meshSessionId, issuerScopes: scopes)
+            if state != "pending" {
+                lookup.state = "resolved"
+                lookup.peer = peer
+                lookup.code = "synthetic-link"
+            }
+            var saved = BluefinLibraryJournal(lookups: [lookup])
+            var io = isolatedIO()
+            io.load = { saved }
+            io.save = { saved = $0 }
+            io.isPeerSaved = { $0 == self.peer && state == "saved" }
+            io.receivePeer = { _, _, _ in XCTFail("Old library consent cannot start a claim"); return false }
+            io.call = { _, _, _ in XCTFail("Do not transmit an ambiguous code"); throw CancellationError() }
+            let links = BluefinLibraryLinks(io: io, automaticallyRecover: false)
+            try await links.advanceManualOnly(store: store, context: store.accountContext)
+            XCTAssertEqual(saved.lookups?.first?.state, state == "saved" ? "connected" : "not_found")
+            XCTAssertTrue((saved.manual ?? []).isEmpty)
+        }
+    }
+
     func testDirectoryFailureDoesNotFallThroughToAccountApproval() async throws {
         var saved = BluefinLibraryJournal()
         let store = LibraryStore(loadSession: { nil })
@@ -783,7 +901,7 @@ import XCTest
             }
         }
         let first = BluefinLibraryLinks(io: io, automaticallyRecover: false)
-        try await first.approveShortCode("ABCD-EFGH", store: store)
+        try await first.linkDirectoryCode("ABCD-EFGH", store: store)
         for _ in 0..<2 {
             let restarted = BluefinLibraryLinks(io: io, automaticallyRecover: false)
             do {

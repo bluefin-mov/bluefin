@@ -148,6 +148,12 @@ struct MeshConnectionsView: View {
     @State private var accessUnavailable = false
     @State private var managing = false
     @State private var anotherPerson = false
+
+    init(reviewSharing: Bool = false) {
+        _managing = State(initialValue: reviewSharing)
+        _anotherPerson = State(initialValue: reviewSharing)
+    }
+
     @StateObject private var bluetooth = BluefinNearbyCode()
     @Environment(\.scenePhase) private var scenePhase
     @State private var incoming = ""
@@ -163,9 +169,11 @@ struct MeshConnectionsView: View {
         VStack(spacing: 0) {
             if let request = pairing {
                 MeshPairingView(initialCode: request.code, reconnectTarget: request.target,
-                    reconnectContext: request.context, peerOnly: request.peerOnly,
+                    reconnectContext: request.context, peerOnly: request.peerOnly || anotherPerson,
                     automaticallyRequestApproval: request.automaticallyRequestApproval,
-                    openCamera: request.openCamera, embedded: true, returnToConnect: { pairing = nil },
+                    openCamera: request.openCamera, embedded: true, sharingOnly: anotherPerson,
+                    reviewSharing: { anotherPerson = true; managing = true; pairing = nil },
+                    returnToConnect: { pairing = nil },
                     finishConnect: { pairing = nil; dismiss() })
                     .id(request.id)
             } else if managing {
@@ -205,7 +213,7 @@ struct MeshConnectionsView: View {
         .onChange(of: managing) { _ in bluetooth.stop() }
         .onChange(of: deviceLinks.peers) { peers in
             defer { previousPeers = peers }
-            guard anotherPerson, let previousPeers, let selected = BluefinLibraryIssuerScope(store.session),
+            guard pairing == nil, anotherPerson, let previousPeers, let selected = BluefinLibraryIssuerScope(store.session),
                   let peer = peers.first(where: { !previousPeers.contains($0) }),
                   !libraryLinks.sharing(selected, with: peer) else { return }
             promptPeer = peer
@@ -344,7 +352,7 @@ struct MeshConnectionsView: View {
             .disabled(busy || deviceLinks.busy || store.signingOut || store.preview)
             .accessibilityIdentifier("bluefinConnectReceive")
 
-            if store.requiresNativeReconnect {
+            if !anotherPerson, store.requiresNativeReconnect {
                 Button("Reconnect saved library") {
                     pairing = MeshPairingPresentation(code: nil)
                 }
@@ -461,9 +469,13 @@ struct MeshConnectionsView: View {
             Section("Library access") {
                 Text(connectionStatus)
                     .accessibilityIdentifier("meshConnectionStatus")
-                Button("Use a library code or request") { managing = false; receiveInvitation() }
-                    .disabled(busy || store.signingOut || store.preview)
-                if let session = store.session, let target = MeshReconnectTarget(session: session) {
+                Button(anotherPerson ? "Use a link or library code" : "Use a library code or request") {
+                    managing = false
+                    if anotherPerson { pairing = .scanner(in: store) }
+                    else { receiveInvitation() }
+                }
+                .disabled(busy || store.signingOut || store.preview)
+                if !anotherPerson, let session = store.session, let target = MeshReconnectTarget(session: session) {
                     Button("Reconnect this library") { managing = false; Task { await connectThisDevice(target) } }
                         .disabled(busy || store.signingOut)
                 }
@@ -517,7 +529,8 @@ struct MeshConnectionsView: View {
                             if libraryLinks.sharing(scope, with: peer) {
                                 Label("Library sharing enabled", systemImage: "checkmark.circle")
                             } else {
-                                Button("Share selected library") { grant(peer) }
+                                Button("Share selected library") { grant(peer, scope: scope) }
+                                    .accessibilityLabel("Share selected library with Bluefin \(peer.displayAlias)")
                                     .disabled(updatingShare || store.signingOut)
                             }
                         }
@@ -608,7 +621,11 @@ struct MeshConnectionsView: View {
         pairing = request
     }
 
-    private func grant(_ peer: BluefinDevicePeer) {
+    private func grant(_ peer: BluefinDevicePeer, scope: BluefinLibraryIssuerScope) {
+        guard BluefinLibraryIssuerScope(store.session) == scope else {
+            problem = "The selected library changed. Review access again."
+            return
+        }
         do { try libraryLinks.shareLibrary(in: store, with: peer) }
         catch { problem = error.localizedDescription }
     }

@@ -2889,3 +2889,226 @@ async fn mesh_device_access_reviewed_alias_reopens_as_a_private_viewer() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn mesh_device_access_parent_withdrawal_is_checked_at_each_stage_and_isolates_other_recipients()
+ {
+    // A owns the library; independently approved B1/B2 may each introduce
+    // one C. Retire only B1 at all three boundaries, including after restart.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Stage {
+        BeforeApproval,
+        BeforeRedemption,
+        DuringPlayback,
+    }
+    use Stage::*;
+    for stage in [BeforeApproval, BeforeRedemption, DuringPlayback] {
+        let mut f = Fixture::file_backed().await;
+        let owner = media_account(&f, "stage_owner").await;
+        let mut parents = Vec::new();
+        let mut children = Vec::new();
+        for index in 0..2u8 {
+            let b = DeviceIdentity::generate().unwrap();
+            let request = registered(&f, &b, 11 + index * 20).await;
+            let mut input = approval_input(&request, &b, 12 + index * 20);
+            input["folderId"] = json!(MOVIES);
+            input["friendAccess"] = json!(true);
+            assert_eq!(
+                post_json(
+                    router(&f, Some(auth(&f, owner, false).await)),
+                    APPROVE,
+                    input.clone()
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+            let session = f
+                .service
+                .handle(
+                    &f.state,
+                    &b.public_key(),
+                    resolve_request(&request, 13 + index * 20),
+                )
+                .await
+                .unwrap();
+            let bid = session["body"]["session"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let friend = f
+                .service
+                .session_viewer(&f.state, &bid, owner)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(friend.friend_access);
+            let app = router(&f, Some(auth(&f, friend.user, false).await)).layer(axum::Extension(
+                crate::mesh_transport::GrantParent(bid.clone()),
+            ));
+            let c = DeviceIdentity::generate().unwrap();
+            let request = registered(&f, &c, 51 + index * 20).await;
+            let mut approval = approval_input(&request, &c, 52 + index * 20);
+            approval["folderId"] = json!(MOVIES);
+            let resolve = resolve_request(&request, 53 + index * 20);
+            let consume = index == 1 || stage == DuringPlayback;
+            if index == 1 || stage != BeforeApproval {
+                assert_eq!(
+                    post_json(app.clone(), APPROVE, approval.clone()).await.0,
+                    StatusCode::OK
+                );
+            }
+            let admitted = if consume {
+                let result = f
+                    .service
+                    .handle(&f.state, &c.public_key(), resolve.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(result["body"]["state"], "approved");
+                let cid = result["body"]["session"]["id"].as_str().unwrap().to_owned();
+                let guest = f
+                    .service
+                    .session_viewer(&f.state, &cid, owner)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(guest.user != owner && guest.user != friend.user);
+                assert!(!guest.friend_access && !guest.requests && !guest.storage);
+                assert_eq!(guest.folder, MOVIES);
+                assert!(f.service.library_read_only(&cid).await.unwrap());
+                mesh_test_bearer(&f, &cid).await;
+                let admitted = f
+                    .service
+                    .authorization(&f.state, &c.public_key(), &cid, "test")
+                    .await
+                    .unwrap();
+                f.service
+                    .authorize_stream_part(&c.public_key(), &cid, &admitted)
+                    .await
+                    .unwrap();
+                f.sessions.add(
+                    if index == 0 {
+                        "retiring-child"
+                    } else {
+                        "unrelated-child"
+                    },
+                    guest.user,
+                    &admitted.device_id,
+                );
+                Some((cid, admitted))
+            } else {
+                None
+            };
+            parents.push((input, bid, friend.user));
+            children.push((c, approval, resolve, admitted));
+        }
+        let [
+            (withdrawal, parent, sponsor),
+            (_, other_parent, other_sponsor),
+        ] = parents.as_slice()
+        else {
+            unreachable!()
+        };
+        let [
+            (child, approval, resolve, admission),
+            (other, other_approval, other_resolve, other_admission),
+        ] = children.as_slice()
+        else {
+            unreachable!()
+        };
+        let before = counts(&f).await;
+        let withdraw = "/Bluefin/Accounts/Mesh/DeviceAccess/Withdraw";
+        let owner_app = router(&f, Some(auth(&f, owner, false).await));
+        assert_eq!(
+            post_json(owner_app.clone(), withdraw, withdrawal.clone())
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            post_json(owner_app, withdraw, withdrawal.clone()).await.0,
+            StatusCode::OK
+        );
+        assert!(!f.sessions.contains("retiring-child"));
+        assert!(f.sessions.contains("unrelated-child"));
+        if let Some((cid, admitted)) = admission {
+            assert!(
+                f.service
+                    .authorize_stream_part(&child.public_key(), cid, admitted)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                f.service
+                    .authorization(&f.state, &child.public_key(), cid, "test")
+                    .await
+                    .is_err()
+            );
+        }
+        for restart in [false, true] {
+            if restart {
+                reopened(&mut f).await;
+            }
+            let app = router(&f, Some(auth(&f, *sponsor, false).await)).layer(axum::Extension(
+                crate::mesh_transport::GrantParent(parent.clone()),
+            ));
+            assert_eq!(
+                post_json(app, APPROVE, approval.clone()).await.0,
+                StatusCode::UNAUTHORIZED,
+                "stage {stage:?}, restart {restart}"
+            );
+            let result = f
+                .service
+                .handle(&f.state, &child.public_key(), resolve.clone())
+                .await
+                .unwrap();
+            assert!(result["body"].get("session").is_none());
+            assert_eq!(
+                result["body"]["state"],
+                if stage == BeforeApproval {
+                    "pending"
+                } else {
+                    "denied"
+                }
+            );
+            if let Some((cid, _)) = admission {
+                assert!(
+                    f.service
+                        .authorization(&f.state, &child.public_key(), cid, "test")
+                        .await
+                        .is_err()
+                );
+            }
+            // B2's already approved child, exact receipt and live policy survive.
+            let app = router(&f, Some(auth(&f, *other_sponsor, false).await)).layer(
+                axum::Extension(crate::mesh_transport::GrantParent(other_parent.clone())),
+            );
+            assert_eq!(
+                post_json(app, APPROVE, other_approval.clone()).await.0,
+                StatusCode::OK
+            );
+            let result = f
+                .service
+                .handle(&f.state, &other.public_key(), other_resolve.clone())
+                .await
+                .unwrap();
+            let (cid, _) = other_admission.as_ref().unwrap();
+            assert_eq!(result["body"]["session"]["id"], cid.as_str());
+            let current = f
+                .service
+                .authorization(&f.state, &other.public_key(), cid, "test")
+                .await
+                .unwrap();
+            assert_eq!(current.viewer.unwrap().folder, MOVIES);
+            f.service
+                .authorize_stream_part(&other.public_key(), cid, &current)
+                .await
+                .unwrap();
+            assert_eq!(
+                counts(&f).await,
+                before,
+                "withdrawal or replay must not mint another viewer/session"
+            );
+        }
+    }
+}

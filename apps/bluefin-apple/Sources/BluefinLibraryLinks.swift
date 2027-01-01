@@ -406,36 +406,55 @@ struct BluefinLibraryPairingSnapshot {
         })
     }
 
-    func approveShortCode(_ raw: String, store: LibraryStore) async throws {
-        guard let code = BluefinShortCode.normalized(raw), !store.preview, !store.signingOut else {
-            throw BluefinError.message("Enter the eight-character connection code.")
+    var hasDirectory: Bool { (try? io.directory()) != nil }
+
+    // Legacy directory codes and library approvals have the same shape. Only
+    // an explicit directory action may send a code outside the selected NAS.
+    func linkDirectoryCode(_ raw: String, store: LibraryStore) async throws {
+        let context = store.accountContext
+        let issuer = store.session
+        guard let code = BluefinShortCode.normalized(raw), owns(store, context),
+              let directory = try io.directory() else {
+            throw BluefinError.message("Use a device link or compare both screens.")
         }
         while running { try await Task.sleep(nanoseconds: 100_000_000) }
+        try Task.checkCancellation()
+        guard owns(store, context), store.session == issuer else { throw CancellationError() }
         running = true
         defer { running = false; bind(store) }
         var saved = try journal ?? io.load()
-        if let directory = try io.directory() {
-            let issuerId = store.session?.meshSessionId
-            if !(saved.lookups ?? []).contains(where: { $0.shortCode == code && $0.state != "not_found" }) {
-                let scopes = try BluefinLibraryIssuerScope.selected(in: store)
-                let request = try await newRequest()
-                let identity = try await io.identity()
-                guard store.session?.meshSessionId == issuerId, !store.signingOut else { throw CancellationError() }
-                var lookups = saved.lookups ?? []
-                guard lookups.count < 64 else { throw BluefinError.message("Too many saved connection requests.") }
-                lookups.append(.init(shortCode: code, requestId: request, deviceId: identity.deviceId,
-                    serverAddress: directory, issuerSessionId: issuerId, issuerScopes: scopes))
-                saved.lookups = lookups; try persist(saved)
-            }
-            status = "Finding your device…"
-            return
+        let issuerId = issuer?.meshSessionId
+        var lookups = saved.lookups ?? []
+        if !lookups.contains(where: { $0.shortCode == code && $0.issuerSessionId == issuerId && $0.state != "not_found" }) {
+            guard lookups.count < 64 else { throw BluefinError.message("Too many saved connection requests.") }
+            let request = try await newRequest()
+            let identity = try await io.identity()
+            try Task.checkCancellation()
+            guard owns(store, context), store.session == issuer else { throw CancellationError() }
+            lookups.append(.init(shortCode: code, requestId: request, deviceId: identity.deviceId,
+                serverAddress: directory, issuerSessionId: issuerId, issuerScopes: []))
+            saved.lookups = lookups
+            try persist(saved)
         }
-        guard let issuer = store.session, let issuerId = issuer.meshSessionId else {
-            throw BluefinError.message("Scan the QR code or open the invitation link to connect this device.")
+        status = "Finding the other device…"
+    }
+
+    func approveShortCode(_ raw: String, store: LibraryStore) async throws {
+        let context = store.accountContext
+        guard let code = BluefinShortCode.normalized(raw), owns(store, context),
+              let issuer = store.session, let issuerId = issuer.meshSessionId else {
+            throw BluefinError.message("Select a library and enter its eight-character approval code.")
         }
+        while running { try await Task.sleep(nanoseconds: 100_000_000) }
+        try Task.checkCancellation()
+        guard owns(store, context), store.session == issuer else { throw CancellationError() }
+        running = true
+        defer { running = false; bind(store) }
+        var saved = try journal ?? io.load()
         if !(saved.manual ?? []).contains(where: { $0.shortCode == code && $0.issuerSessionId == issuerId }) {
             let request = try await newRequest()
-            guard store.session == issuer, !store.signingOut else { throw CancellationError() }
+            try Task.checkCancellation()
+            guard owns(store, context), store.session == issuer else { throw CancellationError() }
             var manual = saved.manual ?? []
             guard manual.count < 64 else { throw BluefinError.message("Too many saved connection requests.") }
             manual.append(.init(shortCode: code, requestId: request, issuerSessionId: issuerId))
@@ -464,6 +483,17 @@ struct BluefinLibraryPairingSnapshot {
             guard identity.deviceId == lookups[index].deviceId else {
                 throw BluefinError.message("The saved code belongs to a different device identity.")
             }
+            // Older signed-in lookups could come from the library approval
+            // button. Never use those to resolve a private code or start a
+            // new device claim. A separately saved peer can finish its receipt.
+            if lookups[index].issuerScopes?.isEmpty == false,
+               lookups[index].code == nil || lookups[index].peer.map(io.isPeerSaved) != true {
+                lookups[index].state = "not_found"
+                saved.lookups = lookups
+                try persist(saved)
+                status = "Enter the code again and choose device linking or library access."
+                continue
+            }
             if lookups[index].code == nil {
                 let result = try await io.call("meshConnectOfferResolve", [
                     "deviceSeed": identity.deviceSeed, "serverAddress": lookups[index].serverAddress.foundation,
@@ -476,12 +506,7 @@ struct BluefinLibraryPairingSnapshot {
                     lookups[index].code = code; lookups[index].peer = peer; lookups[index].state = "resolved"
                 case "not_found":
                     lookups[index].state = "not_found"
-                    if let issuer = store.session?.meshSessionId, issuer == lookups[index].issuerSessionId {
-                        var manual = saved.manual ?? []
-                        manual.append(.init(shortCode: lookups[index].shortCode,
-                            requestId: lookups[index].requestId, issuerSessionId: issuer))
-                        saved.manual = manual
-                    } else { status = "This code is unavailable. Ask for a new code or scan its QR." }
+                    status = "This device code is unavailable. Ask for a new link or compare both screens."
                     saved.lookups = lookups; try persist(saved)
                     continue
                 default: throw BluefinError.message("The Connect directory returned an unknown result.")
@@ -493,10 +518,10 @@ struct BluefinLibraryPairingSnapshot {
             status = "Connecting your devices…"
             let connected: Bool
             if io.isPeerSaved(peer) { connected = true }
-            else { connected = try await io.receivePeer(code, peer, lookups[index].issuerScopes ?? []) }
+            else { connected = try await io.receivePeer(code, peer, []) }
             if connected {
                 lookups[index].state = "connected"; saved.lookups = lookups; try persist(saved)
-                status = "Devices linked. Connecting shared libraries…"
+                status = "Devices linked. Review library access in Devices & sharing."
             }
         }
         return saved

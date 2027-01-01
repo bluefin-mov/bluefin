@@ -419,6 +419,9 @@ impl View {
                     "Browser approval for {}",
                     crate::connect::browser_pairing_label(&peer.endpoint_id, &peer.certificate_sha256)
                 ));
+                if let Some(context) = decision.context() {
+                    ui.label(context);
+                }
                 if let Some(id) = decision.decision() {
                     ui.label("Approve this linked browser only if you requested it. Libraries require separate permission. Remote and administration stay off.");
                     if ui.add_enabled(ready, egui::Button::new("Approve this browser")).clicked() {
