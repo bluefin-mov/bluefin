@@ -64,6 +64,22 @@ import SwiftUI
         }
     }
 
+    func testCatalogControlsFitCompactAndAccessibleSizes() {
+        for width: CGFloat in [320, 390, 667, 844] {
+            for size: DynamicTypeSize in [.large, .accessibility5] {
+                let actions = CatalogActions(wide: width >= 667, more: {}, search: {}, settings: {}, connect: {})
+                let header = CatalogHeader(actions: actions) {
+                    Text("Audiobooks").font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.75)
+                }.dynamicTypeSize(size)
+                let view = UIHostingController(rootView: header)
+                let fit = view.sizeThatFits(in: CGSize(width: width, height: 215))
+                XCTAssertLessThanOrEqual(fit.width, width + 1)
+                XCTAssertGreaterThanOrEqual(fit.height, 44)
+                XCTAssertLessThan(fit.height, 108)
+            }
+        }
+    }
+
     func testRemoteRequiresACompatibleNativeClient() {
         XCTAssertEqual(RemoteEntryMode.resolve(nativeCompiled: false, browserApprovalCompiled: false, relyingParty: nil), .unavailable)
         XCTAssertEqual(RemoteEntryMode.resolve(nativeCompiled: false, browserApprovalCompiled: true, relyingParty: "bluefin.mov"), .unavailable)

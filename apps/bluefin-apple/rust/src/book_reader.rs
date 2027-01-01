@@ -20,9 +20,17 @@ fn format(bytes: &[u8], mime: &str) -> Result<&'static str> {
     }
     if !matches!(
         mime.as_str(),
-        "text/plain" | "application/pdf" | "application/octet-stream"
+        "text/plain" | "application/pdf" | "application/octet-stream" | "application/epub+zip"
     ) {
-        return Err(err("This book format needs an external reader. Bluefin currently reads plain text and PDF."));
+        return Err(err("This book format needs an external reader. Bluefin currently reads text-based EPUB, plain text and PDF."));
+    }
+    if mime == "application/epub+zip"
+        || (mime == "application/octet-stream" && bytes.starts_with(b"PK\x03\x04"))
+    {
+        return bytes
+            .starts_with(b"PK\x03\x04")
+            .then_some("application/epub+zip")
+            .ok_or_else(|| err("The library returned an invalid EPUB."));
     }
     if bytes.starts_with(b"%PDF-") {
         if mime == "text/plain" {
@@ -47,6 +55,18 @@ fn format(bytes: &[u8], mime: &str) -> Result<&'static str> {
         ));
     }
     Ok("text/plain")
+}
+
+/// EPUB is converted locally to inert bounded native text, never rendered as HTML.
+fn prepared<'a>(bytes: &'a [u8], mime: &str) -> Result<(&'static str, std::borrow::Cow<'a, [u8]>)> {
+    let mime = format(bytes, mime)?;
+    if mime == "application/epub+zip" {
+        return Ok((
+            "text/plain",
+            std::borrow::Cow::Owned(super::native_epub::text(bytes)?.into_bytes()),
+        ));
+    }
+    Ok((mime, std::borrow::Cow::Borrowed(bytes)))
 }
 
 /// Preserve non-UUID identifiers exactly. Only recognized UUID encodings share identity.
@@ -120,8 +140,8 @@ pub(super) fn read(api: &Api<'_>) -> Result<Value> {
         .take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| err("The book transfer was interrupted."))?;
-    let mime = format(&bytes, &mime)?;
-    Ok(json!({"itemId": id, "mimeType": mime, "bytes": STANDARD.encode(&bytes)}))
+    let (mime, content) = prepared(&bytes, &mime)?;
+    Ok(json!({"itemId": id, "mimeType": mime, "bytes": STANDARD.encode(content)}))
 }
 
 #[cfg(test)]
@@ -153,8 +173,8 @@ mod tests {
         assert!(format(b"a\0b", "application/octet-stream").is_err());
         assert!(format(b"%PDF-1.7", "text/plain").is_err());
         assert!(format(b"not a PDF", "application/pdf").is_err());
-        assert!(format(b"PK\x03\x04epub", "application/epub+zip").is_err());
-        assert!(format(b"PK\x03\x04epub", "application/octet-stream").is_err());
+        assert!(prepared(b"PK\x03\x04epub", "application/epub+zip").is_err());
+        assert!(prepared(b"PK\x03\x04epub", "application/octet-stream").is_err());
         assert!(format(&vec![b'a'; MAX_BYTES + 1], "text/plain").is_err());
         assert!(format(&vec![b'a'; MAX_TEXT_CHARACTERS + 1], "text/plain").is_err());
         assert!(format(b"<html>login</html>", "text/html").is_err());
@@ -296,5 +316,28 @@ mod tests {
             .unwrap_err()
             .contains("Select a readable book"));
         assert_eq!(requests.join().unwrap().len(), 2);
+    }
+    #[test]
+    fn authenticated_epub_is_converted_offline_to_native_text() {
+        let (server, requests) = fixture(vec![
+            ("application/json", account()),
+            (
+                "application/json",
+                serde_json::to_vec(&json!({"Id":"selected","Type":"Book"})).unwrap(),
+            ),
+            (
+                "application/epub+zip",
+                super::super::native_epub::tests::sample(),
+            ),
+        ]);
+        let input = json!({"server":server,"allowLocalHttp":true,"userId":"reader","token":"reader-test-token","itemId":"selected"});
+        let result = read(&Api::new(&input).unwrap()).unwrap();
+        assert_eq!(result["itemId"], "selected");
+        assert_eq!(result["mimeType"], "text/plain");
+        let text =
+            String::from_utf8(STANDARD.decode(result["bytes"].as_str().unwrap()).unwrap()).unwrap();
+        assert!(text.starts_with("First chapter"));
+        assert!(text.ends_with("Second in spine order."));
+        assert_eq!(requests.join().unwrap().len(), 3);
     }
 }

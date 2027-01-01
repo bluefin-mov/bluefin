@@ -1827,6 +1827,21 @@ private enum BluefinUtility: String, Identifiable {
     var id: String { rawValue }
 }
 
+// Catalog destinations occupy the app viewport. Keep transient pickers
+// on their normal presentation path so they can return to the same page.
+private extension View {
+    @ViewBuilder func catalogDestination<Destination: View>(
+        _ item: Binding<BluefinUtility?>,
+        @ViewBuilder content: @escaping (BluefinUtility) -> Destination
+    ) -> some View {
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        fullScreenCover(item: item, content: content)
+        #else
+        bluefinUtilityPresentation(item: item, content: content)
+        #endif
+    }
+}
+
 #if os(tvOS)
 struct TVVideoPlaybackPresentation: ViewModifier {
     @EnvironmentObject private var store: LibraryStore
@@ -1870,7 +1885,7 @@ struct LibraryFeedback: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .safeAreaInset(edge: .bottom) {
+            .safeAreaInset(edge: .bottom, spacing: 0) {
                 if active, let notice = store.playbackNotice {
                     HStack {
                         Text(notice).font(.subheadline)
@@ -1906,6 +1921,56 @@ enum TVNavigationLayout: String, CaseIterable {
     var title: String { self == .topBar ? "Top bar" : "Sidebar" }
     var alternate: Self { self == .topBar ? .sidebar : .topBar }
     var switchTitle: String { self == .topBar ? "Use sidebar" : "Use top bar" }
+}
+#endif
+
+// The same actions and geometry follow every catalog section, including Music.
+struct CatalogActions {
+    let wide: Bool
+    let more: (() -> Void)?
+    let search: () -> Void
+    let settings: () -> Void
+    let connect: () -> Void
+}
+
+#if os(iOS)
+struct CatalogHeader<Title: View>: View {
+    let actions: CatalogActions
+    @ViewBuilder var title: () -> Title
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let more = actions.more {
+                Button(action: more) {
+                    Label("More", systemImage: "chevron.left")
+                        .labelStyle(.iconOnly).dynamicTypeSize(...DynamicTypeSize.xxxLarge).frame(width: 44, height: 44).contentShape(Circle())
+                }.accessibilityIdentifier("backToMore")
+                    .modifier(BluefinGlassSurface(overArtwork: true))
+            }
+            title().frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 0) {
+                Button(action: actions.search) {
+                    Image(systemName: "magnifyingglass").frame(width: 44, height: 44).contentShape(Rectangle())
+                }.accessibilityLabel("Search all media").accessibilityIdentifier("openSearch")
+                Button(action: actions.settings) {
+                    Image(systemName: "gearshape").frame(width: 44, height: 44).contentShape(Rectangle())
+                }.accessibilityLabel("Settings").accessibilityIdentifier("openAccount")
+                Button(action: actions.connect) {
+                    Image(systemName: "qrcode").frame(width: 44, height: 44).contentShape(Rectangle())
+                }.accessibilityLabel("Bluefin Connect").accessibilityIdentifier("connect")
+            }
+            .font(.body.weight(.semibold))
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 4)
+            .modifier(BluefinGlassSurface(overArtwork: true))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, actions.wide ? 12 : 16)
+        .padding(.vertical, actions.wide ? 2 : 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("catalogHeader")
+    }
 }
 #endif
 
@@ -1979,7 +2044,7 @@ struct LibraryTabs: View {
             #if os(tvOS)
             .modifier(TVVideoPlaybackPresentation(active: utility == nil))
             #endif
-            .bluefinUtilityPresentation(item: $utility) { destination in
+            .catalogDestination($utility) { destination in
                 BluefinNavigation {
                     #if os(tvOS)
                     if destination == .connect { utilityContent(destination) }
@@ -2480,12 +2545,9 @@ struct LibraryTabs: View {
             categoryContent(category)
             #elseif os(iOS)
             if category == .music {
-                // Music has its own section selector and library actions.
-                categoryContent(category)
+                MusicHubView(catalog: headerActions(returnToMore: returnToMore, wide: hideTabBar, category: .music))
                     .modifier(BluefinTabBarVisibility(hidden: hideTabBar))
-                    .toolbar {
-                        if returnToMore { ToolbarItem(placement: .navigationBarLeading) { backToMore } }
-                    }
+                    .toolbar(.hidden, for: .navigationBar)
             } else {
                 categoryContent(category)
                     .modifier(BluefinTabBarVisibility(hidden: hideTabBar))
@@ -2509,18 +2571,14 @@ struct LibraryTabs: View {
     }
 
     #if os(iOS)
-    private var backToMore: some View {
-        Button { select(BluefinTabLayout.more) } label: {
-            Label("More", systemImage: "chevron.left")
-                .labelStyle(.iconOnly).frame(width: 44, height: 44).contentShape(Circle())
-        }.accessibilityIdentifier("backToMore")
+    private func headerActions(returnToMore: Bool, wide: Bool, category: BluefinCategory) -> CatalogActions {
+        CatalogActions(wide: wide, more: returnToMore ? { select(BluefinTabLayout.more) } : nil,
+                       search: { openSearch(category: category == .music ? .music : nil) },
+                       settings: { utility = .account }, connect: { utility = .connect })
     }
 
     private func catalogHeader(_ category: BluefinCategory, returnToMore: Bool, wide: Bool) -> some View {
-        HStack(spacing: 8) {
-            if returnToMore {
-                backToMore.modifier(BluefinGlassSurface())
-            }
+        CatalogHeader(actions: headerActions(returnToMore: returnToMore, wide: wide, category: category)) {
             if category == .home {
                 if !wide {
                     Button(action: showHome) {
@@ -2530,35 +2588,18 @@ struct LibraryTabs: View {
                                 .lineLimit(1).minimumScaleFactor(0.75)
                         }.frame(minHeight: 44)
                     }
+                    .foregroundStyle(.white)
+                    .environment(\.colorScheme, .dark)
                     .accessibilityLabel("Bluefin Home")
-                    .shadow(color: BluefinStyle.background.opacity(0.95), radius: 6)
+                    .shadow(color: .black.opacity(0.86), radius: 3, y: 1)
                 }
             } else {
                 Text(category.title).font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.75)
-                    .shadow(color: BluefinStyle.background.opacity(0.95), radius: 6)
+                    .foregroundStyle(.primary)
+                    .shadow(color: BluefinStyle.background, radius: 3)
                     .accessibilityAddTraits(.isHeader)
             }
-            Spacer(minLength: 0)
-            HStack(spacing: 0) {
-                Button { openSearch() } label: {
-                    Image(systemName: "magnifyingglass").frame(width: 44, height: 44).contentShape(Rectangle())
-                }.accessibilityLabel("Search all media").accessibilityIdentifier("openSearch")
-                Button { utility = .account } label: {
-                    Image(systemName: "gearshape").frame(width: 44, height: 44).contentShape(Rectangle())
-                }.accessibilityLabel("Settings").accessibilityIdentifier("openAccount")
-                Button { utility = .connect } label: {
-                    Image(systemName: "qrcode").frame(width: 44, height: 44).contentShape(Rectangle())
-                }.accessibilityLabel("Bluefin Connect").accessibilityIdentifier("connect")
-            }
-            .font(.body.weight(.semibold))
-            .padding(.horizontal, 4)
-            .modifier(BluefinGlassSurface())
         }
-        .buttonStyle(.plain)
-        .padding(.horizontal, wide ? 12 : 16)
-        .padding(.vertical, wide ? 2 : 6)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("catalogHeader")
     }
     #endif
 
@@ -2610,7 +2651,7 @@ struct LibraryTabs: View {
         case .liveTV:
             LiveGuideView()
         case .music:
-            MusicHubView(insideCatalog: true, openSearch: { openSearch(category: .music) }, openSettings: {
+            MusicHubView(openSearch: { openSearch(category: .music) }, openSettings: {
                 #if os(tvOS)
                 selectedTab = Self.settingsTab
                 #else

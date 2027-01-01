@@ -225,7 +225,9 @@ struct RemoteView: View {
             #else
             otherConnections
             #endif
+            #if !os(iOS)
             Button("Done") { dismiss() }.bluefinActionStyle()
+            #endif
         }
     }
 

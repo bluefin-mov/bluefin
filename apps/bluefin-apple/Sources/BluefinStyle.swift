@@ -173,6 +173,7 @@ struct BluefinGlassSurface: ViewModifier {
     var enabled = true
     var cornerRadius: CGFloat = 24
     var sidebar = false
+    var overArtwork = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -184,7 +185,12 @@ struct BluefinGlassSurface: ViewModifier {
             if #available(iOS 26.0, tvOS 26.0, macOS 26.0, watchOS 26.0, *) {
                 // Native glass adapts to all supported system settings. Reduce Motion
                 // must not be interpreted as a request to turn transparency off.
-                if sidebar {
+                if overArtwork {
+                    // Keep glyphs above a locally tinted lens even over bright artwork.
+                    content.foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.7), radius: 1.5, y: 1)
+                        .glassEffect(.regular.tint(BluefinStyle.deepNavy.opacity(contrast == .increased ? 0.85 : 0.56)), in: shape)
+                } else if sidebar {
                     content.glassEffect(.regular.tint(BluefinStyle.background.opacity(0.38)), in: shape)
                 } else {
                     content.glassEffect(.regular, in: shape)
@@ -199,7 +205,11 @@ struct BluefinGlassSurface: ViewModifier {
     }
 
     @ViewBuilder private func fallback(_ content: Content, shape: RoundedRectangle) -> some View {
-        if reduceTransparency {
+        if overArtwork {
+            content.foregroundStyle(.white)
+                .background(BluefinStyle.deepNavy.opacity(reduceTransparency || contrast == .increased ? 1 : 0.64), in: shape)
+                .background(.ultraThinMaterial, in: shape)
+        } else if reduceTransparency {
             content.background(BluefinStyle.secondaryBackground, in: shape)
                 .overlay(shape.strokeBorder(BluefinStyle.controlBorder,
                                             lineWidth: contrast == .increased ? 2 : 0.5))

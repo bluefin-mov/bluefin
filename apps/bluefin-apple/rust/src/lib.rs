@@ -35,6 +35,7 @@ mod mesh_protocols;
 mod music_assistant;
 mod music_library;
 mod music_services;
+mod native_epub;
 mod native_server;
 mod native_video;
 mod offline;

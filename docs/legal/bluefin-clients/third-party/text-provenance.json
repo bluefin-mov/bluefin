@@ -326,7 +326,8 @@
     "https://crates.io/crates/serde/1.0.230 : LICENSE-MIT",
     "https://crates.io/crates/serde_core/1.0.230 : LICENSE-MIT",
     "https://crates.io/crates/serde_json/1.0.157 : LICENSE-MIT",
-    "https://crates.io/crates/simd_cesu8/1.2.1 : LICENSE-MIT"
+    "https://crates.io/crates/simd_cesu8/1.2.1 : LICENSE-MIT",
+    "https://crates.io/crates/typed-path/0.13.0 : LICENSE-MIT"
   ],
   "248378d0a3383c173fb925f17141b88e71580b3ba17ddc6ac3d2a344683232ab": [
     "https://crates.io/crates/http-body-util/0.1.5 : LICENSE",
@@ -701,7 +702,8 @@
   ],
   "58545fed1565e42d687aecec6897d35c6d37ccb71479a137c0deb2203e125c79": [
     "https://crates.io/crates/tracing-core/0.1.36 : src/spin/LICENSE",
-    "https://crates.io/crates/tracing-core/0.1.37 : src/spin/LICENSE"
+    "https://crates.io/crates/tracing-core/0.1.37 : src/spin/LICENSE",
+    "https://crates.io/crates/zip/9.9.0 : LICENSE"
   ],
   "588713c78138d7d6985b87275724f7047949a71a007b16b352d7745499976f7f": [
     "https://static.crates.io/crates/if-addrs/if-addrs-0.15.0.crate : LICENSE-BSD"
@@ -795,7 +797,8 @@
     "https://crates.io/crates/constant_time_eq/0.6.2 : LICENSE-APACHE",
     "https://crates.io/crates/serde/1.0.230 : LICENSE-APACHE",
     "https://crates.io/crates/serde_core/1.0.230 : LICENSE-APACHE",
-    "https://crates.io/crates/serde_json/1.0.157 : LICENSE-APACHE"
+    "https://crates.io/crates/serde_json/1.0.157 : LICENSE-APACHE",
+    "https://crates.io/crates/typed-path/0.13.0 : LICENSE-APACHE"
   ],
   "62d95c89850af21030b19f14d5f7ecd6d8bcc9a3014c59002ec99624caac8100": [
     "https://dl.google.com/dl/android/maven2/androidx/cursoradapter/cursoradapter/1.0.0/ : cursoradapter-1.0.0.pom"

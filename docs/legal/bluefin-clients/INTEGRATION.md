@@ -198,3 +198,7 @@ package and file attributions and their text digests remain in the evidence
 JSON and combined report. Consolidation keeps the Xcode sandbox permission
 list within its platform size limit. The notice generator verifies the same
 archive bytes and text content before emitting the compact references.
+
+## Native EPUB and personal Remote source supplement · 2027-01-01
+
+The existing eight Apple indexes retain earlier rows and add ZIP9.9.0 and typed-path0.13.0 with SHA-deduplicated original upstream text. The iOS index includes the first-party native Remote crate for its separately resolved native-remote feature. quick-xml0.42.0 was already indexed and escape-html adds no dependency. nix0.32.0 is in the lock but outside selected Apple runtime graphs. third-party/native-epub-20270101.json records checksums, selected package/features, source-lock hashes and coverage checks. These records establish source notice coverage only.

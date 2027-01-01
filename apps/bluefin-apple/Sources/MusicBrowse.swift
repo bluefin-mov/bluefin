@@ -39,11 +39,11 @@ struct MusicHubView: View {
     var openSearch: (() -> Void)? = nil
     var openSettings: (() -> Void)? = nil
     var bottomAccessoryHeight: CGFloat
-    private let insideCatalog: Bool
+    private let catalog: CatalogActions?
     private let closeLibrary: (() -> Void)?
 
-    init(insideCatalog: Bool = false, openSearch: (() -> Void)? = nil, openSettings: (() -> Void)? = nil, startInLibrary: Bool = false, startInServices: Bool = false, bottomAccessoryHeight: CGFloat = 0, closeLibrary: (() -> Void)? = nil) {
-        self.insideCatalog = insideCatalog
+    init(catalog: CatalogActions? = nil, openSearch: (() -> Void)? = nil, openSettings: (() -> Void)? = nil, startInLibrary: Bool = false, startInServices: Bool = false, bottomAccessoryHeight: CGFloat = 0, closeLibrary: (() -> Void)? = nil) {
+        self.catalog = catalog
         self.closeLibrary = closeLibrary
         self.openSearch = openSearch
         self.openSettings = openSettings
@@ -56,7 +56,7 @@ struct MusicHubView: View {
         #if os(iOS)
         musicNavigation
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if !insideCatalog {
+                if catalog == nil {
                     VStack(spacing: 0) {
                         Color.clear.frame(height: bottomAccessoryHeight).allowsHitTesting(false)
                         MusicSectionBar(selection: Binding(get: { destination }, set: select))
@@ -82,6 +82,39 @@ struct MusicHubView: View {
                     }
                 }
             }.id(destination)
+        } else if let catalog {
+            musicContent.safeAreaInset(edge: .top, spacing: 0) {
+                CatalogHeader(actions: catalog) {
+                    Menu {
+                        ForEach(MusicDestination.allCases) { option in
+                            Button { select(option) } label: {
+                                Label(option.rawValue, systemImage: destination == option && !showingServices ? "checkmark" : option.symbol)
+                            }.accessibilityIdentifier("musicTab_" + option.id)
+                        }
+                        Divider()
+                        Button {
+                            searching = false
+                            showingServices.toggle()
+                        } label: {
+                            Label(showingServices ? "Back to Music" : "Music services",
+                                  systemImage: showingServices ? "chevron.left" : "person.crop.circle")
+                        }.accessibilityIdentifier("musicServices")
+                    } label: {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 5) {
+                                Text(showingServices ? "Services" : destination.rawValue)
+                                    .font(.headline).lineLimit(1)
+                                Image(systemName: "chevron.down").font(.caption.bold())
+                            }.padding(.horizontal, 12)
+                            Image(systemName: "music.note.list").dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        }.frame(minWidth: 44, minHeight: 44)
+                    }
+                    .accessibilityLabel("Music sections")
+                    .accessibilityValue(showingServices ? "Music services" : destination.rawValue)
+                    .accessibilityIdentifier("musicSource")
+                    .modifier(BluefinGlassSurface(overArtwork: true))
+                }
+            }
         } else { musicContent }
     }
     #endif
@@ -137,41 +170,27 @@ struct MusicHubView: View {
         .modifier(MusicNavigationTitle(large: false))
         #if !os(tvOS)
         .toolbar {
-            #if os(iOS)
-            // The catalog already has a tab bar and a mini player. Keep all
-            // five Music destinations in one glass menu in compact windows.
-            if insideCatalog {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Menu {
-                        ForEach(MusicDestination.allCases) { option in
-                            Button { select(option) } label: {
-                                Label(option.rawValue, systemImage: destination == option && !showingServices ? "checkmark" : option.symbol)
-                            }.accessibilityIdentifier("musicTab_" + option.id)
-                        }
-                    } label: { Label("Music sections", systemImage: "music.note.list") }
-                    .accessibilityIdentifier("musicSource")
+            if catalog == nil {
+                ToolbarItem(placement: .primaryAction) {
+                    Button { showingServices.toggle() } label: {
+                        Label(showingServices ? "Back to Music" : "Music services", systemImage: showingServices ? "chevron.left" : "person.crop.circle")
+                    }.accessibilityIdentifier("musicServices")
                 }
-            }
-            #endif
-            ToolbarItem(placement: .primaryAction) {
-                Button { showingServices.toggle() } label: {
-                    Label(showingServices ? "Back to Music" : "Music services", systemImage: showingServices ? "chevron.left" : "person.crop.circle")
-                }.accessibilityIdentifier("musicServices")
-            }
-            if connect != nil || openSearch != nil || openSettings != nil {
-                ToolbarItem(placement: .automatic) {
-                    Menu {
-                        if let connect {
-                            Button(action: connect) { Label("bluefin Connect", systemImage: "qrcode") }
-                                .accessibilityIdentifier("musicBluefinConnect")
-                        }
-                        if let openSearch {
-                            Button(action: openSearch) { Label("Search all media", systemImage: "magnifyingglass") }
-                        }
-                        if let openSettings {
-                            Button(action: openSettings) { Label("Settings", systemImage: "gearshape") }
-                        }
-                    } label: { Label("More music options", systemImage: "ellipsis") }
+                if connect != nil || openSearch != nil || openSettings != nil {
+                    ToolbarItem(placement: .automatic) {
+                        Menu {
+                            if let connect {
+                                Button(action: connect) { Label("bluefin Connect", systemImage: "qrcode") }
+                                    .accessibilityIdentifier("musicBluefinConnect")
+                            }
+                            if let openSearch {
+                                Button(action: openSearch) { Label("Search all media", systemImage: "magnifyingglass") }
+                            }
+                            if let openSettings {
+                                Button(action: openSettings) { Label("Settings", systemImage: "gearshape") }
+                            }
+                        } label: { Label("More music options", systemImage: "ellipsis") }
+                    }
                 }
             }
         }
