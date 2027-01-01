@@ -86,6 +86,10 @@ mod tests {
                 assert!(swift.contains("-DBLUEFIN_NATIVE_PERSONAL_REMOTE "));
                 assert!(swift.contains("-Xcc -DBLUEFIN_NATIVE_PERSONAL_REMOTE=1"));
                 assert!(!swift.contains("BLUEFIN_BROWSER_REMOTE"));
+                assert_eq!(
+                    args.iter().any(|a| a == "BLUEFIN_MAC_ENTITLEMENTS=Mac/PersonalRemote.entitlements"),
+                    mac
+                );
                 assert!(args.iter().any(|a| a == "BLUEFIN_REMOTE_DOMAIN="));
                 assert!(args.iter().any(|a| a == "BLUEFIN_REMOTE_BROWSER_DOMAIN="));
                 assert!(args.iter().any(|a| a == "BLUEFIN_REMOTE_OWNER_KEY="));
@@ -210,7 +214,9 @@ pub fn configure_remote(
             }
             command.arg(format!("BLUEFIN_PERSONAL_IOS_BUNDLE={bundle}"));
         }
-        command.arg("BLUEFIN_REMOTE_DOMAIN=").arg(if mac {
+        command.arg("BLUEFIN_REMOTE_DOMAIN=").arg(if mac && personal {
+            "BLUEFIN_MAC_ENTITLEMENTS=Mac/PersonalRemote.entitlements"
+        } else if mac {
             "BLUEFIN_MAC_ENTITLEMENTS=Mac/BrowserRemote.entitlements"
         } else {
             "BLUEFIN_IOS_ENTITLEMENTS=PersonalTeam.entitlements"

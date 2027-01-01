@@ -1211,3 +1211,9 @@ mod personal_join_tests;
 
 #[cfg(feature="apple-core")]
 pub mod personal_join_bridge;
+
+#[cfg(feature="apple-core")]
+pub mod personal_bootstrap_bridge;
+
+#[cfg(all(test,feature="apple-core"))]
+mod personal_bootstrap_tests;

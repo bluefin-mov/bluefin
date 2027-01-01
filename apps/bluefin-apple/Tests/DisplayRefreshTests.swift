@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 import QuartzCore
 #if os(tvOS)
 @testable import BluefinTV
@@ -51,5 +52,37 @@ import QuartzCore
         home.latest.removeFirst()
         XCTAssertTrue(home.latestSections.movies.isEmpty)
         XCTAssertEqual(home.latestSections.music.map(\.Id), ["song"])
+    }
+}
+
+@MainActor final class GuideScrollPositionTests: XCTestCase {
+    func testPublishesEveryDistinctDisplayTickWithoutQuantizingOrThrottling() {
+        let position = GuideHorizontalPosition()
+        var offsets: [CGFloat] = []
+        let subscription = position.$offset.dropFirst().sink { offsets.append($0) }
+        for tick in 1...120 {
+            position.update(contentOffset: -CGFloat(tick) / 3)
+        }
+        XCTAssertEqual(offsets.count, 120)
+        XCTAssertEqual(offsets, (1...120).map { CGFloat($0) / 3 })
+        withExtendedLifetime(subscription) {}
+    }
+
+    func testIgnoresDuplicateAndInvalidGeometryAndClampsLeadingOverscroll() {
+        let position = GuideHorizontalPosition()
+        var offsets: [CGFloat] = []
+        let subscription = position.$offset.dropFirst().sink { offsets.append($0) }
+        position.update(contentOffset: -42.5)
+        position.update(contentOffset: -42.5)
+        position.update(contentOffset: .nan)
+        position.update(contentOffset: -.infinity)
+        position.update(contentOffset: .infinity)
+        XCTAssertEqual(position.offset, 42.5)
+        position.update(contentOffset: 10)
+        position.update(contentOffset: 20)
+        XCTAssertEqual(position.offset, 0)
+        position.update(contentOffset: -12.25)
+        XCTAssertEqual(offsets, [42.5, 0, 12.25])
+        withExtendedLifetime(subscription) {}
     }
 }

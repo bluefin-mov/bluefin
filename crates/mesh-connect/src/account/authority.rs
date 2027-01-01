@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 pub mod ledger;
 pub mod operation;
 pub mod personal_join;
+pub mod personal_bootstrap;
 
 type Id = [u8; 32];
 

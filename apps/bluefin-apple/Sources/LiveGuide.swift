@@ -25,7 +25,9 @@ struct LiveGuideView: View {
     @State private var loadedIdentity: String?
     @State private var loadedChannelScope: String?
     @State private var loadedReload: UUID?
-    @State private var horizontalOffset: CGFloat = 0
+    // The guide owns this reference; only the moving chrome subscribes to it.
+    // A display tick must not rebuild channel schedules or programme cells.
+    @State private var horizontalPosition = GuideHorizontalPosition()
     @State private var returningFromRight = false
     @State private var discovering = false
     #if os(tvOS)
@@ -416,7 +418,7 @@ struct LiveGuideView: View {
                                     ForEach(publicRows) { channel in
                                         HStack(spacing: 0) {
                                             channelLabel(channel.item, width: channelWidth)
-                                                .offset(x: horizontalOffset).zIndex(2)
+                                                .modifier(GuidePinnedColumn(position: horizontalPosition)).zIndex(2)
                                             programRow(channel.item, programs: free.programs(channel.id), width: timelineWidth,
                                                 visibleWidth: max(0, viewport.size.width - channelWidth), now: clock.date,
                                                 loading: free.listings[channel.id] == nil && free.guideLoading)
@@ -444,14 +446,14 @@ struct LiveGuideView: View {
                         }
                     }
                     .coordinateSpace(name: "bluefin-guide-horizontal")
-                    .onPreferenceChange(GuideHorizontalOffset.self) { horizontalOffset = max(0, -$0) }
+                    .onPreferenceChange(GuideHorizontalOffset.self) { horizontalPosition.update(contentOffset: $0) }
                     #if !os(tvOS)
                     .simultaneousGesture(DragGesture(minimumDistance: 28).onEnded { gesture in
                         let delta = gesture.translation
                         guard abs(delta.width) > max(46, abs(delta.height) * 1.4) else { return }
                         let extent = max(0, contentWidth - viewport.size.width)
-                        if delta.width < 0 && horizontalOffset >= extent - 1 { moveWindow(1) }
-                        else if delta.width > 0 && horizontalOffset <= 1 { moveWindow(-1) }
+                        if delta.width < 0 && horizontalPosition.offset >= extent - 1 { moveWindow(1) }
+                        else if delta.width > 0 && horizontalPosition.offset <= 1 { moveWindow(-1) }
                     })
                     #endif
                     .onChange(of: windowStart) { _ in
@@ -473,7 +475,7 @@ struct LiveGuideView: View {
             Text("Channel").font(.caption.weight(.semibold))
                 .frame(width: channelWidth, height: 40)
                 .background(BluefinStyle.background)
-                .offset(x: horizontalOffset).zIndex(2)
+                .modifier(GuidePinnedColumn(position: horizontalPosition)).zIndex(2)
             HStack(spacing: 0) {
                 ForEach(0..<(hours * 2), id: \.self) { offset in
                     Text(windowStart.addingTimeInterval(Double(offset) * 1800).formatted(date: .omitted, time: .shortened))
@@ -491,7 +493,7 @@ struct LiveGuideView: View {
             let channel = page.channels[local]
             HStack(spacing: 0) {
                 channelLabel(channel, width: channelWidth)
-                    .offset(x: horizontalOffset).zIndex(2)
+                    .modifier(GuidePinnedColumn(position: horizontalPosition)).zIndex(2)
                 programRow(channel, programs: LiveProgram.schedule(for: channel,
                     listings: page.programs[MediaItem.identityKey(channel.Id)] ?? []), width: timelineWidth,
                            visibleWidth: visibleTimelineWidth, now: now,
@@ -515,7 +517,7 @@ struct LiveGuideView: View {
                     } else { ProgressView().accessibilityLabel("Loading channel") }
                 }
                 .frame(width: channelWidth, height: rowHeight)
-                .background(BluefinStyle.background).offset(x: horizontalOffset).zIndex(2)
+                .background(BluefinStyle.background).modifier(GuidePinnedColumn(position: horizontalPosition)).zIndex(2)
                 Color.clear.frame(width: timelineWidth, height: rowHeight)
                     .background(BluefinStyle.secondaryBackground.opacity(0.45))
             }
@@ -596,10 +598,7 @@ struct LiveGuideView: View {
 
     private func programRow(_ channel: MediaItem, programs: [LiveProgram], width: CGFloat, visibleWidth: CGFloat, now: Date, loading: Bool) -> some View {
         let timeline = GuideTimeline(start: windowStart, end: windowStart.addingTimeInterval(Double(hours) * 3600))
-        let visibleStart = min(width, max(0, horizontalOffset))
-        let visibleEnd = min(width, visibleStart + visibleWidth)
         let nowPosition = width * timeline.fraction(at: now)
-        let elapsedWidth = max(0, min(visibleEnd, nowPosition) - visibleStart)
         let segments = timeline.segments(programs)
         let slots = segments.indices.filter { index in
             width * (timeline.fraction(at: segments[index].end) - timeline.fraction(at: segments[index].start)) >= 12
@@ -629,9 +628,8 @@ struct LiveGuideView: View {
         #endif
         .background(alignment: .leading) {
             // Paint behind programme labels, only across the visible elapsed interval.
-            BluefinMaterial(tile: BluefinGrain.accent)
-                .frame(width: elapsedWidth, height: rowHeight).clipped()
-                .offset(x: visibleStart).allowsHitTesting(false).accessibilityHidden(true)
+            GuideElapsedBackground(position: horizontalPosition, width: width,
+                visibleWidth: visibleWidth, nowPosition: nowPosition, rowHeight: rowHeight)
         }
         .background(BluefinStyle.secondaryBackground)
     }
@@ -934,6 +932,44 @@ private struct GuideDiscovery: View {
             do { try await Task.sleep(nanoseconds: 300_000_000) } catch { return }
             await catalog.load(configuration, query: directoryQuery, favorites: nil)
         }
+    }
+}
+
+/// Scroll updates belong to the pinned chrome, rather than the schedule's owner.
+/// Retained by @State, so LiveGuideView itself does not subscribe to objectWillChange.
+final class GuideHorizontalPosition: ObservableObject {
+    @Published private(set) var offset: CGFloat = 0
+
+    func update(contentOffset: CGFloat) {
+        guard contentOffset.isFinite else { return }
+        let next = max(0, -contentOffset)
+        guard offset != next else { return }
+        offset = next
+    }
+}
+
+private struct GuidePinnedColumn: ViewModifier {
+    @ObservedObject var position: GuideHorizontalPosition
+
+    func body(content: Content) -> some View {
+        content.offset(x: position.offset)
+    }
+}
+
+private struct GuideElapsedBackground: View {
+    @ObservedObject var position: GuideHorizontalPosition
+    let width: CGFloat
+    let visibleWidth: CGFloat
+    let nowPosition: CGFloat
+    let rowHeight: CGFloat
+
+    var body: some View {
+        let visibleStart = min(width, max(0, position.offset))
+        let visibleEnd = min(width, visibleStart + visibleWidth)
+        let elapsedWidth = max(0, min(visibleEnd, nowPosition) - visibleStart)
+        BluefinMaterial(tile: BluefinGrain.accent)
+            .frame(width: elapsedWidth, height: rowHeight).clipped()
+            .offset(x: visibleStart).allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 

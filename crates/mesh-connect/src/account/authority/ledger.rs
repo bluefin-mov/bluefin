@@ -29,6 +29,9 @@ pub struct History {
     changes: Vec<Change>,
 }
 impl History {
+    pub(super) fn initial(root: PublicKey, first: Change) -> Self {
+        Self { root, changes: vec![first] }
+    }
     pub fn verify(&self, expected: Checkpoint) -> Result<Account> {
         self.verify_extension(expected, expected)
     }

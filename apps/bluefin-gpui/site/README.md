@@ -11,6 +11,8 @@ cd apps/bluefin-gpui
 node tests/static-browser.mjs /tmp/bluefin-static
 node tests/connect-settings.mjs chromium
 node tests/connect-settings.mjs webkit
+node tests/browser-custody.mjs chromium /tmp/bluefin-static/assets/*
+node tests/browser-custody.mjs webkit /tmp/bluefin-static/assets/*
 node tests/graphics-backends.mjs /tmp/bluefin-static
 node tests/startup-recovery.mjs /tmp/bluefin-static
 node tests/tab-return.mjs /tmp/bluefin-static
@@ -29,6 +31,14 @@ profile, and verifies rejection of tampered ciphertext. Set `BLUEFIN_TEST_WEBM`
 to a disposable local WebM clip to check playback, dock the video, scroll Home
 and tap the fixed toolbar. The preview must stay aligned with the floating
 controls and keep the same paused decoder throughout the scroll.
+
+The browser custody check exercises the packaged `vault.js` in Chromium and
+WebKit with credential providers disabled and all external requests blocked.
+It verifies nonextractable installation and derived keys, purpose separation,
+damaged settings rejection, namespace binding and stale writer rejection. It
+also checks that restricted and temporary profiles expose only their intended
+capabilities. These local browser checks do not establish native approval,
+physical key custody, issuer withdrawal or production release qualification.
 
 For the camera motion check on a Linux host with Vulkan and WebGPU, set
 `BLUEFIN_TEST_ROOM_FRAMES=1` alongside `BLUEFIN_TEST_WEBM` for the static

@@ -222,6 +222,15 @@ struct RemoteView: View {
                     NativeRemoteDevices()
                     manageDevices
                 } else if hasMembership == false {
+                    #if targetEnvironment(macCatalyst)
+                    if !deviceLinks.meshPaused {
+                        NavigationLink {
+                            PersonalOwnerSetup { hasMembership = true }
+                        } label: {
+                            Label("Set up this Mac", systemImage: "desktopcomputer")
+                        }.bluefinActionStyle().accessibilityIdentifier("personalOwnerSetup")
+                    }
+                    #endif
                     linkedDevices
                 } else {
                     ProgressView("Checking your devices…")
@@ -328,7 +337,11 @@ struct RemoteView: View {
 
     private var availabilityMessage: String {
         #if BLUEFIN_NATIVE_REMOTE && BLUEFIN_NATIVE_PERSONAL_REMOTE
-        "This device needs approval from your personal Bluefin account before you can view a desktop. Sharing a library keeps your screens private."
+        #if targetEnvironment(macCatalyst)
+        "Set up this Mac first. Then approve your linked phone in Personal devices. Linking a library never shares your screen."
+        #else
+        "Choose your computer in Personal devices to link this phone. Sharing a library keeps your screens private."
+        #endif
         #else
         "This build can manage links. Screen sharing needs a separate Remote approval and a compatible viewer."
         #endif

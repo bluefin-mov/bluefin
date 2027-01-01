@@ -239,6 +239,20 @@ struct BluefinStorageBackup: Codable, Sendable {
 
     var hasRemoteCall: Bool { remote != nil }
 
+    #if BLUEFIN_NATIVE_PERSONAL_REMOTE && targetEnvironment(macCatalyst)
+    // Only after an explicit, locally authenticated first-owner action. Never
+    // mint a replacement installation when resuming a pending transaction.
+    func ownerInstallation(create: Bool) async throws -> Data {
+        guard !protectedProfileUnavailable, !meshPaused, !hasRemoteCall else { throw PersonalRemoteError.changed }
+        if create { _ = try await identity() }
+        guard let saved = try readProfile(), saved.seed == profile?.seed, saved.meshPaused != true,
+              saved.pendingClaim == nil, saved.issueRequestId == nil || saved.issueRequestId == restoredIssuerRequest,
+              !protectedProfileUnavailable, !hasRemoteCall,
+              let installation = NativeRemoteLink.installation(saved.seed) else { throw PersonalRemoteError.changed }
+        return installation
+    }
+    #endif
+
     // No provisional peers, locator claims, library invitations or device-code credentials.
     func remoteLink(for peer: BluefinDevicePeer) -> NativeRemoteLink? {
         let encoder = JSONEncoder()

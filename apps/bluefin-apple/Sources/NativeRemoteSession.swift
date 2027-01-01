@@ -12,6 +12,13 @@ struct NativeRemoteLink: Sendable, Equatable {
     let relays: Data
 
     init?(seed: String, route: Data, relays: Data) {
+        guard let bytes = Self.installation(seed) else { return nil }
+        self.seed = bytes
+        self.route = route
+        self.relays = relays
+    }
+
+    static func installation(_ seed: String) -> Data? {
         let chars = Array(seed.utf8)
         guard chars.count == 64, chars.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
         var bytes = Data(capacity: 32)
@@ -19,9 +26,7 @@ struct NativeRemoteLink: Sendable, Equatable {
             guard let byte = UInt8(String(decoding: chars[i...i+1], as: UTF8.self), radix: 16) else {return nil}
             bytes.append(byte)
         }
-        self.seed = bytes
-        self.route = route
-        self.relays = relays
+        return bytes.contains(where: { $0 != 0 }) ? bytes : nil
     }
 }
 

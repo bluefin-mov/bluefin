@@ -9,6 +9,33 @@ socket or third-party desktop account. An experimental
 [personal build](BrowserApproval.md) uses a system browser for fresh
 passkey approval on each end. Both profiles transport media via Connect.
 
+## Native Personal setup
+
+For an existing personal Connect installation, use the personal profile with
+`BLUEFIN_NATIVE_REMOTE=1` and `BLUEFIN_NATIVE_PERSONAL_REMOTE=1`. Leave the
+browser domain, browser owner key and passkey RP settings unset. This path
+uses local device authentication. Library membership grants no screen access.
+
+1. On your first Mac, choose **Remote → Set up this Mac**. Only choose
+   **Create new personal account** for a new owner. An existing account needs
+   its administrator or its original recovery material.
+2. Record the eight groups of the recovery code offline. Save the encrypted
+   file separately. Reopen it and enter the code on the same Mac. The app
+   checks both parts and verifies the original account before activation.
+   **Continue an unfinished setup** resumes this check after a restart.
+   Discard is available only before the membership transaction is staged.
+   The initial file alone cannot restore subsequent account history.
+3. Link the phone to this Mac in Connect. In **Remote → Personal devices**,
+   select the phone on the Mac and show its code. On the phone select the Mac,
+   scan the code and compare the screens before approving on both devices.
+4. On the Mac, choose what to share and which controls to allow. On the
+   phone, choose that Mac and confirm access. Stop sharing on the Mac when
+   finished. Each screen grant is separate from membership.
+
+These steps describe the native setup flow. They do not establish hardware
+qualification, automated recovery on another Mac or synchronization of later
+membership changes across previously linked phones.
+
 ## Build and identity
 
 Use the existing Apple build jobs with `BLUEFIN_NATIVE_REMOTE=1` for both

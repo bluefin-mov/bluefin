@@ -57,6 +57,53 @@ typedef struct BFPersonalPolicy BFPersonalPolicy;
 typedef struct BFPersonalReview BFPersonalReview;
 typedef struct { uint8_t account[32]; uint8_t head[32]; uint64_t sequence; } BFPersonalCheckpoint;
 typedef struct { uint8_t endpoint_id[32]; uint8_t certificate_sha256[32]; } BFPersonalPeer;
+/* First owner only: require fresh native user verification and explicit NEW
+   Personal account consent. Reuse the existing Connect installation seed.
+   Never invoke automatically when open/join fails or a checkpoint is missing.
+   No screen, library or other resource permission is created.
+   Protect must durably save details.current and independently protect the
+   encrypted root archive and its recovery credential BEFORE returning true.
+   Keep archive and credential in separate protected custody; never write the
+   credential into the pending file, membership directory, logs or web state.
+   All callbacks are synchronous/serial, borrow arguments only for the call,
+   and must not unwind or reenter the same handle. Use a retained native worker.
+   pending_path is canonical absolute UTF-8 pending-bootstrap.sealed in a
+   private directory, shared with the future membership.redb. create refuses
+   existing membership/pending files. Failed/uncertain protection preserves the
+   encrypted pending member; load requires the independently saved exact target
+   and recovery credential. It never substitutes a fresh account/member. */
+typedef struct BFPersonalBootstrap BFPersonalBootstrap;
+typedef struct { BFPersonalCheckpoint current; uint8_t member[32]; uint8_t installation[32]; } BFPersonalBootstrapDetails;
+typedef bool (*BFPersonalBootstrapProtect)(void *,const BFPersonalBootstrapDetails *,const uint8_t *,size_t,const uint8_t *,size_t);
+typedef bool (*BFPersonalBootstrapStage)(void *,const BFPersonalCheckpoint *,const uint8_t *,size_t);
+typedef bool (*BFPersonalBootstrapPublish)(void *,const BFPersonalCheckpoint *);
+typedef bool (*BFPersonalBootstrapDiscard)(void *,const BFPersonalBootstrapDetails *);
+BFPersonalBootstrap *bf_native_personal_bootstrap_create(const uint8_t *installation,const uint8_t *wrapping,
+    const uint8_t *pending_path,size_t path_len,void *,BFPersonalBootstrapProtect);
+BFPersonalBootstrap *bf_native_personal_bootstrap_load(const uint8_t *installation,const uint8_t *wrapping,
+    const uint8_t *pending_path,size_t path_len,const BFPersonalCheckpoint *independent_target,
+    const uint8_t *independent_archive,size_t archive_len,
+    const uint8_t *independent_credential,size_t credential_len);
+/* Cancellation before Stage only. The callback must CAS/clear only this exact
+   un-staged setup and refuse any staged/published account. No membership file
+   may exist. Works after cancelled Protect even when create returned NULL. */
+bool bf_native_personal_bootstrap_cancel_pending(const uint8_t *installation,const uint8_t *wrapping,
+    const uint8_t *pending_path,size_t path_len,void *,BFPersonalBootstrapDiscard);
+bool bf_native_personal_bootstrap_details(const BFPersonalBootstrap *,BFPersonalBootstrapDetails *);
+/* Stage CAS: absent protected account -> exact pending(target,public {root,changes}).
+   Accept only that same pending value on retry. Publish atomically commits the
+   independently staged target. Stage runs before Ledger creation; Publish runs
+   after durable creation/verification. Retain exact protected state on failure.
+   Retry/load reconciles only the identical first Administrator and checkpoint.
+   After success reopen normal custody at output; free after borrowed calls end. */
+bool bf_native_personal_bootstrap_commit(const BFPersonalBootstrap *,const uint8_t *wrapping,
+    const uint8_t *membership_path,size_t path_len,void *,BFPersonalBootstrapStage,
+    BFPersonalBootstrapPublish,BFPersonalCheckpoint *output);
+/* Commit true means durable publication succeeded even if pending cleanup
+   failed. Query separately; false means preserve the pending file for later
+   native maintenance. A substituted file is never removed by cleanup. */
+bool bf_native_personal_bootstrap_cleanup_complete(const BFPersonalBootstrap *);
+void bf_native_personal_bootstrap_free(BFPersonalBootstrap *);
 typedef struct { BFPersonalCheckpoint checkpoint; BFPersonalPeer peer; uint8_t role; uint8_t rights; uint8_t reserved[6]; } BFPersonalDetails;
 bool bf_native_personal_enroll(const uint8_t *installation,const uint8_t *member,
     const uint8_t *wrapping,const uint8_t *path,size_t path_len,

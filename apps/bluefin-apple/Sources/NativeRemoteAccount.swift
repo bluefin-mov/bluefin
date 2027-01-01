@@ -401,3 +401,67 @@ extension PersonalRemoteAccount {
     }
 }
 #endif
+
+#if BLUEFIN_NATIVE_REMOTE && BLUEFIN_NATIVE_PERSONAL_REMOTE && os(iOS) && targetEnvironment(macCatalyst)
+extension PersonalRemoteAccount {
+    // Caller holds mutation throughout a synchronous bootstrap transaction.
+    // Never fall through to "create" after a failed read or an interrupted join.
+    static func withOwnerSlot<T>(service: String, context: LAContext, create: Bool,
+                                  body: (OwnerSlot) throws -> T) throws -> T {
+        mutation.lock()
+        defer { mutation.unlock() }
+        var record: Data
+        if create {
+            do {
+                _ = try storedAnchor(service: service, context: context)
+                throw PersonalRemoteError.changed
+            } catch PersonalRemoteError.notEnrolled { }
+            var key = Data(count: 32)
+            defer { key.resetBytes(in: 0..<key.count) }
+            let status = key.withUnsafeMutableBytes { buffer -> OSStatus in
+                guard let bytes = buffer.baseAddress else { return errSecParam }
+                return SecRandomCopyBytes(kSecRandomDefault, buffer.count, bytes)
+            }
+            guard status == errSecSuccess, key.contains(where: { $0 != 0 }),
+                  let acl = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
+                                                            .userPresence, nil) else { throw PersonalRemoteError.locked }
+            record = Data([4]) + key
+            var directory = try folder(for: key, create: true)
+            var keep = false
+            defer { if !keep { try? FileManager.default.removeItem(at: directory) } }
+            var flags = URLResourceValues()
+            flags.isExcludedFromBackup = true
+            try directory.setResourceValues(flags)
+            var item = query(service)
+            item[kSecAttrAccessControl as String] = acl
+            item[kSecUseAuthenticationContext as String] = context
+            item[kSecAttrGeneric as String] = Data([4])
+            item[kSecValueData as String] = record
+            guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw PersonalRemoteError.locked }
+            keep = true
+        } else {
+            record = try storedAnchor(service: service, context: context)
+        }
+        defer { record.resetBytes(in: 0..<record.count) }
+        let anchor = try OwnerAnchor(record)
+        let directory = try folder(for: anchor.key, create: false)
+        let slot = OwnerSlot(anchor, directory) { expected, next in
+            guard try storedAnchor(service: service, context: context) == expected else {
+                throw PersonalRemoteError.changed
+            }
+            var request = query(service)
+            request[kSecUseAuthenticationContext as String] = context
+            if let next {
+                let changes = [kSecValueData as String: next, kSecAttrGeneric as String: Data(next.prefix(1))]
+                guard SecItemUpdate(request as CFDictionary, changes as CFDictionary) == errSecSuccess,
+                      try storedAnchor(service: service, context: context) == next else { throw PersonalRemoteError.locked }
+            } else {
+                guard expected.first == 4, SecItemDelete(request as CFDictionary) == errSecSuccess else {
+                    throw PersonalRemoteError.locked
+                }
+            }
+        }
+        return try body(slot)
+    }
+}
+#endif
