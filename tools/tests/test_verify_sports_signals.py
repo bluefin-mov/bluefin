@@ -140,6 +140,19 @@ class Verifier(unittest.TestCase):
         run.assert_called_once()
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is required for decoder tests")
+    def test_join_between_keyframes_and_stop_mid_packet_group(self):
+        # The first usable video frame can arrive after many audio frames.
+        stream = subprocess.check_output([
+            "ffmpeg", "-nostdin", "-v", "error", "-itsoffset", "1.2",
+            "-f", "lavfi", "-i", "testsrc2=s=160x90:r=20",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "3",
+            "-c:v", "mpeg2video", "-threads:v", "1", "-c:a", "mp2", "-f", "mpegts", "pipe:1"
+        ])
+        packets = len(stream) // 188
+        self.assertTrue(signals.decoded(stream[:(packets * 83 // 100) * 188]))
+        self.assertFalse(signals.decoded(stream[:(packets // 12) * 188]))
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is required for decoder tests")
     def test_real_mpegts_silent_audio_and_video(self):
         command = [
             "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=20",

@@ -143,12 +143,15 @@ def decoded(data):
         return False
     # Force a TS demuxer and pipe-only protocols. framecrc gives one record
     # per decoded raw video or PCM packet, even when the audio is silent.
+    # Live samples can start before a keyframe and end within a frame.
+    # Bound by sample size and time. A per-stream cap would stop BOTH
+    # decoders as soon as the audio reached its quota.
     command = [
-        "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "1",
+        "ffmpeg", "-nostdin", "-v", "error", "-threads", "1",
         "-protocol_whitelist", "pipe", "-f", "mpegts", "-i", "pipe:0",
         "-map", "0:v:0", "-map", "0:a:0", "-vf", "scale=16:16",
-        "-fps_mode", "passthrough", "-threads:v", "1", "-frames:v", "8",
-        "-frames:a", "16", "-c:v", "rawvideo", "-c:a", "pcm_s16le",
+        "-fps_mode", "passthrough", "-threads:v", "1",
+        "-c:v", "rawvideo", "-c:a", "pcm_s16le",
         "-ac", "1", "-f", "framecrc", "pipe:1",
     ]
     result = subprocess.run(command, input=data, stdout=subprocess.PIPE,
