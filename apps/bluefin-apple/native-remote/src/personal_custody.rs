@@ -39,7 +39,7 @@ fn pin(device: &DeviceIdentity) -> Result<Peer> {
         certificate_sha256: device.certificate_sha256(),
     })
 }
-fn checked_path(path: &Path, existing: bool) -> Result<()> {
+pub(super) fn checked_path(path: &Path, existing: bool) -> Result<()> {
     require(
         path.is_absolute()
             && path.file_name().is_some_and(|n| n == "membership.redb")
@@ -403,7 +403,7 @@ impl Custody {
     }
 }
 const POLICY_SERVICE: &str = "bluefin/personal-remote-policy/1";
-fn io<T: Send>(effect: impl FnOnce(&tokio::runtime::Runtime) -> Result<T> + Send) -> Result<T> {
+pub(super) fn io<T: Send>(effect: impl FnOnce(&tokio::runtime::Runtime) -> Result<T> + Send) -> Result<T> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("bluefin-personal-policy".into())

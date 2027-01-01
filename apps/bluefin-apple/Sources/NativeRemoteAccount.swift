@@ -126,8 +126,13 @@ enum PersonalRemoteAccount {
         var attributes = query(service)
         attributes[kSecMatchLimit as String] = kSecMatchLimitOne
         attributes[kSecUseAuthenticationContext as String] = context
-        let status = SecItemCopyMatching(attributes as CFDictionary, nil)
-        return status == errSecSuccess || status == errSecInteractionNotAllowed
+        attributes[kSecReturnAttributes as String] = true
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(attributes as CFDictionary, &item)
+        guard status == errSecSuccess, let values = item as? [String: Any] else { return false }
+        // Legacy active records predate the hint. Pending anchors must never
+        // be advertised as ready. Authorization always verifies the actual data.
+        return (values[kSecAttrGeneric as String] as? Data).map { $0 == Data([version]) } ?? true
     }
 
     // Each enrollment gets a unique container. A failed import must never
@@ -195,14 +200,7 @@ enum PersonalRemoteAccount {
     }
 
     private static func unlock(_ service: String, context: LAContext) throws -> (PersonalAccountHead, Data) {
-        var attributes = query(service)
-        attributes[kSecReturnData as String] = true
-        attributes[kSecMatchLimit as String] = kSecMatchLimitOne
-        attributes[kSecUseAuthenticationContext as String] = context
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(attributes as CFDictionary, &result)
-        if status == errSecItemNotFound { throw PersonalRemoteError.notEnrolled }
-        guard status == errSecSuccess, var data = result as? Data else { throw PersonalRemoteError.locked }
+        var data = try storedAnchor(service: service, context: context)
         defer { data.resetBytes(in: 0..<data.count) }
         guard data.count == 105, data.first == version else { throw PersonalRemoteError.invalidMembership }
         let head = try PersonalAccountHead(account: data.subdata(in: 1..<33), head: data.subdata(in: 33..<65),
@@ -304,6 +302,102 @@ enum PersonalRemoteAccount {
         }
         transfer = true
         return PersonalRemoteLease(authority: session, policy: policy, approval: .init(adopting: handle))
+    }
+}
+#endif
+
+#if BLUEFIN_NATIVE_REMOTE && BLUEFIN_NATIVE_PERSONAL_REMOTE && os(iOS)
+import Foundation
+import LocalAuthentication
+import Security
+
+// The Personal service belongs only to the main native application. All
+// transitions serialize here. A new slot is insertion-only, and the only
+// other writer, initial owner enrollment, also uses SecItemAdd.
+extension PersonalRemoteAccount {
+    private static let mutation = NSLock()
+
+    private static func storedAnchor(service: String, context: LAContext) throws -> Data {
+        var request = query(service)
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        request[kSecUseAuthenticationContext as String] = context
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(request as CFDictionary, &result)
+        if status == errSecItemNotFound { throw PersonalRemoteError.notEnrolled }
+        guard status == errSecSuccess, let data = result as? Data else { throw PersonalRemoteError.locked }
+        return data
+    }
+
+    // Must be called after local owner authentication and independent native
+    // verification of the prior checkpoint. No advertised route, offer or
+    // server-provided identity is an input to this operation.
+    static func reserveViewer(service: String, context: LAContext, trusted: PersonalAccountHead,
+                              administrator: BluefinDevicePeer) throws {
+        _ = try pin(administrator)
+        mutation.lock()
+        defer { mutation.unlock() }
+        do {
+            _ = try storedAnchor(service: service, context: context)
+            throw PersonalRemoteError.changed
+        } catch PersonalRemoteError.notEnrolled { /* insertion only */ }
+        var key = Data(count: 32)
+        defer { key.resetBytes(in: 0..<key.count) }
+        let status = key.withUnsafeMutableBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return errSecParam }
+            return SecRandomCopyBytes(kSecRandomDefault, raw.count, base)
+        }
+        guard status == errSecSuccess, key.contains(where: { $0 != 0 }),
+              let acl = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
+                                                        .userPresence, nil) else { throw PersonalRemoteError.locked }
+        var file = try folder(for: key, create: true)
+        var inserted = false
+        defer { if !inserted { try? FileManager.default.removeItem(at: file) } }
+        var flags = URLResourceValues()
+        flags.isExcludedFromBackup = true
+        try file.setResourceValues(flags)
+        var bytes = PersonalJoinJournal.prepared(prior: trusted, peer: administrator, key: key)
+        defer { bytes.resetBytes(in: 0..<bytes.count) }
+        var item = query(service)
+        item[kSecUseAuthenticationContext as String] = context
+        item[kSecAttrAccessControl as String] = acl
+        item[kSecAttrGeneric as String] = Data([3])
+        item[kSecValueData as String] = bytes
+        guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw PersonalRemoteError.locked }
+        inserted = true
+    }
+
+    static func openJournal(service: String, context: LAContext, peer: BluefinDevicePeer,
+                            role: PersonalJoinIntent.Role) throws -> PersonalJoinJournal {
+        mutation.lock()
+        defer { mutation.unlock() }
+        var record = try storedAnchor(service: service, context: context)
+        defer { record.resetBytes(in: 0..<record.count) }
+        let prior: PersonalAccountHead
+        switch (record.first, record.count) {
+        case (1,105) where role == .administrator, (3,169) where role == .viewer:
+            prior = try PersonalAccountHead(encoded: record[1..<73])
+        case (2,274):
+            prior = try PersonalJoinIntent(record: record).prior
+        default: throw PersonalRemoteError.invalidMembership
+        }
+        var key = Data(record.suffix(32))
+        defer { key.resetBytes(in: 0..<key.count) }
+        return try PersonalJoinJournal(role: role, peer: peer, prior: prior, key: key,
+                                       original: record, directory: folder(for: key, create: false)) { expected, next in
+            mutation.lock()
+            defer { mutation.unlock() }
+            guard try storedAnchor(service: service, context: context) == expected else {
+                throw PersonalRemoteError.changed
+            }
+            var request = query(service)
+            request[kSecUseAuthenticationContext as String] = context
+            let changes = [kSecValueData as String: next, kSecAttrGeneric as String: Data(next.prefix(1))]
+            guard SecItemUpdate(request as CFDictionary, changes as CFDictionary) == errSecSuccess,
+                  try storedAnchor(service: service, context: context) == next else {
+                throw PersonalRemoteError.locked
+            }
+        }
     }
 }
 #endif

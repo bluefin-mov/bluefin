@@ -1205,3 +1205,9 @@ mod personal_abi_tests;
 
 #[cfg(feature = "apple-core")]
 pub mod personal_custody;
+
+#[cfg(all(test,feature="apple-core"))]
+mod personal_join_tests;
+
+#[cfg(feature="apple-core")]
+pub mod personal_join_bridge;

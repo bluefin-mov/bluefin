@@ -110,6 +110,75 @@ void bf_native_personal_policy_server_free(BFPersonalPolicyServer *);
 BFPersonalPolicy *bf_native_personal_fetch_policy(const BFPersonalCustody *,const BFPersonalPeer *expected_host,
     const uint8_t *paired_route,size_t route_len,const uint8_t *approved_relays,size_t relays_len,uint32_t timeout_ms);
 
+/* Native Personal join for an EXISTING independently anchored account only.
+   No root creation, NAS/login conversion or resource grant. Paths/keys/head
+   come exclusively from native protected custody. All network calls block on
+   a retained worker; timeout_ms is 1..120000. Cancel first, free only after
+   outstanding borrowed calls return. Keep Pending through Offer/Enrollment,
+   and Listener through HostReview. Cancellation never deletes pending keys. */
+typedef struct BFPersonalJoinPending BFPersonalJoinPending;
+typedef struct BFPersonalJoinOffer BFPersonalJoinOffer;
+typedef struct BFPersonalJoinEnrollment BFPersonalJoinEnrollment;
+typedef struct BFPersonalJoinListener BFPersonalJoinListener;
+typedef struct BFPersonalJoinReview BFPersonalJoinReview;
+typedef struct { BFPersonalCheckpoint current; BFPersonalPeer paired;
+    uint8_t member[32]; uint8_t installation[32]; uint8_t decision[32]; } BFPersonalJoinDetails;
+/* Stage performs durable native CAS old -> pending(next,public bytes) BEFORE
+   Ledger mutation. Publish commits that exact independent pending tip AFTER
+   durable Ledger mutation. Host bytes are one signed Change JSON; viewer
+   bytes are verified {root,changes} JSON. Callbacks are serial, synchronous,
+   borrowed only for this call and must not unwind. A post-stage error needs
+   exact reconciliation; it must not be reported as a rolled-back approval. */
+typedef bool (*BFPersonalJoinStage)(void *,const BFPersonalCheckpoint *,const BFPersonalCheckpoint *,const uint8_t *,size_t);
+typedef bool (*BFPersonalJoinPublish)(void *,const BFPersonalCheckpoint *);
+/* Person explicitly chooses this already trusted account + administrator.
+   Prepare generates ONE local member and seals it before network effect.
+   pending_path ends in pending-personal.sealed in a canonical private folder.
+   Existing file requires load with the same protected key/anchor/pin. */
+BFPersonalJoinPending *bf_native_personal_join_prepare(const uint8_t *installation,const uint8_t *wrapping,
+    const uint8_t *pending_path,size_t path_len,const BFPersonalCheckpoint *trusted,const BFPersonalPeer *administrator);
+BFPersonalJoinPending *bf_native_personal_join_load(const uint8_t *installation,const uint8_t *wrapping,
+    const uint8_t *pending_path,size_t path_len,const BFPersonalCheckpoint *trusted,const BFPersonalPeer *administrator);
+BFPersonalJoinOffer *bf_native_personal_join_begin(const BFPersonalJoinPending *,const uint8_t *paired_route,
+    size_t route_len,const uint8_t *approved_relays,size_t relays_len,uint32_t timeout_ms);
+bool bf_native_personal_join_offer_details(const BFPersonalJoinOffer *,BFPersonalJoinDetails *);
+/* Fresh native verification and exact account/administrator confirmation first.
+   Submit consumes the offer; wait runs while the administrator reviews natively. */
+BFPersonalJoinEnrollment *bf_native_personal_join_submit(const BFPersonalJoinOffer *,const BFPersonalJoinDetails *,uint32_t timeout_ms);
+bool bf_native_personal_join_commit(const BFPersonalJoinEnrollment *,const uint8_t *wrapping,
+    const uint8_t *membership_path,size_t path_len,void *,BFPersonalJoinStage,BFPersonalJoinPublish,BFPersonalCheckpoint *output);
+/* Administrator: retire/close Remote custody before exclusive Ledger mutation.
+   Existing ordinary Connect endpoint can stay live using this SAME seed and
+   relay allowlist. Opening requires an already authorized administrator ledger. */
+BFPersonalJoinListener *bf_native_personal_join_host_listen(const uint8_t *installation,const uint8_t *wrapping,
+    const uint8_t *membership_path,size_t path_len,const BFPersonalCheckpoint *trusted,const BFPersonalPeer *selected_joiner,
+    const uint8_t *approved_relays,size_t relays_len);
+size_t bf_native_personal_join_host_route(const BFPersonalJoinListener *,uint8_t *output,size_t capacity);
+BFPersonalJoinReview *bf_native_personal_join_host_receive(const BFPersonalJoinListener *,uint32_t timeout_ms);
+bool bf_native_personal_join_host_details(const BFPersonalJoinReview *,BFPersonalJoinDetails *);
+/* Person verifies exact selected peer before confirm. Only Personal is issuable;
+   neither a library account nor browser membership can select another role. */
+bool bf_native_personal_join_host_confirm(const BFPersonalJoinReview *,const BFPersonalJoinDetails *,
+    void *,BFPersonalJoinStage,BFPersonalJoinPublish,uint32_t timeout_ms,BFPersonalCheckpoint *output);
+/* Resume ONLY a previously protected native pending transition, never records
+   fetched from network or a head guessed from the database. */
+bool bf_native_personal_join_reconcile_host(const uint8_t *installation,const uint8_t *wrapping,
+    const uint8_t *membership_path,size_t path_len,const BFPersonalCheckpoint *prior,const BFPersonalCheckpoint *target,
+    const uint8_t *protected_pending_change,size_t change_len,void *,BFPersonalJoinPublish,BFPersonalCheckpoint *output);
+bool bf_native_personal_join_recover_viewer(const BFPersonalJoinPending *,const uint8_t *wrapping,
+    const uint8_t *membership_path,size_t path_len,const BFPersonalCheckpoint *target,
+    const uint8_t *protected_public_enrollment,size_t public_len,void *,BFPersonalJoinPublish,BFPersonalCheckpoint *output);
+void bf_native_personal_join_cancel(const BFPersonalJoinPending *);
+void bf_native_personal_join_free(BFPersonalJoinPending *);
+void bf_native_personal_join_offer_cancel(const BFPersonalJoinOffer *);
+void bf_native_personal_join_offer_free(BFPersonalJoinOffer *);
+void bf_native_personal_join_enrollment_cancel(const BFPersonalJoinEnrollment *);
+void bf_native_personal_join_enrollment_free(BFPersonalJoinEnrollment *);
+void bf_native_personal_join_host_cancel(const BFPersonalJoinListener *);
+void bf_native_personal_join_host_free(BFPersonalJoinListener *);
+void bf_native_personal_join_host_review_cancel(const BFPersonalJoinReview *);
+void bf_native_personal_join_host_review_free(BFPersonalJoinReview *);
+
 #endif
 #if __APPLE__
 #include <TargetConditionals.h>

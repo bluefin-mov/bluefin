@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 
 pub mod ledger;
 pub mod operation;
+pub mod personal_join;
 
 type Id = [u8; 32];
 
@@ -371,6 +372,29 @@ impl Account {
         self.devices.get(&device).is_some_and(|member| !member.revoked
             && matches!(member.role, Role::Personal | Role::Administrator)
             && member.installation == public)
+    }
+
+    /// Validate an exact native Personal enrollment request without signing or
+    /// granting anything. The paired installation comes from the live pinned TLS channel.
+    pub fn validate_personal_join(&self, administrator: Id, request: &Request, peer: crate::device_link::Peer, connection: &PqcConnection) -> Result<bool> {
+        require(self.active_role(&administrator)==Some(Role::Administrator) && request.role==Role::Personal && !connection.is_closed())?;
+        let paired=connection.peer_device().ok_or(Error::Authentication)?;
+        require(paired.certificate_sha256()==peer.certificate_sha256
+            && request.installation.ed==peer.endpoint_id && request.installation.pq==paired.public_key())?;
+        let message=request.message(self.head);
+        request.device.verify(&message,&request.device_proof)?;
+        request.installation.verify(&message,&request.installation_proof)?;
+        if let Some(role)=self.active_role(&request.device_id()) {
+            require(role==Role::Personal && self.devices.get(&request.device_id()).is_some_and(|member|member.installation==request.installation))?;
+            return Ok(true);
+        }
+        self.validate(&Change{previous:self.head,signer:administrator,action:Action::Enroll(Box::new(request.clone())),votes:vec![],proof:vec![]})?;
+        Ok(false)
+    }
+
+    pub fn verify_administrator_session(&self, connection:&PqcConnection, endpoint:Id, proof:&SessionProof)->Result<()> {
+        self.verify_personal_session(connection,endpoint,proof)?;
+        require(self.active_role(&proof.device)==Some(Role::Administrator))
     }
 
     /// Verify both the current personal member and its installation on a

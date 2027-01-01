@@ -235,6 +235,17 @@ struct RemoteView: View {
                 }.value
                 if !Task.isCancelled { hasMembership = registered }
             }
+            if !deviceLinks.peers.isEmpty && !deviceLinks.meshPaused {
+                NavigationLink {
+                    List(deviceLinks.peers) { peer in
+                        NavigationLink {
+                            PersonalJoinScreen(peer: peer) { hasMembership = true }
+                        } label: { RemoteLinkedDeviceSummary(peer: peer) }
+                    }.navigationTitle("Personal devices")
+                } label: {
+                    Label("Personal devices", systemImage: "person.badge.shield.checkmark")
+                }.bluefinActionStyle().accessibilityIdentifier("personalApproval")
+            }
             #else
             if entryMode != .unavailable { NativeRemoteDevices() }
             else { linkedDevices }
@@ -398,7 +409,7 @@ struct RemoteView: View {
 #if os(iOS)
 // Display only pins already saved by native Connect. A list row is neither a
 // Remote grant nor a connection attempt. Reuse the established local alias.
-private struct RemoteLinkedDeviceSummary: View {
+struct RemoteLinkedDeviceSummary: View {
     let peer: BluefinDevicePeer
     @AppStorage private var alias: String
     init(peer: BluefinDevicePeer) {
