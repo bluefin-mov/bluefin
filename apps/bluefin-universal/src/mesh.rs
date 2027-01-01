@@ -1122,6 +1122,13 @@ struct Connected {
     installed_at: u64,
 }
 impl Connected {
+    fn check_membership(&self) -> Result<()> {
+        if self.membership != library_links::account_pin(&self.server_pin) {
+            return Err("Resume the library with its approved membership.".into());
+        }
+        Ok(())
+    }
+
     fn starting(&self) -> bool {
         self.last_reply.get().is_none()
             && !self.closing.get()
@@ -1129,10 +1136,35 @@ impl Connected {
     }
 }
 async fn install(saved: Saved, descriptor: Descriptor, generation: u64) -> Result<Session> {
+    install_session(saved, descriptor, generation, None).await
+}
+
+async fn install_session(
+    saved: Saved,
+    descriptor: Descriptor,
+    generation: u64,
+    upgrading: Option<(&Connected, [u8; 32])>,
+) -> Result<Session> {
     ensure_ceremony(generation)?;
+    let epoch = library_links::consent_epoch();
     validate_descriptor(&descriptor)?;
     install_media_bridge();
     let endpoint = endpoint(&saved, &descriptor.server).await?;
+    // A delayed refresh must never reinstall a session after logout, removal,
+    // another owner taking over, or a change to the requested account.
+    if let Some((prior, account)) = upgrading {
+        if let Err(error) = ensure_current(prior).await {
+            endpoint.close().await;
+            return Err(error);
+        }
+        if prior.blocked.get()
+            || library_links::consent_epoch() != epoch
+            || library_links::account_pin(&prior.server_pin) != Some(account)
+        {
+            endpoint.close().await;
+            return Err(failure());
+        }
+    }
     if let Err(error) = ensure_ceremony(generation) {
         endpoint.close().await;
         return Err(error);
@@ -1337,7 +1369,7 @@ struct IdleConnection {
     completed: u64,
 }
 fn reuse_connection(session: &Connected, connection: PqcConnection) {
-    if ensure_owner(session).is_err() || session.blocked.get() || connection.is_closed() {
+    if ensure_transport(session).is_err() || connection.is_closed() {
         return;
     }
     let Ok(completed) = now_ms() else {
@@ -1353,9 +1385,7 @@ fn reuse_connection(session: &Connected, connection: PqcConnection) {
 }
 fn ensure_transport(session: &Connected) -> std::result::Result<(), RequestFailure> {
     ensure_owner(session).map_err(RequestFailure::Local)?;
-    if session.membership != library_links::account_pin(&session.server_pin) {
-        return Err(RequestFailure::Local("Resume the library with its approved membership.".into()));
-    }
+    session.check_membership().map_err(RequestFailure::Local)?;
     if session.blocked.get() {
         return Err(RequestFailure::Local(
             "The secure connection needs verification. Resume the saved connection.".into(),
@@ -2292,10 +2322,7 @@ impl MeshMediaStream {
     }
     pub async fn next(&self) -> std::result::Result<JsValue, JsValue> {
         let stream = self.inner.clone();
-        if stream.closed.get()
-            || stream.session.blocked.get()
-            || ensure_owner(&stream.session).is_err()
-        {
+        if stream.closed.get() || ensure_transport(&stream.session).is_err() {
             self.cancel();
             return Err(JsValue::from_str("Media connection closed"));
         }
@@ -2316,10 +2343,7 @@ impl MeshMediaStream {
                 }
             })
             .map_err(RequestFailure::Transport);
-        if stream.closed.get()
-            || stream.session.blocked.get()
-            || ensure_owner(&stream.session).is_err()
-        {
+        if stream.closed.get() || ensure_transport(&stream.session).is_err() {
             connection.close().await;
             return Err(JsValue::from_str("Media connection canceled"));
         }

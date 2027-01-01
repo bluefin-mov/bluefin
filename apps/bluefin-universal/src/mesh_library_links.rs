@@ -608,6 +608,26 @@ pub(crate) fn update_profile(profile: Profile, remember: bool, suspended: bool) 
             .as_ref()
             .is_some_and(|saved| saved.profile.seed != profile.seed)
     });
+    // A committed browser pin changes the authentication required on the
+    // next library channel. Only replace already open sessions on that NAS.
+    // Repeated receipts, other servers and profile switches do not qualify.
+    let upgrades = SESSIONS.with(|sessions| {
+        if !remember || suspended || profile.mesh_paused || key_changed || ACCOUNT_SUSPENDED.with(Cell::get) {
+            return Vec::new();
+        }
+        sessions
+            .borrow()
+            .values()
+            .filter_map(|session| {
+                let pin = profile.browser_account(&session.server_pin)?;
+                (session.membership.is_none()
+                    && account_pin(&session.server_pin).is_none()
+                    && !session.closing.get()
+                    && !session.blocked.get())
+                    .then(|| (session.clone(), pin))
+            })
+            .collect()
+    });
     let changed = PROFILE.with(|saved| {
         saved.borrow().as_ref().is_none_or(|saved| {
             saved.profile.seed != profile.seed
@@ -656,6 +676,24 @@ pub(crate) fn update_profile(profile: Profile, remember: bool, suspended: bool) 
             suspended,
         })
     });
+    for (session, account) in upgrades {
+        stop_recovery(&session);
+        let epoch = consent_epoch();
+        wasm_bindgen_futures::spawn_local(async move {
+            if consent_epoch() != epoch || ensure_owner(&session).is_err() {
+                return;
+            }
+            // Leave the grant in durable storage on failure. An explicit open
+            // can retry, with the same membership proof and Users/Me check.
+            let _ = install_session(
+                session.saved.clone(),
+                session.descriptor.clone(),
+                epoch.1,
+                Some((&session, account)),
+            )
+            .await;
+        });
+    }
     if !RUNNING.with(|running| running.replace(true)) {
         wasm_bindgen_futures::spawn_local(async {
             while ensure_page().is_ok() && PROFILE.with(|value| value.borrow().is_some()) {
@@ -1381,7 +1419,7 @@ async fn tick() -> Result<()> {
             }
             current(stamp)?;
             let handle = format!("{HANDLE_PREFIX}{}", descriptor.id);
-            let session = if let Ok(session) = restored_session(&handle) {
+            let session = if let Ok(session) = reusable_session(&handle) {
                 session
             } else {
                 install(saved, descriptor, PAIRING_GENERATION.with(Cell::get)).await?
@@ -1943,6 +1981,14 @@ pub(super) async fn owns_session(session: &Connected) -> Result<bool> {
             })
     }))
 }
+// A manual reopen can retry a failed background refresh. Never return the
+// previous transport for library use once the NAS requires a membership proof.
+// Keep the local handle available separately for explicit sign-out.
+fn reusable_session(handle: &str) -> Result<Session> {
+    connected(handle)?.check_membership()?;
+    restored_session(handle)
+}
+
 async fn restore_source(route_id: &str) -> Result<Option<(Session, LibraryRoute)>> {
     let store = Store::load().await?;
     let Some(receiver) = store.journal.receivers.iter().find(|receiver| {
@@ -1965,7 +2011,7 @@ async fn restore_source(route_id: &str) -> Result<Option<(Session, LibraryRoute)
         return Err(failure());
     }
     let handle = format!("{HANDLE_PREFIX}{}", descriptor.id);
-    let session = if let Ok(session) = restored_session(&handle) {
+    let session = if let Ok(session) = reusable_session(&handle) {
         session
     } else {
         let saved = Saved {
@@ -2403,7 +2449,7 @@ async fn primary_source(route_id: &str) -> Result<Session> {
     }
     let descriptor = descriptor.clone();
     let handle = format!("{HANDLE_PREFIX}{}", descriptor.id);
-    let session = if let Ok(session) = restored_session(&handle) {
+    let session = if let Ok(session) = reusable_session(&handle) {
         session
     } else {
         install(saved, descriptor, PAIRING_GENERATION.with(Cell::get)).await?
