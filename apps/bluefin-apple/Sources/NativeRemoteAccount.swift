@@ -398,7 +398,7 @@ extension PersonalRemoteAccount {
         defer { record.resetBytes(in: 0..<record.count) }
         let prior: PersonalAccountHead
         switch (record.first, record.count) {
-        case (1,105) where role == .administrator, (3,169) where role == .viewer:
+        case (1,105) where role == .administrator || role == .browser, (3,169) where role == .viewer:
             prior = try PersonalAccountHead(encoded: record[1..<73])
         case (2,274):
             prior = try PersonalJoinIntent(record: record).prior
@@ -413,6 +413,8 @@ extension PersonalRemoteAccount {
             guard try storedAnchor(service: service, context: context) == expected else {
                 throw PersonalRemoteError.changed
             }
+            // Receipt redelivery verifies the protected anchor without a write.
+            if next == expected { return }
             var request = query(service)
             request[kSecUseAuthenticationContext as String] = context
             let changes = [kSecValueData as String: next, kSecAttrGeneric as String: Data(next.prefix(1))]

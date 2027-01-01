@@ -93,6 +93,7 @@ enum Stage {
     Waiting {
         request: [u8; REQUEST],
         approval: Approval,
+        native_confirmed: bool,
         opened: Instant,
         reply: oneshot::Sender<Proofs>,
     },
@@ -125,6 +126,7 @@ impl Gate {
                     *stage = Stage::Waiting {
                         request,
                         approval: Approval::default(),
+                        native_confirmed: false,
                         opened: Instant::now(),
                         reply,
                     };
@@ -166,6 +168,31 @@ impl Call {
         }
         None
     }
+    /// Only the native foreground reviewer calls this after local owner
+    /// verification. A browser signature alone can never deliver either proof.
+    pub(super) fn confirm_browser(&self, reviewed: &[u8; REQUEST]) -> bool {
+        let Ok(mut lock) = self.browser.0.lock() else {
+            return false;
+        };
+        if let Stage::Waiting {
+            request,
+            approval: Approval::Presented,
+            opened,
+            native_confirmed,
+            ..
+        } = &mut *lock
+            && !*native_confirmed
+            && !self.ended()
+            && elapsed(*opened) < WINDOW_MS
+            && request == reviewed
+        {
+            *native_confirmed = true;
+            return true;
+        }
+        *lock = Stage::Closed;
+        false
+    }
+
     /// Consume on the first answer, including malformed or mismatched data.
     pub fn browser_answer(&self, answer: &[u8]) -> bool {
         let Ok(mut lock) = self.browser.0.lock() else {
@@ -174,13 +201,15 @@ impl Call {
         let Stage::Waiting {
             request,
             mut approval,
+            native_confirmed,
             opened,
             reply,
         } = std::mem::replace(&mut *lock, Stage::Closed)
         else {
             return false;
         };
-        let verified = !(answer.len() != ANSWER
+        let verified = !(!native_confirmed
+            || answer.len() != ANSWER
             || digest::digest(&digest::SHA256, &request).as_ref() != &answer[..32]
             || signature::UnparsedPublicKey::new(&signature::ED25519, &request[6..38])
                 .verify(&answer[..96], &answer[96..])
@@ -232,7 +261,7 @@ mod tests {
         assert!(scope.binding(&context(1, 4), 0).is_none());
         assert!(scope.binding(&context(0, 0), 0).is_none());
         let mut previous = None;
-        for case in 0..10 {
+        for case in 0..15 {
             let call = Call::default();
             let one = call.browser.prove(scope, context(0, 4));
             let answer = async {
@@ -244,6 +273,29 @@ mod tests {
                 a[64..96].fill(52);
                 let signed = signer.sign(&a[..96]);
                 a[96..].copy_from_slice(signed.as_ref());
+                match case {
+                    10 => {} // Correct, fresh system-browser proof without native approval.
+                    11 | 12 => {
+                        let mut changed = r;
+                        changed[if case == 11 { 5 } else { 198 }] ^= 1;
+                        assert!(!call.confirm_browser(&changed));
+                        assert!(!call.confirm_browser(&r));
+                    }
+                    13 => {
+                        assert!(call.confirm_browser(&r));
+                        assert!(!call.confirm_browser(&r));
+                    }
+                    14 => {
+                        let mut stage = call.browser.0.lock().unwrap();
+                        let Stage::Waiting { opened, .. } = &mut *stage else {
+                            panic!()
+                        };
+                        *opened -= Duration::from_millis(WINDOW_MS);
+                        drop(stage);
+                        assert!(!call.confirm_browser(&r));
+                    }
+                    _ => assert!(call.confirm_browser(&r)),
+                }
                 match case {
                     0 => previous = Some(a),
                     1 => a = previous.unwrap(), // same channel context, different local nonce
@@ -293,6 +345,7 @@ mod tests {
     async fn approve(call: &Call, invalidate: bool) {
         while !call.ended() {
             if let Some(r) = call.browser_request() {
+                assert!(call.confirm_browser(&r));
                 let mut response =
                     fixture(&r.iter().map(|b| format!("{b:02x}")).collect::<String>());
                 if invalidate {

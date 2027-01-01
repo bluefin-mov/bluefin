@@ -10,7 +10,7 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 CLIENTS = ("playback", "music", "remote", "screen", "games", "game-controllers", "connect")
 SERVER = ("server-actions",)
-CONNECT_MODELS = ("Connect", "Membership", "Receiver")
+CONNECT_MODELS = ("Connect", "Membership", "Receiver", "Enrollment")
 # Require every backend expected for this suite, even if a child returns
 # successfully after writing only the first of its receipts.
 BACKENDS = {

@@ -755,6 +755,34 @@ mod account_owner_tests {
     use super::*;
 
     #[test]
+    fn identity_and_policy_refusals_never_select_transport_recovery() {
+        for error in [
+            Error::Authentication,
+            Error::InvalidIdentity,
+            Error::ServiceMismatch,
+            Error::Crypto,
+            Error::TransportConflict,
+            Error::RelayNotAllowed,
+            Error::UnsupportedVersion,
+            Error::InvalidMessage,
+            Error::Expired,
+        ] {
+            let failure = Failure::Transport(error);
+            assert!(!failure.transport_retry(), "{failure:?}");
+            assert!(!failure.retryable(), "{failure:?}");
+        }
+        for error in [Error::Network, Error::Timeout, Error::Closed] {
+            let failure = Failure::Transport(error);
+            assert!(failure.transport_retry());
+            assert!(failure.retryable());
+        }
+        assert!(Failure::Busy.retryable());
+        assert!(!Failure::Busy.transport_retry());
+        assert!(!Failure::Retired.retryable());
+        assert!(!Failure::Retired.transport_retry());
+    }
+
+    #[test]
     fn idle_peer_requires_exact_endpoint_pin_service_and_scope() {
         let address = ServerAddress {
             endpoint_id: [1; 32],

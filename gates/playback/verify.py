@@ -133,6 +133,7 @@ def run():
         shutil.copyfile(MESH / 'storage_capacity.rs', k / 'storage_capacity.rs')
         parts = ['mod resource_grant;', 'mod storage_capacity;', 'mod decision;', function(APP / 'playback.rs', 'ticks'),
                  function(APP / 'playback.rs', 'relay_budget'),
+                 function(APP / 'playback.rs', 'direct_video_budget'),
                  function(MESH / 'account/download_capacity.rs', 'fits_capacity'),
                  (HERE / 'grant.in').read_text()]
         (k / 'lib.rs').write_text('\n'.join(parts))

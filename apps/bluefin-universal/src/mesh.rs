@@ -1098,9 +1098,11 @@ enum LanPath {
     RetryAt(u64),
 }
 
+type BrowserPin = ([u8; 32], Option<[u8; 32]>);
+
 struct Connected {
     // Keep a pooled legacy connection from crossing into a signed profile.
-    membership: Option<[u8; 32]>,
+    membership: Option<BrowserPin>,
     server_pin: String,
     lan: Cell<LanPath>,
     saved: Saved,
@@ -1143,7 +1145,7 @@ async fn install_session(
     saved: Saved,
     descriptor: Descriptor,
     generation: u64,
-    upgrading: Option<(&Connected, [u8; 32])>,
+    upgrading: Option<(&Connected, BrowserPin)>,
 ) -> Result<Session> {
     ensure_ceremony(generation)?;
     let epoch = library_links::consent_epoch();
@@ -1255,6 +1257,15 @@ pub(crate) fn music_server(session: &Session) -> Option<String> {
 pub(crate) fn payload_rate(handle: &str) -> Option<u64> {
     connected(handle).ok()?.payload_rate.borrow().current(now_ms().ok()?)
 }
+/// Use only the next reusable authenticated channel. An ICE offer or a
+/// Wi-Fi interface alone says nothing about the current transport.
+pub(crate) fn direct_library_path(handle: &str) -> bool {
+    let (Ok(session), Ok(now)) = (connected(handle), now_ms()) else { return false };
+    if ensure_transport(&session).is_err() { return false; }
+    session.idle.borrow().last().is_some_and(|saved|
+        now.checked_sub(saved.completed).is_some_and(|ms| ms < REUSE_WINDOW_MS)
+        && saved.connection.direct_library_path())
+}
 pub(crate) fn restored_session(handle: &str) -> Result<Session> {
     ensure_page()?;
     let current = connected(handle)?;
@@ -1364,6 +1375,7 @@ fn stop_recovery(session: &Connected) {
         waker.wake();
     }
 }
+const REUSE_WINDOW_MS: u64 = 25_000;
 struct IdleConnection {
     connection: PqcConnection,
     completed: u64,
@@ -1403,7 +1415,7 @@ async fn acquire_connection(
         let Some(mut saved) = saved else {
             break;
         };
-        if !saved.connection.is_closed() && now.saturating_sub(saved.completed) < 25_000 {
+        if !saved.connection.is_closed() && now.saturating_sub(saved.completed) < REUSE_WINDOW_MS {
             if saved.connection.forwarded() || saved.connection.retry_direct() {
                 let binding = saved.connection.binding();
                 saved.connection

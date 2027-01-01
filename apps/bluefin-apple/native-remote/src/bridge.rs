@@ -159,6 +159,22 @@ pub unsafe extern "C" fn bf_native_browser_request(
 }
 
 /// # Safety
+/// The handle must remain live. Only native UI may submit the 230 bytes
+/// it confirmed after fresh local authentication for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_browser_confirm(
+    call: *const Arc<Call>,
+    reviewed: *const [u8; browser::REQUEST],
+) -> bool {
+    let Some(call) = (unsafe { call.as_ref() }) else { return false };
+    let Some(reviewed) = (unsafe { reviewed.as_ref() }) else {
+        call.revoke();
+        return false;
+    };
+    call.confirm_browser(reviewed)
+}
+
+/// # Safety
 /// The handle must remain live. The answer must point to 160 readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_native_browser_answer(

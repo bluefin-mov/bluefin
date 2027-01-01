@@ -694,7 +694,7 @@ impl Service {
         }
         let saved_state: String = row.get("State");
         let session = row.get::<Option<String>, _>("SessionId");
-        let mut target = None;
+        let mut targets = Vec::new();
         let mut bearers = vec![];
         if saved_state == "consumed" {
             let session = session.ok_or_else(failed)?;
@@ -724,7 +724,25 @@ impl Service {
                 .execute(&mut *tx)
                 .await
                 .map_err(storage)?;
-            target = Some((device, viewer));
+            targets.push((device, viewer));
+            // The delegation trigger also retires the read-only viewers
+            // introduced by this friend. Include already retired children
+            // so a retry after interrupted cleanup ends stale Now Playing
+            // entries too. Match the exact sponsor, session and device.
+            let children = sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT s.DeviceId,v.ViewerId FROM BluefinDeviceAccess a
+                 JOIN BluefinMeshSessions s ON s.Id=a.SessionId AND s.UserId=a.UserId
+                     AND s.DevicePublicKey=a.DevicePublicKey
+                 JOIN BluefinSessionViewers v ON v.SessionId=s.Id
+                 WHERE a.ParentSessionId=? AND a.UserId=? AND a.State='consumed'
+                     AND s.Revoked=1",
+            )
+            .bind(&session)
+            .bind(&own)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(storage)?;
+            targets.extend(children);
         } else if matches!(saved_state.as_str(), "pending" | "approved" | "denied") {
             // A cancellation may win before the approval POST. This tombstone
             // binds the original account and operation, so a late POST cannot grant.
@@ -735,19 +753,21 @@ impl Service {
             return Err(failed());
         }
         tx.commit().await.map_err(storage)?;
-        if target.is_some() {
+        if !targets.is_empty() {
             self.revocations.send_replace(());
         }
         for bearer in &bearers {
             state.devices.delete_device(bearer).await?;
         }
         // A handoff without an assigned viewer has no guest playback to close.
-        if let Some((device, Some(viewer))) = target
-            && let Ok(viewer) = Uuid::parse_str(&viewer)
-            && viewer != user
-            && !viewer.is_nil()
-        {
-            self.close_device_sessions(state, viewer, &device).await?;
+        for (device, viewer) in targets {
+            if let Some(viewer) = viewer
+                && let Ok(viewer) = Uuid::parse_str(&viewer)
+                && viewer != user
+                && !viewer.is_nil()
+            {
+                self.close_device_sessions(state, viewer, &device).await?;
+            }
         }
         Ok(
             json!({"state":"removed","registrationId":input.registration_id,"recipientFingerprint":input.recipient_fingerprint}),

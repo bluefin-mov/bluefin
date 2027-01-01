@@ -31,6 +31,9 @@ bool bf_native_run_services(const BFCall *,const uint8_t *,const uint8_t *,
 /* A single-use interactive approval is installed on the same call.
    Browser mode takes a pinned public key instead of a symmetric proof root. */
 bool bf_native_browser_request(const BFCall *,uint8_t output[230]);
+/* Native UI only. Confirm the exact request once after foreground review
+   and local authentication, before opening the external approval page. */
+bool bf_native_browser_confirm(const BFCall *,const uint8_t reviewed[230]);
 bool bf_native_browser_answer(const BFCall *,const uint8_t answer[160]);
 bool bf_native_run_authorized(const BFCall *,const uint8_t *,const uint8_t *,
                    const uint8_t *,size_t,const uint8_t *,size_t,uint32_t,
@@ -210,6 +213,23 @@ bool bf_native_personal_join_host_confirm(const BFPersonalJoinReview *,const BFP
 /* Resume ONLY a previously protected native pending transition, never records
    fetched from network or a head guessed from the database. */
 bool bf_native_personal_join_reconcile_host(const uint8_t *installation,const uint8_t *wrapping,
+    const uint8_t *membership_path,size_t path_len,const BFPersonalCheckpoint *prior,const BFPersonalCheckpoint *target,
+    const uint8_t *protected_pending_change,size_t change_len,void *,BFPersonalJoinPublish,BFPersonalCheckpoint *output);
+/* Browser membership only. Use the same host receive, cancellation and free
+   functions as above. A server is the 64 lowercase hex bytes of the selected
+   native mesh session's server identity. It never supplies account authority.
+   Display and locally verify the exact pending details and target. On receipt
+   retry, Publish must verify the unchanged independent tip even without Stage.
+   Reconcile only the matching protected pending Browser transaction. */
+BFPersonalJoinListener *bf_native_browser_join_host_listen(const uint8_t *installation,const uint8_t *wrapping,
+    const uint8_t *membership_path,size_t path_len,const BFPersonalCheckpoint *trusted,const BFPersonalPeer *selected_browser,
+    const uint8_t *approved_relays,size_t relays_len,const uint8_t *server,size_t server_len);
+bool bf_native_browser_join_host_details(const BFPersonalJoinReview *,const uint8_t *server,size_t server_len,
+    BFPersonalJoinDetails *);
+bool bf_native_browser_join_host_confirm(const BFPersonalJoinReview *,const BFPersonalJoinDetails *,
+    const uint8_t *server,size_t server_len,void *,BFPersonalJoinStage,BFPersonalJoinPublish,uint32_t timeout_ms,
+    BFPersonalCheckpoint *output);
+bool bf_native_browser_join_reconcile_host(const uint8_t *installation,const uint8_t *wrapping,
     const uint8_t *membership_path,size_t path_len,const BFPersonalCheckpoint *prior,const BFPersonalCheckpoint *target,
     const uint8_t *protected_pending_change,size_t change_len,void *,BFPersonalJoinPublish,BFPersonalCheckpoint *output);
 bool bf_native_personal_join_recover_viewer(const BFPersonalJoinPending *,const uint8_t *wrapping,

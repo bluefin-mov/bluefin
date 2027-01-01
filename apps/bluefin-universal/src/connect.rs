@@ -175,6 +175,8 @@ pub struct View {
     #[cfg(target_arch = "wasm32")]
     pub browser_label: Option<String>,
     #[cfg(target_arch = "wasm32")]
+    pub numeric_available: bool,
+    #[cfg(target_arch = "wasm32")]
     pub phase: String,
     #[cfg(target_arch = "wasm32")]
     pub resolving: bool,
@@ -526,6 +528,7 @@ impl Devices {
             phase: phase.into(),
             enrolling: links["enrolling"] == true,
             browser_label: state["browserLabel"].as_str().map(String::from),
+            numeric_available: state["invitation"]["numericAvailable"] == true,
             devices,
             pending: !state["pending"].is_null(),
             expired: state["pending"]["expiresAtUnixMs"]
@@ -608,9 +611,12 @@ pub mod web_match {
         invite: ConnectInvite,
         confirm: impl Fn(String) -> F,
     ) -> Result<()> {
-        transport::offer_numeric(invite, policy().await?, confirm)
-            .await
-            .map_err(|_| "Short code unavailable. Use the QR or invitation link.".into())
+        let id = invite.invitation_id;
+        transport::offer_numeric_guarded(invite, policy().await?, confirm, move |step| {
+            crate::web_device_links::commit_numeric_match(id, step)
+        })
+        .await
+        .map_err(|_| "Short code unavailable. Use the QR or invitation link.".into())
     }
     pub async fn find<F: Future<Output = bool>>(
         locator: &str,

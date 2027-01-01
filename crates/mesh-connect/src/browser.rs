@@ -524,6 +524,11 @@ impl PqcConnection {
     pub fn is_closed(&self) -> bool {
         self.failed || self.outer.close_reason().is_some() || !self.stream.authorized()
     }
+    /// Snapshot for media budgeting only. A direct leg to a forwarding peer
+    /// does not establish a direct path to the library.
+    pub fn direct_library_path(&self) -> bool {
+        !self.is_closed() && !self.forwarded() && direct_selected(&self.outer)
+    }
     pub fn binding(&self) -> [u8; 32] {
         self.binding
     }

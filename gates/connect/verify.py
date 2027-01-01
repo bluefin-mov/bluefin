@@ -22,6 +22,9 @@ INPUTS = (GRANT, TRUST, GRANT.parent / 'native/identity.rs', GRANT.parent / 'nat
           GRANT.parent / 'personal_screen.rs', GRANT.parent / 'membership.rs', GRANT.parent / 'membership_consent.rs', GRANT.parent / 'device_link_journal.rs',
           GRANT.parent / 'account/authority.rs', GRANT.parent / 'account/authority/operation.rs',
           GRANT.parent / 'account/authority/ledger.rs', GRANT.parent / 'account/mesh_connection.rs',
+          GRANT.parent / 'account/authority/recovery.rs', GRANT.parent / 'account/authority/personal_bootstrap.rs',
+          GRANT.parent / 'account/vault.rs', ROOT / 'apps/bluefin-universal/src/desktop_credential_store.rs',
+          ROOT / 'apps/bluefin-universal/src/desktop_account_vault.rs', ROOT / 'apps/bluefin-universal/src/desktop_device_vault.rs',
           GRANT.parent / 'library_link.rs', GRANT.parent / 'library_link_runtime.rs',
           GRANT.parent / 'update_host.rs', GRANT.parent / 'approval_request.rs',
           ROOT / 'apps/bluefin-gpui/site/check-release.py',
@@ -156,6 +159,7 @@ def run(out, archive=None):
     with out.open('x') as f:
         json.dump(dict(sources=sources, source_archive_sha256=archive_hash,
                        proofs=[kani, tlc, membership, receiver, enrollment]), f, indent=2)
+    print("Bluefin CI SHA-256 connect", forge.digest(out.read_bytes()))
 
 
 if __name__ == '__main__':

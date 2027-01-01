@@ -450,6 +450,7 @@ def run(out, archive):
     require(read_inputs() == inputs and forge.check_tools() == tools, "Inputs changed while proving")
     with out.open("x") as file:
         json.dump(report, file, indent=2)
+    print("Bluefin CI SHA-256 screen", forge.digest(out.read_bytes()))
 
 
 if __name__ == "__main__":

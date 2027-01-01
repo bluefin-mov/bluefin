@@ -21,6 +21,7 @@ pub mod ledger;
 pub mod operation;
 pub mod personal_join;
 pub mod personal_bootstrap;
+mod recovery;
 
 type Id = [u8; 32];
 
@@ -134,39 +135,8 @@ pub struct Recovery {
 /// ```
 pub struct Root(DeviceIdentity);
 impl Root {
-    pub fn create() -> Result<(Self, Recovery)> {
-        let root = Self(DeviceIdentity::generate()?);
-        let key = age::pq::Identity::generate();
-        let seed = root.0.export_seed();
-        let archive = age::encrypt(&key.to_public(), seed.as_ref()).map_err(|_| Error::Crypto)?;
-        let credential = key.to_string();
-        Ok((
-            root,
-            Recovery {
-                archive,
-                credential,
-            },
-        ))
-    }
     pub fn public(&self) -> Result<PublicKey> {
         PublicKey::of(&self.0)
-    }
-    pub fn recover(expected: Id, archive: &[u8], credential: &SecretString) -> Result<Self> {
-        require(
-            !archive.is_empty()
-                && archive.len() <= 8192
-                && credential.expose_secret().len() <= 4096,
-        )?;
-        let key: age::pq::Identity = credential
-            .expose_secret()
-            .parse()
-            .map_err(|_| Error::Authentication)?;
-        let plain = Zeroizing::new(age::decrypt(&key, archive).map_err(|_| Error::Authentication)?);
-        let seed =
-            Zeroizing::new(<Id>::try_from(plain.as_slice()).map_err(|_| Error::Authentication)?);
-        let root = Self(DeviceIdentity::from_seed(*seed)?);
-        require(root.public()?.id() == expected)?;
-        Ok(root)
     }
     pub fn approve(&self, account: &Account, action: Action) -> Result<Change> {
         action.require_non_browser_enrollment()?;
@@ -175,9 +145,12 @@ impl Root {
     }
 }
 
+#[derive(Clone)]
 struct Member {
     device: PublicKey,
     installation: PublicKey,
+    // Derived from the signed change during replay, never from a session.
+    enrolled_at: Id,
     role: Role,
     revoked: bool,
 }
@@ -216,6 +189,12 @@ impl Account {
     }
     pub(crate) fn active_installation_id(&self, device: &Id) -> Option<Id> {
         self.devices.get(device).filter(|m| !m.revoked).map(|m| m.installation.id())
+    }
+    pub(crate) fn browser_enrollment(&self, device: &Id) -> Result<Id> {
+        self.devices.get(device)
+            .filter(|m| !m.revoked && m.role == Role::Browser)
+            .map(|m| m.enrolled_at)
+            .ok_or(Error::Authentication)
     }
     pub fn active_role(&self, device: &Id) -> Option<Role> {
         self.devices
@@ -256,19 +235,28 @@ impl Account {
         require(allowed.contains(id) && self.active_role(id) == Some(Role::Administrator))?;
         Ok(&self.devices.get(id).ok_or(Error::Authentication)?.device)
     }
+    fn verify_fresh_request(&self, r: &Request) -> Result<()> {
+        require(self.devices.len() < MAX_ENTRIES && r.device.distinct(&r.installation))?;
+        for k in [&r.device, &r.installation] {
+            require(
+                k.distinct(&self.root)
+                    && self
+                        .devices
+                        .values()
+                        .all(|d| d.device.distinct(k) && d.installation.distinct(k)),
+            )?;
+        }
+        let message = r.message(self.head);
+        r.device.verify(&message, &r.device_proof)?;
+        r.installation.verify(&message, &r.installation_proof)
+    }
     /// Confirm the exact replacement on each independent native device.
     /// A vote is valid for this account head and these two fresh keys only.
     pub fn vote(&self, signer: &DeviceIdentity, replacement: &Request) -> Result<Vote> {
         let administrator = PublicKey::of(signer)?.id();
         self.trustee(&administrator)?;
         require(replacement.role == Role::Administrator)?;
-        let message = replacement.message(self.head);
-        replacement
-            .device
-            .verify(&message, &replacement.device_proof)?;
-        replacement
-            .installation
-            .verify(&message, &replacement.installation_proof)?;
+        self.verify_fresh_request(replacement)?;
         Ok(Vote {
             administrator,
             proof: signer.sign_hybrid(&self.vote_message(replacement))?,
@@ -354,19 +342,7 @@ impl Account {
                 } else {
                     require(root || r.role != Role::Administrator)?;
                 }
-                require(self.devices.len() < MAX_ENTRIES && r.device.distinct(&r.installation))?;
-                for k in [&r.device, &r.installation] {
-                    require(
-                        k.distinct(&self.root)
-                            && self
-                                .devices
-                                .values()
-                                .all(|d| d.device.distinct(k) && d.installation.distinct(k)),
-                    )?;
-                }
-                let message = r.message(self.head);
-                r.device.verify(&message, &r.device_proof)?;
-                r.installation.verify(&message, &r.installation_proof)?;
+                self.verify_fresh_request(r)?;
             }
         }
         Ok(key)
@@ -406,6 +382,7 @@ impl Account {
                     Member {
                         device: r.device.clone(),
                         installation: r.installation.clone(),
+                        enrolled_at: head,
                         role: r.role,
                         revoked: false,
                     },
@@ -489,7 +466,7 @@ impl Account {
         certificate_key: &[u8],
     ) -> Result<()> {
         let member = self.devices.get(&proof.device).ok_or(Error::Authentication)?;
-        require(!member.revoked
+        require(proof.browser_enrollment.is_none() && !member.revoked
             && matches!(member.role, Role::Administrator | Role::Personal)
             && member.installation.ed == endpoint
             && member.installation.pq == certificate_key)?;
@@ -511,7 +488,10 @@ impl Account {
             .get(&proof.device)
             .ok_or(Error::Authentication)?;
         require(!connection.is_closed() && !d.revoked && peer.public_key() == d.installation.pq)?;
-        let message = session_message(self.id(), self.head, proof.device, connection.binding());
+        if let Some(receipt) = proof.browser_enrollment {
+            require(self.browser_enrollment(&proof.device)? == receipt)?;
+        }
+        let message = proof.message(self.id(), self.head, connection.binding());
         d.installation.verify(&message, &proof.installation_proof)?;
         d.device.verify(&message, &proof.device_proof)?;
         Ok(Session {
@@ -906,3 +886,5 @@ mod tests {
         tokio::join!(client.close(), server.close());
     }
 }
+#[cfg(test)]
+mod recovery_tests;

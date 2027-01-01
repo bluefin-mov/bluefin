@@ -3,6 +3,7 @@
 //! Both screens must explicitly confirm this particular live TLS connection
 //! before the normal single-use invitation crosses it.
 use super::*;
+use crate::device_link::{MAX_MATCH_ATTEMPTS, MatchStep};
 use crate::library_link::normalize_short_code;
 
 fn locator_identity(code: &str) -> Result<DeviceIdentity> {
@@ -85,7 +86,7 @@ pub async fn offer_matching<F: Future<Output = bool>>(
     policy: RelayPolicy,
     confirm: impl Fn(String) -> F,
 ) -> Result<()> {
-    offer_at(invite, policy, confirm, 6).await
+    offer_at(invite, policy, confirm, 6, |_| std::future::ready(true)).await
 }
 
 pub async fn offer_numeric<F: Future<Output = bool>>(
@@ -93,14 +94,26 @@ pub async fn offer_numeric<F: Future<Output = bool>>(
     policy: RelayPolicy,
     confirm: impl Fn(String) -> F,
 ) -> Result<()> {
-    offer_at(invite, policy, confirm, 3).await
+    offer_at(invite, policy, confirm, 3, |_| std::future::ready(true)).await
 }
 
-async fn offer_at<F: Future<Output = bool>>(
+/// A resumable issuer must also enforce the budget across listener restarts.
+/// Reject a lost journal, cancelled operation or failed write before disclosure.
+pub async fn offer_numeric_guarded<F: Future<Output = bool>, G: Future<Output = bool>>(
+    invite: ConnectInvite,
+    policy: RelayPolicy,
+    confirm: impl Fn(String) -> F,
+    commit: impl Fn(MatchStep) -> G,
+) -> Result<()> {
+    offer_at(invite, policy, confirm, 3, commit).await
+}
+
+async fn offer_at<F: Future<Output = bool>, G: Future<Output = bool>>(
     invite: ConnectInvite,
     policy: RelayPolicy,
     confirm: impl Fn(String) -> F,
     width: usize,
+    commit: impl Fn(MatchStep) -> G,
 ) -> Result<()> {
     let code = locator_for(&invite, width)?;
     let identity = locator_identity(&code)?;
@@ -120,8 +133,13 @@ async fn offer_at<F: Future<Output = bool>>(
     .map_err(|_| Error::Timeout)??;
     let ttl = Duration::from_millis(invite.expires_at_unix_ms.saturating_sub(now_ms()?));
     let delivered = timeout(ttl, async {
-        let mut reviews = 0;
-        while let Ok(incoming) = endpoint.incoming().await {
+        for _ in 0..MAX_MATCH_ATTEMPTS {
+            let Ok(incoming) = endpoint.incoming().await else {
+                break;
+            };
+            if !commit(MatchStep::Attempt).await {
+                break;
+            }
             let Ok(Ok(mut channel)) =
                 timeout(Duration::from_secs(6), incoming.authenticate()).await
             else {
@@ -140,7 +158,6 @@ async fn offer_at<F: Future<Output = bool>>(
             if channel.send_frame(b"review").await.is_err() {
                 continue;
             }
-            reviews += 1;
             if matches!(
                 timeout(Duration::from_secs(23), confirm(digits)).await,
                 Ok(true)
@@ -149,6 +166,9 @@ async fn offer_at<F: Future<Output = bool>>(
                     timeout(Duration::from_secs(24), channel.receive_frame()).await
                 && accept == b"matched"
                 && now_ms().is_ok_and(|now| now < invite.expires_at_unix_ms)
+                && commit(MatchStep::Deliver).await
+                && !channel.is_closed()
+                && now_ms().is_ok_and(|now| now < invite.expires_at_unix_ms)
                 && let Ok(payload) = invite.to_bytes()
             {
                 let payload = Zeroizing::new(payload);
@@ -156,9 +176,6 @@ async fn offer_at<F: Future<Output = bool>>(
                     let _ = timeout(Duration::from_secs(2), channel.close()).await;
                     return true;
                 }
-            }
-            if reviews >= 5 {
-                break;
             }
         }
         false

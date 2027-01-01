@@ -139,10 +139,24 @@ pub(crate) fn session_message(account: Id, head: Id, device: Id, binding: Id) ->
 #[serde(deny_unknown_fields)]
 pub struct SessionProof {
     pub(crate) device: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) browser_enrollment: Option<Id>,
     pub(crate) installation_proof: Vec<u8>,
     pub(crate) device_proof: Vec<u8>,
 }
 impl SessionProof {
+    pub(crate) fn message(&self, account: Id, head: Id, binding: Id) -> Vec<u8> {
+        let session = session_message(account, head, self.device, binding);
+        match self.browser_enrollment {
+            None => session,
+            Some(enrolled) => [
+                b"bluefin/connect/browser-session/v1\0".as_slice(),
+                &enrolled,
+                &session,
+            ].concat(),
+        }
+    }
+
     pub fn create(
         account: Id,
         head: Id,
@@ -150,14 +164,28 @@ impl SessionProof {
         installation: &DeviceIdentity,
         channel: &PqcConnection,
     ) -> Result<Self> {
+        Self::signed(account, head, device, installation, channel, None)
+    }
+
+    fn signed(
+        account: Id,
+        head: Id,
+        device: &DeviceIdentity,
+        installation: &DeviceIdentity,
+        channel: &PqcConnection,
+        browser_enrollment: Option<Id>,
+    ) -> Result<Self> {
         require(!channel.is_closed())?;
-        let id = PublicKey::of(device)?.id();
-        let message = session_message(account, head, id, channel.binding());
-        Ok(Self {
-            device: id,
-            installation_proof: installation.sign_hybrid(&message)?,
-            device_proof: device.sign_hybrid(&message)?,
-        })
+        let mut proof = Self {
+            device: PublicKey::of(device)?.id(),
+            browser_enrollment,
+            installation_proof: Vec::new(),
+            device_proof: Vec::new(),
+        };
+        let message = proof.message(account, head, channel.binding());
+        proof.installation_proof = installation.sign_hybrid(&message)?;
+        proof.device_proof = device.sign_hybrid(&message)?;
+        Ok(proof)
     }
 }
 
@@ -220,6 +248,11 @@ impl Profile {
         self.browser_targets.get(server).copied()
     }
 
+    /// A receipt changes admission even if the server already had a routing pin.
+    pub fn browser_pin(&self, server: &str) -> Option<(Id, Option<Id>)> {
+        Some((self.browser_account(server)?, self.browser_enrollments.get(server).copied()))
+    }
+
     /// A new transport, including a reconnect, must prove possession against
     /// the active account head. No Javascript input can set the exporter.
     pub async fn admit_browser_library(
@@ -228,7 +261,7 @@ impl Profile {
         installation: &DeviceIdentity,
         channel: &mut PqcConnection,
     ) -> Result<()> {
-        let expected = self.browser_account(server).ok_or(Error::Authentication)?;
+        let (expected, enrollment) = self.browser_pin(server).ok_or(Error::Authentication)?;
         let member = DeviceIdentity::from_seed(self.browser_member.ok_or(Error::Authentication)?)?;
         let BrowserFrame::MembershipV1 {
             account,
@@ -239,7 +272,7 @@ impl Profile {
             return Err(Error::Authentication);
         };
         require(account == expected && head != [0; 32] && binding == channel.binding())?;
-        let proof = SessionProof::create(account, head, &member, installation, channel)?;
+        let proof = SessionProof::signed(account, head, &member, installation, channel, enrollment)?;
         channel.send(&proof).await?;
         require(
             matches!(channel.receive().await?, BrowserFrame::VerifiedV1 { binding: confirmed } if confirmed == binding),

@@ -2,6 +2,15 @@
 import CryptoKit
 import SwiftUI
 
+extension BluefinDevicePeer {
+    // Match Connect's browser_pairing_label for comparison only. Native
+    // admission uses both complete pins and the live signed request.
+    var browserApprovalLabel: String {
+        let certificate = certificateSHA256.prefix(6).map { String(format: "%02x", $0) }.joined()
+        return "Bluefin \(id.prefix(8)) · \(certificate)"
+    }
+}
+
 // Only displayed by the native listener after it has opened the approved
 // administrator Ledger. There is no URL handler, paste path or web import.
 // This is an untrusted preview, never a grant or a protected account.
@@ -72,25 +81,57 @@ struct PersonalJoinScreen: View {
     @State private var work: Task<Void, Never>?
     @State private var token: UUID?
     @State private var notice = ""
-    @State private var completed = false
+    @State private var completed: NativeJoinSession.Outcome?
+    @State private var waitingForBrowser = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 RemoteLinkedDeviceSummary(peer: peer)
-                if completed {
-                    Label("Membership verified", systemImage: "checkmark.circle")
-                    Text("Choose this device in Remote to start sharing. Screen access needs a separate approval on the computer.")
+                #if targetEnvironment(macCatalyst)
+                Text(verbatim: peer.browserApprovalLabel).font(.headline.monospaced())
+                #endif
+                if let completed {
+                    switch completed {
+                    case .personal:
+                        Label("Membership verified", systemImage: "checkmark.circle")
+                        Text("Choose this device in Remote to start sharing. Screen access needs a separate approval on the computer.")
+                    case .browserReceipt:
+                        Label("Browser approval sent", systemImage: "checkmark.circle")
+                        Text("Check the browser for its receipt. If it didn’t arrive, request approval again from the same browser. Library access requires a separate grant.")
+                    case .browserReconciled:
+                        Label("Saved approval recovered", systemImage: "checkmark.circle")
+                        Text("Choose Review browser again and repeat the request in the same browser to receive its receipt.")
+                    }
                     Button("Done") { dismiss() }.bluefinActionStyle()
                 } else if let review {
-                    Text(review.role == .administrator ? "Approve this device?" : "Join this personal account?")
-                        .font(.title2.bold())
-                    Text("Personal membership only. This does not share a desktop or your library.")
+                    if let server = review.server {
+                        Text("Approve this browser?").font(.title2.bold())
+                        Text("Compare both groups above with the browser where you just requested approval. Browser membership grants no library, Remote or administrator access.")
+                        Text("Library server " + server).font(.caption.monospaced())
+                        Text("Account " + review.account.account.prefix(12).map { String(format: "%02X", $0) }.joined())
+                            .font(.caption.monospaced())
+                        Text("Installation " + review.installation.prefix(12).map { String(format: "%02X", $0) }.joined())
+                            .font(.caption.monospaced())
+                        Text("Review " + review.decision.prefix(6).map { String(format: "%02X", $0) }.joined())
+                            .font(.caption.monospaced())
+                    } else {
+                        Text(review.role == .administrator ? "Approve this device?" : "Join this personal account?")
+                            .font(.title2.bold())
+                        Text("Personal membership only. This does not share a desktop or your library.")
+                    }
                     Text("Device " + review.member.prefix(12).map { String(format: "%02X", $0) }.joined())
                         .font(.caption.monospaced())
-                    Button(review.role == .administrator ? "Approve device" : "Request approval") {
-                        finishReview(true)
-                    }.bluefinActionStyle()
+                    if review.role == .browser {
+                        Button("Approve browser") { finishReview(true) }
+                            .bluefinActionStyle().accessibilityIdentifier("confirmBrowserMembership")
+                    } else {
+                        Button(review.role == .administrator ? "Approve device" : "Request approval") {
+                            finishReview(true)
+                        }.bluefinActionStyle()
+                    }
+                } else if waitingForBrowser {
+                    Text("On the paired browser, open Connect and choose Request browser approval for this Mac. Keep both screens open.")
                 } else if let preview {
                     if let symbol {
                         Image(decorative: symbol, scale: 1).resizable().interpolation(.none)
@@ -109,6 +150,10 @@ struct PersonalJoinScreen: View {
                     #if targetEnvironment(macCatalyst)
                     Text("Use a personal administrator account to approve your linked phone. Keep both devices nearby.")
                     Button("Show approval code") { run(.administrator) }.bluefinActionStyle()
+                    Divider()
+                    Text("For a remembered browser, open the intended library on this Mac first. Review the paired browser separately.")
+                    Button("Review browser") { run(.browser) }
+                        .bluefinActionStyle().accessibilityIdentifier("reviewBrowserMembership")
                     #else
                     Text("On your own computer, open Bluefin → Remote → Personal devices. Choose this phone and show its approval code.")
                     Button("Scan my computer") { scan = true }.bluefinActionStyle()
@@ -117,7 +162,7 @@ struct PersonalJoinScreen: View {
                 }
                 if work != nil && review == nil { ProgressView("Waiting for your other device…") }
                 if !notice.isEmpty { Text(notice).font(.callout) }
-                if !completed {
+                if completed == nil {
                     Button("Cancel") { end(); dismiss() }.bluefinActionStyle()
                 }
             }.padding()
@@ -136,6 +181,7 @@ struct PersonalJoinScreen: View {
         #endif
         .onChange(of: phase) { if phase == .background { end() } }
         .onChange(of: links.remoteLink(for: peer)) { end() }
+        .onChange(of: links.enrollmentLink(for: peer, role: .browser)) { if waitingForBrowser { end() } }
         .onDisappear { if !scan { end() } }
         .privacySensitive()
     }
@@ -153,13 +199,14 @@ struct PersonalJoinScreen: View {
         token = nil
         work?.cancel()
         work = nil
+        waitingForBrowser = false
         finishReview(false)
         preview = nil
         symbol = nil
     }
 
     private func run(_ role: PersonalJoinIntent.Role, approved: InPersonCheckpoint? = nil) {
-        guard work == nil, phase == .active, let link = links.remoteLink(for: peer) else {
+        guard work == nil, phase == .active, let link = links.enrollmentLink(for: peer, role: role) else {
             notice = "Reconnect this device in Bluefin Connect first."
             return
         }
@@ -170,8 +217,12 @@ struct PersonalJoinScreen: View {
         work = Task { @MainActor in
             defer { if token == id { end() } }
             do {
-                try await NativeJoinSession.run(peer: peer, role: role, approved: approved) { route, anchor in
+                let outcome = try await NativeJoinSession.run(peer: peer, role: role, approved: approved) { route, anchor in
                     guard token == id else { return }
+                    if role == .browser {
+                        waitingForBrowser = true
+                        return
+                    }
                     guard let display = try? JoinDisplay(route: route, prior: anchor) else {
                         notice = "This computer couldn’t prepare an approval code."
                         end()
@@ -191,7 +242,7 @@ struct PersonalJoinScreen: View {
                     }
                 } confirm: { details in
                     guard token == id, !Task.isCancelled, phase == .active,
-                          links.remoteLink(for: peer) == link else { return false }
+                          links.enrollmentLink(for: peer, role: role) == link else { return false }
                     preview = nil
                     symbol = nil
                     return await withCheckedContinuation { reply in
@@ -206,11 +257,15 @@ struct PersonalJoinScreen: View {
                     }
                 }
                 guard token == id else { return }
-                completed = true
+                completed = outcome
                 finished()
             } catch {
                 guard token == id else { return }
-                notice = (error as? PersonalRemoteError)?.localizedDescription ?? "Approval did not finish. Retry with this device."
+                if role == .browser {
+                    notice = "Browser approval is unconfirmed. Check the current library and your administrator account, then retry with the same browser."
+                } else {
+                    notice = (error as? PersonalRemoteError)?.localizedDescription ?? "Approval did not finish. Retry with this device."
+                }
             }
         }
     }

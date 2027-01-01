@@ -10,6 +10,35 @@ import SwiftUI
 #endif
 
 @MainActor final class AdaptiveLayoutTests: XCTestCase {
+    #if BLUEFIN_NATIVE_REMOTE && BLUEFIN_BROWSER_REMOTE && os(iOS)
+    func testBrowserRemoteReviewMatchesBothPeerPinsRoleAndAllRights() throws {
+        let pin = Data(repeating: 1, count: 32)
+        let peer = BluefinDevicePeer(endpointID: Array(repeating: 2, count: 32),
+                                     certificateSHA256: Array(repeating: 3, count: 32))
+        for hosting in [false, true] {
+            var request = Data("BFR1".utf8)
+            request.append(hosting ? 1 : 0)
+            request.append(3)
+            request.append(pin)
+            let remote = Data(peer.endpointID + peer.certificateSHA256)
+            let local = Data(repeating: 4, count: 64)
+            request.append(hosting ? remote : local)
+            request.append(hosting ? local : remote)
+            request.append(Data(repeating: 5, count: 64))
+            func review(_ bytes: Data) -> BrowserRemoteReview? {
+                BrowserRemoteReview(bytes, peer: peer, pin: pin, hosting: hosting, rights: [.control, .sound])
+            }
+            XCTAssertNotNil(review(request))
+            for offset in [0, 4, 5, 6, hosting ? 38 : 102, hosting ? 70 : 134] {
+                var changed = request
+                changed[offset] ^= 1
+                XCTAssertNil(review(changed))
+            }
+            XCTAssertNil(review(Data(request.dropLast())))
+        }
+    }
+    #endif
+
     func testShelfOrientationPreservesNonVideoCovers() {
         for size in [CGSize(width: 874, height: 402), CGSize(width: 768, height: 600)] {
             let wide = BluefinNavigationLayout.usesSidebar(width: size.width, height: size.height)

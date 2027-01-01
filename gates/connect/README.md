@@ -166,6 +166,22 @@ the named checks. Continue verifying final artifact signatures, publisher
 checkpoints, deployment identity, device results and rollback readiness
 separately. No release job should infer a device approval from a CI run.
 
+## Compare retained CI outputs
+
+For a separate byte comparison, retain the Linux run's `site/`,
+`candidate/server`, `connect.json`, `screen.json` and `remote.json` beside
+the three statements on the protected read-only mount. Preserve the
+directory layout. From the same clean revision, run
+`python3 -I -B gates/connect/artifacts.py review "$COMMIT"`.
+It first uses the existing protected source verification. It then compares
+the canonical static inventory against both ends of the browser step,
+each JSON report against its own proof step and the server against the
+process test log. A run made before the digest rows were added cannot
+establish this match. Keep earlier statements unchanged.
+
+This comparison identifies the CI bytes only. It does not qualify a product,
+verify a publisher signature, clear a checklist entry or record a deployment.
+
 ## Independent qualification of a candidate artifact
 
 Use `python3 -I -B gates/connect/qualify.py "$COMMIT" "$ARTIFACT"` on a

@@ -105,7 +105,24 @@ fn open_at(path: &Path, key_directory: Option<&Path>) -> Result<(iroh::SecretKey
     let pending = suffix(name, ".bf-pending");
 
     let key_dir = match key_directory {
-        Some(base) => parent(&base.join(&key_name))?.0,
+        Some(base) => {
+            let separate = parent(&base.join(&key_name))?.0;
+            let data = dir.metadata()?;
+            let keys = separate.metadata()?;
+            ensure!(
+                (data.dev(), data.ino()) != (keys.dev(), keys.ino()),
+                "configured identity key directory must be separate"
+            );
+            // Do not proceed with ambiguous copies or create a new identity
+            // over evidence of a migration at the previous custody location.
+            for sibling in [&key_name, &pending] {
+                ensure!(
+                    private_file(&dir, sibling, false)?.is_none(),
+                    "resolve existing sibling identity custody first"
+                );
+            }
+            separate
+        }
         None => dir.try_clone()?,
     };
     let existing = private_file(&dir, name, false)?;
@@ -143,6 +160,9 @@ fn open_at(path: &Path, key_directory: Option<&Path>) -> Result<(iroh::SecretKey
             "unexpected endpoint identity"
         );
         if preparing.is_some() {
+            // A prior attempt may have stopped after rename but before the
+            // identity directory was synchronized. Retry that barrier first.
+            dir.sync_all()?;
             renameat(&key_dir, &pending, &key_dir, &key_name)?;
             key_dir.sync_all()?;
         }
@@ -195,6 +215,34 @@ fn open_at(path: &Path, key_directory: Option<&Path>) -> Result<(iroh::SecretKey
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    #[test]
+    fn configured_key_custody_requires_a_distinct_directory_and_no_sibling_records() {
+        let data = tempfile::tempdir().unwrap();
+        let keys = tempfile::tempdir().unwrap();
+        for dir in [data.path(), keys.path()] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = data.path().join("endpoint");
+        assert!(open_at(&path, Some(data.path())).is_err());
+        assert!(!path.exists());
+        let open = || open_at(&path, Some(keys.path()));
+        let public = open().unwrap().0.public();
+        let envelope = std::fs::read(&path).unwrap();
+        let active = keys.path().join("endpoint.bf-key");
+        for name in ["endpoint.bf-key", "endpoint.bf-pending"] {
+            let stale = data.path().join(name);
+            std::fs::copy(&active, &stale).unwrap();
+            assert!(open().is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), envelope);
+            std::fs::remove_file(stale).unwrap();
+        }
+        assert_eq!(open().unwrap().0.public(), public);
+        std::fs::remove_file(&path).unwrap();
+        assert!(open().is_err());
+        assert!(!path.exists());
+        assert!(active.exists());
+    }
+
     #[test]
     fn migration_pins_the_legacy_identity_across_interruption_and_rejects_downgrade() {
         let d = tempfile::tempdir().unwrap();

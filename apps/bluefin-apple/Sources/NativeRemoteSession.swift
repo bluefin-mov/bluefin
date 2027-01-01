@@ -95,6 +95,32 @@ enum NativeRemotePasskey {
 
 #if BLUEFIN_BROWSER_REMOTE && os(iOS)
 import UIKit
+import LocalAuthentication
+
+// Decode only the fixed BFR1 request created by the live Rust call. The
+// return URL never supplies the peer, direction, rights or local decision.
+struct BrowserRemoteReview {
+    let title: String
+    let message: String
+
+    init?(_ request: Data, peer: BluefinDevicePeer, pin: Data,
+          hosting: Bool, rights: NativeRemoteRights) {
+        let bytes = Array(request)
+        let offset = hosting ? 38 : 102
+        guard bytes.count == 230, bytes.prefix(4).elementsEqual("BFR1".utf8),
+              bytes[4] == (hosting ? 1 : 0), bytes[5] == rights.rawValue, bytes[5] <= 3,
+              bytes[6..<38].elementsEqual(pin), pin.contains(where: { $0 != 0 }),
+              bytes[offset..<(offset + 32)].elementsEqual(peer.endpointID),
+              bytes[(offset + 32)..<(offset + 64)].elementsEqual(peer.certificateSHA256),
+              bytes[166..<198].contains(where: { $0 != 0 }),
+              bytes[198..<230].contains(where: { $0 != 0 }) else { return nil }
+        title = hosting ? "Share this screen?" : "View the linked screen?"
+        let control = rights.contains(.control) ? "Keyboard and pointer control allowed." : "View only."
+        let audio = rights.contains(.sound) ? "System audio included." : "No system audio."
+        let code = SHA256.hash(data: request).prefix(6).map { String(format: "%02X", $0) }.joined()
+        message = "Linked device \(peer.id.prefix(12).uppercased()). \(control) \(audio) Approve this connection once. Review \(code)."
+    }
+}
 
 // Only the OS authentication session handles this private return scheme.
 // It is deliberately absent from the app's URL handlers and deep links.
@@ -102,6 +128,7 @@ import UIKit
 private final class BrowserApproval: NSObject, ASWebAuthenticationPresentationContextProviding {
     let anchor: UIWindow
     var session: ASWebAuthenticationSession?
+    private var decision: Bool?
     init(_ anchor: UIWindow) { self.anchor = anchor }
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor { anchor }
 
@@ -139,7 +166,33 @@ private final class BrowserApproval: NSObject, ASWebAuthenticationPresentationCo
         return result
     }
 
-    static func approve(_ video: NativeRemoteVideo, domain: String) async {
+    private func confirm(_ review: BrowserRemoteReview) async -> Bool {
+        guard let root = anchor.rootViewController else { return false }
+        var presenter = root
+        while let top = presenter.presentedViewController { presenter = top }
+        guard !presenter.isBeingDismissed, presenter.viewIfLoaded?.window === anchor else { return false }
+        let alert = UIAlertController(title: review.title, message: review.message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in self?.decision = false })
+        alert.addAction(UIAlertAction(title: "Approve once", style: .default) { [weak self] _ in self?.decision = true })
+        presenter.present(alert, animated: true)
+        while decision == nil || alert.presentingViewController != nil {
+            guard !Task.isCancelled, anchor.isKeyWindow, anchor.windowScene?.activationState == .foregroundActive,
+                  alert.presentingViewController != nil else {
+                alert.dismiss(animated: false)
+                return false
+            }
+            do { try await Task.sleep(for: .milliseconds(80)) }
+            catch { alert.dismiss(animated: false); return false }
+        }
+        guard decision == true, !Task.isCancelled else { return false }
+        let owner = LAContext()
+        defer { owner.invalidate() }
+        return (try? await owner.evaluatePolicy(.deviceOwnerAuthentication,
+            localizedReason: review.title + " " + review.message)) == true
+    }
+
+    static func approve(_ video: NativeRemoteVideo, domain: String, pin: Data,
+                        link: NativeRemoteLink, hosting: Bool) async {
         var request = Data(count:230)
         while !Task.isCancelled {
             if request.withUnsafeMutableBytes({ bf_native_browser_request(video.handle,
@@ -151,16 +204,30 @@ private final class BrowserApproval: NSObject, ASWebAuthenticationPresentationCo
         let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .filter { $0.activationState == .foregroundActive }.compactMap { $0.keyWindow }
         guard windows.count == 1, let window = windows.first,
+              let route = try? JSONDecoder().decode(BluefinMeshRoute.self, from: link.route),
+              BluefinDeviceLinks.shared.remoteLink(for: route.peer) == link,
+              let review = BrowserRemoteReview(request, peer: route.peer, pin: pin,
+                                               hosting: hosting, rights: video.offered),
               let url = URL(string:"https://\(domain)/remote-approval/#" + encode(request)) else {
             video.stop()
             return
         }
         let provider = BrowserApproval(window)
+        guard await provider.confirm(review), !Task.isCancelled,
+              window.isKeyWindow, window.windowScene?.activationState == .foregroundActive,
+              BluefinDeviceLinks.shared.remoteLink(for: route.peer) == link,
+              request.withUnsafeBytes({ bf_native_browser_confirm(video.handle,
+                  $0.bindMemory(to: UInt8.self).baseAddress) }) else {
+            video.stop()
+            return
+        }
         let browser = ASWebAuthenticationSession(url:url, callbackURLScheme:"mov.bluefin.remote") { [weak provider] reply, error in
             Task { @MainActor in
                 guard let provider, provider.session != nil else {return}
                 provider.session = nil
-                guard error == nil, var bytes = response(reply) else {video.stop(); return}
+                guard error == nil, provider.anchor.windowScene?.activationState == .foregroundActive,
+                      BluefinDeviceLinks.shared.remoteLink(for: route.peer) == link,
+                      var bytes = response(reply) else {video.stop(); return}
                 defer {bytes.resetBytes(in:0..<bytes.count)}
                 if !bytes.withUnsafeBytes({bf_native_browser_answer(video.handle,
                     $0.bindMemory(to: UInt8.self).baseAddress)}) {video.stop()}
@@ -208,8 +275,10 @@ extension NativeRemoteVideo {
     @MainActor fileprivate func connect(_ link: NativeRemoteLink, key: RemoteAuthorization, fps: UInt32) async -> Bool {
         var approval: Task<Void, Never>?
         #if BLUEFIN_BROWSER_REMOTE && os(iOS)
-        if case let .browser(domain, _) = key {
-            approval = Task { await BrowserApproval.approve(self, domain: domain) }
+        if case let .browser(domain, pin) = key {
+            approval = Task {
+                await BrowserApproval.approve(self, domain: domain, pin: pin, link: link, hosting: fps != 0)
+            }
         }
         #endif
         defer {approval?.cancel()}

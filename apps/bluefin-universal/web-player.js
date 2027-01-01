@@ -57,12 +57,38 @@ async function probeDecoder(video,hdr) {
       probe(name + 'Hlg', codec, 'hlg')
     }
   }
-  if (hdr) probe('dolbyVision5', 'dvh1.05.06', 'pq')
+  if (hdr) probe('dolbyVision5', 'dvh1.05.07', 'pq')
   // A slow or broken capability service must not block Play.
   let timeout
   await Promise.race([Promise.all(probes), new Promise(done => { timeout = setTimeout(done, 250) })])
   clearTimeout(timeout)
   return Object.freeze({...capabilities})
+}
+
+// When the server approved multiple originals, compare their actual load.
+// The baseline UHD probe cannot predict 60/120 fps or a high bitrate encode.
+// Nothing about the library, URLs, or account is sent to the decoder.
+export async function browserEditionCapabilities(raw) {
+  const configs = JSON.parse(raw)
+  if (!Array.isArray(configs) || configs.length > 32 || !navigator.mediaCapabilities?.decodingInfo)
+    return '[]'
+  const pending = new Map()
+  const answers = configs.map(() => null)
+  const work = configs.map(async (config, index) => {
+    if (!config) return
+    const key = JSON.stringify(config)
+    try {
+      if (!pending.has(key))
+        pending.set(key, navigator.mediaCapabilities.decodingInfo({type:'file', video:config}))
+      const result = await pending.get(key)
+      if (result.supported && typeof result.smooth === 'boolean')
+        answers[index] = result.smooth ? (result.powerEfficient ? 'efficient' : 'smooth') : 'strained'
+    } catch {} // Unsupported or uncertain codec signaling never disables an original.
+  })
+  let timeout
+  await Promise.race([Promise.all(work), new Promise(done => { timeout = setTimeout(done, 80) })])
+  clearTimeout(timeout)
+  return JSON.stringify(answers)
 }
 let current = null;
 let revision = 0, transition = Promise.resolve();

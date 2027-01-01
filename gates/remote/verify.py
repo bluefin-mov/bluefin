@@ -185,6 +185,7 @@ def run(out, archive=None):
     require(read_inputs() == inputs and check_tools() == tools, "Inputs changed while proving")
     with out.open("x") as file:
         json.dump(report, file, indent=2)
+    print("Bluefin CI SHA-256 remote", forge.digest(out.read_bytes()))
 
 
 if __name__ == "__main__":

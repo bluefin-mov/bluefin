@@ -108,7 +108,20 @@ fn load_key(dir: &Path, marker: &Path) -> Result<VaultKey> {
     VaultKey::from_bytes(bytes).map_err(|_| ERROR.into())
 }
 
+// Only a definite absence permits first use. A dangling link, directory or
+// unreadable marker is evidence of existing custody, never a new vault.
+pub(crate) fn present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err(ERROR.into()),
+    }
+}
+
 pub(crate) fn current(root: &Path) -> Result<VaultKey> {
+    if present(&root.join("vault.pending"))? {
+        return Err(ERROR.into());
+    }
     load_key(&key_directory(root)?, &root.join("vault.id"))
 }
 
@@ -119,13 +132,13 @@ pub(crate) fn unlock(
     records: impl IntoIterator<Item = (PathBuf, Record, usize)>,
 ) -> Result<VaultKey> {
     let marker = root.join("vault.id");
-    if fs::symlink_metadata(&marker).is_ok() {
+    if present(&marker)? {
         return current(root);
     }
     let pending = root.join("vault.pending");
     let dir = key_directory(root)?;
     let records: Vec<_> = records.into_iter().collect();
-    if !pending.try_exists().map_err(|_| ERROR)? {
+    if !present(&pending)? {
         // Lost metadata is not first use. Refuse to create a replacement key.
         for (path, _, limit) in &records {
             if read(path, limit + OVERHEAD)?.starts_with(b"BFCV") {

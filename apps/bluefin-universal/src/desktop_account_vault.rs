@@ -657,6 +657,26 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_key_markers_do_not_choose_or_replace_custody() {
+        let dir = Fixture::new();
+        let mut vault = Vault::open_at(dir.0.clone()).unwrap();
+        let seed = vault.installation_seed().unwrap();
+        drop(vault);
+        let marker = dir.0.join("vault.id");
+        let before = fs::read(&marker).unwrap();
+        let pending = dir.0.join("vault.pending");
+        let other = uuid::Uuid::new_v4();
+        custody::write(&pending, other.as_bytes(), false).unwrap();
+        assert!(Vault::open_at(dir.0.clone()).is_err());
+        assert!(custody::current(&dir.0).is_err());
+        assert_eq!(fs::read(&marker).unwrap(), before);
+        assert_eq!(fs::read(&pending).unwrap(), other.as_bytes());
+        fs::remove_file(pending).unwrap();
+        let mut reopened = Vault::open_at(dir.0.clone()).unwrap();
+        assert!(*reopened.installation_seed().unwrap() == *seed);
+    }
+
+    #[test]
     fn missing_key_never_replaces_the_installation() {
         let dir = Fixture::new();
         let mut v = Vault::open_at(dir.0.clone()).unwrap();

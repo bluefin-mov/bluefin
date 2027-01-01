@@ -9,6 +9,7 @@ site="$receipts/site"
     fi
     CARGO_TARGET_DIR="$PWD/target/ci-site" bash apps/bluefin-gpui/build-web.sh "$site" --static-site
 )
+python3 -I -B gates/connect/artifacts.py site "$site"
 bash gates/connect/review-browser.sh "$site"
 node apps/bluefin-gpui/tests/static-browser.mjs "$site"
 node apps/bluefin-gpui/tests/connect-settings.mjs chromium
@@ -20,3 +21,4 @@ fi
 node apps/bluefin-gpui/tests/connect-settings.mjs webkit
 node apps/bluefin-gpui/tests/browser-custody.mjs webkit "$site"/assets/*
 node apps/bluefin-gpui/tests/library-access-browser.mjs webkit "$site"/assets/*
+python3 -I -B gates/connect/artifacts.py site "$site"

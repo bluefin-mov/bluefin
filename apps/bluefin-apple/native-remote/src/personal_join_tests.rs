@@ -817,3 +817,456 @@ async fn viewer_stage_uses_independent_prior_even_when_offer_has_advanced() {
         )
         .unwrap();
 }
+
+mod browser {
+    use super::*;
+    use mesh_connect::{
+        account::authority::{Account, Action, PublicKey, Recovery, Request, SessionProof},
+        device_link_journal::Profile,
+        membership::{
+            BrowserFrame,
+            consent::{BrowserJoin, SERVICE},
+        },
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Decision {
+        Cancel,
+        Personal,
+        Changed,
+        DifferentServer,
+        Approve,
+    }
+
+    fn reopened(profile: &Profile) -> Profile {
+        let saved = serde_json::to_vec(profile).unwrap();
+        let restored: Profile = serde_json::from_slice(&saved).unwrap();
+        restored.validate().unwrap();
+        restored
+    }
+
+    struct Approval {
+        directory: Work,
+        path: PathBuf,
+        admin: DeviceIdentity,
+        key: Zeroizing<[u8; 32]>,
+        initial: Checkpoint,
+        kit: Recovery,
+        paired: DeviceIdentity,
+        installation: DeviceIdentity,
+        profile: Profile,
+        store: Mutex<NativeAnchor>,
+        server: String,
+    }
+
+    // Redelivery must still check the independent current checkpoint.
+    extern "C" fn publish(ctx: *mut c_void, next: *const NativeCheckpoint) -> bool {
+        let Some(s) = (unsafe { ctx.cast::<Mutex<NativeAnchor>>().as_ref() }) else {
+            return false;
+        };
+        let Some(next) = (unsafe { next.as_ref() }) else {
+            return false;
+        };
+        {
+            let Ok(anchor) = s.lock() else { return false };
+            if anchor.pending.is_none() {
+                return !anchor.deny_publish && anchor.current == (*next).into();
+            }
+        }
+        c_publish(ctx, next)
+    }
+
+    impl Approval {
+        fn new() -> Self {
+            let f = Fixture::new();
+            let path = f.directory.0.join("native/membership.redb");
+            // Preserve the offline kit for the final physical-replacement model.
+            let (ledger, kit) = Ledger::create(&path, wrap(&f.host_key), &f.host).unwrap();
+            let initial = ledger.checkpoint();
+            let store = Mutex::new(NativeAnchor {
+                current: initial,
+                pending: None,
+                path: f.directory.0.join("independent.anchor"),
+                key: VaultKey::generate().unwrap(),
+                stages: 0,
+                publishes: 0,
+                stop_after_stage: false,
+                deny_publish: false,
+            });
+            Self {
+                directory: f.directory,
+                path,
+                admin: f.host,
+                key: f.host_key,
+                initial,
+                kit,
+                installation: DeviceIdentity::generate().unwrap(),
+                profile: Profile::new(*f.viewer.export_seed()),
+                paired: f.viewer,
+                store,
+                server: "dc".repeat(32),
+            }
+        }
+
+        fn tip(&self) -> Checkpoint {
+            self.store.lock().unwrap().current
+        }
+        fn ledger(&self) -> Ledger {
+            Ledger::open(&self.path, wrap(&self.key), self.tip(), &self.admin).unwrap()
+        }
+
+        fn review(&mut self, decision: Decision, expected: bool) -> [u8; 32] {
+            let name = self.path.as_os_str().as_encoded_bytes();
+            let pin = self.tip().into();
+            let server = self.server.as_bytes();
+            let peer_pin = peer(&self.paired).into();
+            let listener = unsafe {
+                ffi::bf_native_browser_join_host_listen(
+                    &*self.admin.export_seed(),
+                    &*self.key,
+                    name.as_ptr(),
+                    name.len(),
+                    &pin,
+                    &peer_pin,
+                    b"[]".as_ptr(),
+                    2,
+                    server.as_ptr(),
+                    server.len(),
+                )
+            };
+            assert!(!listener.is_null());
+            let listener = unsafe { Box::from_raw(listener) };
+            let mut buf = [0; 8192];
+            let n = unsafe {
+                ffi::bf_native_personal_join_host_route(&*listener, buf.as_mut_ptr(), buf.len())
+            };
+            let mut route: PeerRoute = serde_json::from_slice(&buf[..n]).unwrap();
+            assert!(route.peer == peer(&self.admin));
+            route.direct_addresses =
+                vec![([127, 0, 0, 1], route.direct_addresses[0].port()).into()];
+            let address = route.address(SERVICE).unwrap();
+            let installation = &self.installation;
+            let paired = &self.paired;
+            let profile = &mut self.profile;
+            let ctx = std::ptr::from_ref(&self.store).cast_mut().cast();
+            std::thread::scope(|scope| {
+                let join = scope.spawn(|| {
+                    personal_custody::io(|runtime| {
+                        runtime.block_on(async {
+                            let endpoint = PqcEndpoint::client(paired).await?;
+                            let mut channel = endpoint.connect_server(&address).await?;
+                            let join =
+                                BrowserJoin::prepare(profile, installation, &mut channel).await?;
+                            *profile = reopened(profile);
+                            let result = join.finish(profile, &mut channel).await;
+                            channel.close().await;
+                            endpoint.close().await;
+                            result
+                        })
+                    })
+                });
+                let handle =
+                    unsafe { ffi::bf_native_personal_join_host_receive(&*listener, 10_000) };
+                assert!(!handle.is_null());
+                let handle = unsafe { Box::from_raw(handle) };
+                let mut details = std::mem::MaybeUninit::uninit();
+                let wrong = "ca".repeat(32);
+                unsafe {
+                    assert!(!ffi::bf_native_personal_join_host_details(
+                        &*handle,
+                        details.as_mut_ptr()
+                    ));
+                    assert!(!ffi::bf_native_browser_join_host_details(
+                        &*handle,
+                        wrong.as_ptr(),
+                        wrong.len(),
+                        details.as_mut_ptr()
+                    ));
+                    assert!(ffi::bf_native_browser_join_host_details(
+                        &*handle,
+                        server.as_ptr(),
+                        server.len(),
+                        details.as_mut_ptr()
+                    ));
+                }
+                let mut details = unsafe { details.assume_init() };
+                assert!(Checkpoint::from(details.current) == Checkpoint::from(pin));
+                assert!(Peer::from(details.paired) == peer(paired));
+                assert!(details.installation == PublicKey::of(installation).unwrap().id());
+                assert!(details.member != details.installation && details.decision != [0; 32]);
+                let original = details;
+                let mut output = std::mem::MaybeUninit::uninit();
+                if decision == Decision::Cancel {
+                    unsafe { ffi::bf_native_personal_join_host_review_cancel(&*handle) };
+                }
+                if decision == Decision::Changed {
+                    details.installation[0] ^= 1;
+                }
+                let selected = if decision == Decision::DifferentServer {
+                    wrong.as_bytes()
+                } else {
+                    server
+                };
+                let ok = unsafe {
+                    if decision == Decision::Personal {
+                        ffi::bf_native_personal_join_host_confirm(
+                            &*handle,
+                            &details,
+                            ctx,
+                            Some(c_stage),
+                            Some(publish),
+                            5000,
+                            output.as_mut_ptr(),
+                        )
+                    } else {
+                        ffi::bf_native_browser_join_host_confirm(
+                            &*handle,
+                            &details,
+                            selected.as_ptr(),
+                            selected.len(),
+                            ctx,
+                            Some(c_stage),
+                            Some(publish),
+                            5000,
+                            output.as_mut_ptr(),
+                        )
+                    }
+                };
+                assert_eq!(ok, expected);
+                assert!(!unsafe {
+                    ffi::bf_native_browser_join_host_confirm(
+                        &*handle,
+                        &original,
+                        server.as_ptr(),
+                        server.len(),
+                        ctx,
+                        Some(c_stage),
+                        Some(publish),
+                        5000,
+                        output.as_mut_ptr(),
+                    )
+                });
+                assert_eq!(join.join().unwrap().is_ok(), expected);
+                original.member
+            })
+        }
+
+        fn reconcile(&self) {
+            let prior = self.tip();
+            let (next, evidence) = self.store.lock().unwrap().pending.clone().unwrap();
+            let name = self.path.as_os_str().as_encoded_bytes();
+            let ctx = std::ptr::from_ref(&self.store).cast_mut().cast();
+            let mut output = std::mem::MaybeUninit::uninit();
+            unsafe {
+                assert!(!ffi::bf_native_personal_join_reconcile_host(
+                    &*self.admin.export_seed(),
+                    &*self.key,
+                    name.as_ptr(),
+                    name.len(),
+                    &prior.into(),
+                    &next.into(),
+                    evidence.as_ptr(),
+                    evidence.len(),
+                    ctx,
+                    Some(publish),
+                    output.as_mut_ptr()
+                ));
+                let mut wrong = next;
+                wrong.head[0] ^= 1;
+                assert!(!ffi::bf_native_browser_join_reconcile_host(
+                    &*self.admin.export_seed(),
+                    &*self.key,
+                    name.as_ptr(),
+                    name.len(),
+                    &prior.into(),
+                    &wrong.into(),
+                    evidence.as_ptr(),
+                    evidence.len(),
+                    ctx,
+                    Some(publish),
+                    output.as_mut_ptr()
+                ));
+                assert!(ffi::bf_native_browser_join_reconcile_host(
+                    &*self.admin.export_seed(),
+                    &*self.key,
+                    name.as_ptr(),
+                    name.len(),
+                    &prior.into(),
+                    &next.into(),
+                    evidence.as_ptr(),
+                    evidence.len(),
+                    ctx,
+                    Some(publish),
+                    output.as_mut_ptr()
+                ));
+                assert!(Checkpoint::from(output.assume_init()) == next);
+            }
+            assert!(self.tip() == next);
+        }
+
+        // Exercise the same challenge and verifier used by the provisioned
+        // library receiver. Never install a policy or grant in a real account.
+        fn admit(&self, account: &Account, profile: &Profile, allow: bool) {
+            personal_custody::io(|runtime| {
+                runtime.block_on(async {
+                    let nas = DeviceIdentity::generate()?;
+                    let server = PqcEndpoint::server(
+                        &nas,
+                        ([127, 0, 0, 1], 0).into(),
+                        vec![],
+                        "bluefin/connect/1",
+                    )
+                    .await?;
+                    let client = PqcEndpoint::client(&self.installation).await?;
+                    let address = server.server_address()?;
+                    let mut stale = None;
+                    for _ in 0..2 {
+                        let (c, s) =
+                            tokio::try_join!(client.connect_server(&address), server.accept())?;
+                        let (mut c, mut s) = (c, s);
+                        let browser =
+                            profile.admit_browser_library(&self.server, &self.installation, &mut c);
+                        let verifier = async {
+                            let binding = s.binding();
+                            s.send(&BrowserFrame::MembershipV1 {
+                                account: account.id(),
+                                head: account.head(),
+                                binding,
+                            })
+                            .await?;
+                            let proof: SessionProof = s.receive().await?;
+                            if let Some(old) = stale.replace(proof) {
+                                assert!(account.authenticate(&s, &old).is_err());
+                            }
+                            let proof = stale.as_ref().unwrap();
+                            let mut without = serde_json::to_value(proof).unwrap();
+                            assert!(
+                                without
+                                    .as_object_mut()
+                                    .unwrap()
+                                    .remove("browser_enrollment")
+                                    .is_some()
+                            );
+                            let stripped: SessionProof = serde_json::from_value(without).unwrap();
+                            assert!(account.authenticate(&s, &stripped).is_err());
+                            if allow {
+                                assert!(account.authenticate(&s, proof)?.role() == Role::Browser);
+                                s.send(&BrowserFrame::VerifiedV1 { binding }).await?;
+                            } else {
+                                assert!(account.authenticate(&s, proof).is_err());
+                                s.abort();
+                            }
+                            Ok::<_, Error>(())
+                        };
+                        let (admission, check) = tokio::join!(browser, verifier);
+                        check?;
+                        assert_eq!(admission.is_ok(), allow);
+                    }
+                    tokio::join!(server.close(), client.close());
+                    Ok(())
+                })
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn native_browser_consent_is_role_target_installation_and_cancellation_bound() {
+        let mut owner = Approval::new();
+        for decision in [
+            Decision::Personal,
+            Decision::Changed,
+            Decision::DifferentServer,
+            Decision::Cancel,
+        ] {
+            owner.review(decision, false);
+            assert!(owner.ledger().checkpoint() == owner.initial);
+            assert!(owner.profile.browser_pin(&owner.server).is_none());
+            assert_eq!(owner.store.lock().unwrap().stages, 0);
+        }
+    }
+
+    #[test]
+    fn browser_reconciles_only_its_staged_transition_before_and_after_commit() {
+        for before_commit in [true, false] {
+            let mut owner = Approval::new();
+            {
+                let mut store = owner.store.lock().unwrap();
+                store.stop_after_stage = before_commit;
+                store.deny_publish = !before_commit;
+            }
+            let member = owner.review(Decision::Approve, false);
+            assert!(owner.profile.browser_pin(&owner.server).is_none());
+            assert!(owner.tip() == owner.initial);
+            owner.store.lock().unwrap().deny_publish = false;
+            owner.reconcile();
+            let target = owner.tip();
+            assert!(owner.review(Decision::Approve, true) == member);
+            assert!(owner.tip() == target);
+            assert_eq!(owner.store.lock().unwrap().stages, 1);
+            assert!(
+                owner.profile.browser_pin(&owner.server)
+                    == Some((target.account, Some(target.head)))
+            );
+        }
+    }
+
+    #[test]
+    fn browser_receipt_survives_restart_and_later_changes_but_not_replacement() {
+        let mut owner = Approval::new();
+        let member = owner.review(Decision::Approve, true);
+        let approved = owner.tip();
+        let mut ledger = owner.ledger();
+        assert!(ledger.account().active_role(&member) == Some(Role::Browser));
+        assert!(
+            !ledger
+                .account()
+                .personal_endpoint(peer(&owner.installation).endpoint_id)
+        );
+        let new_member = DeviceIdentity::generate().unwrap();
+        let new_installation = DeviceIdentity::generate().unwrap();
+        let request = Request::prepare(
+            approved.head,
+            &new_member,
+            &new_installation,
+            Role::Personal,
+        )
+        .unwrap();
+        let change = ledger.approve(Action::Enroll(Box::new(request))).unwrap();
+        let current = ledger.commit(&change).unwrap();
+        let verified = ledger
+            .history(3)
+            .unwrap()
+            .verify_extension(approved, current)
+            .unwrap();
+        drop(ledger);
+        owner.store.lock().unwrap().current = current;
+        owner.store.lock().unwrap().deny_publish = true;
+        owner.review(Decision::Approve, false);
+        owner.store.lock().unwrap().deny_publish = false;
+        assert!(owner.review(Decision::Approve, true) == member);
+        assert!(owner.tip() == current);
+        let profile = reopened(&owner.profile);
+        assert!(
+            profile.browser_pin(&owner.server) == Some((approved.account, Some(approved.head)))
+        );
+        owner.admit(&verified, &profile, true);
+        let mut other = serde_json::to_value(&profile).unwrap();
+        other["browser_enrollments"][&owner.server] = serde_json::json!(current.head);
+        let wrong: Profile = serde_json::from_value(other).unwrap();
+        owner.admit(&verified, &wrong, false);
+        let history = owner.ledger().history(3).unwrap();
+        let restored = Ledger::restore(
+            &owner.directory.0.join("replacement"),
+            VaultKey::generate().unwrap(),
+            &DeviceIdentity::generate().unwrap(),
+            current,
+            history,
+            &owner.kit,
+        )
+        .unwrap();
+        assert!(restored.checkpoint().account == owner.initial.account);
+        assert!(restored.account().active_role(&member).is_none());
+        owner.admit(restored.account(), &profile, false);
+    }
+}

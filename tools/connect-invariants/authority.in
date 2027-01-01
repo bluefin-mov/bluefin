@@ -1,0 +1,137 @@
+// Compiled beside the original grant, trust and storage modules. The runner
+// appends the native operation reviewer's private predicate verbatim.
+mod resource_grant;
+mod storage_capacity;
+mod trust;
+use resource_grant::*;
+type Id = [u8; 32];
+
+#[kani::proof]
+#[kani::unwind(35)]
+fn independent_enrollment() {
+    let requester: Id = kani::any();
+    let reviewer: Id = kani::any();
+    let issuer = Subject {
+        account: [1; 32],
+        endpoint: kani::any(),
+    };
+    let peer = Subject {
+        account: issuer.account,
+        endpoint: kani::any(),
+    };
+    let issued: u64 = kani::any();
+    let now: u64 = kani::any();
+    let grant = Grant {
+        id: [2; 32],
+        issuer,
+        subject: peer,
+        resource: [3; 32],
+        scope: Scope::DeviceEnroll,
+        generation: 1,
+        not_before_ms: kani::any(),
+        expires_ms: kani::any(),
+    };
+    // A member ID and an installation endpoint are different namespaces.
+    // Do not assume their equality or identify the reviewer with the issuer.
+    let live = Liveness::Active { generation: 1 };
+    let ok = |at| {
+        grant
+            .permit::<DeviceEnroll>(issuer, peer, grant.resource, at, live)
+            .is_some()
+    };
+    let review = reviewer_allowed(grant.scope, requester, reviewer);
+    let accepted =
+        ok(issued) && ok(now) && review && issued != 0 && trust::current_review(issued, now);
+    assert!(!reviewer_allowed(Scope::AccountOwner, requester, reviewer));
+    assert!(!reviewer_allowed(Scope::AccountAdmin, requester, reviewer));
+    if accepted {
+        assert!(requester != reviewer, "different reviewing member");
+        assert!(issuer.endpoint != peer.endpoint, "different installation");
+        assert!(grant.not_before_ms <= issued && issued <= now && now < grant.expires_ms);
+        assert!(u128::from(now) < u128::from(issued) + 120_000);
+    }
+    kani::cover!(accepted && issued < now && reviewer[31] != requester[31]);
+    kani::cover!(ok(issued) && requester == reviewer && !review);
+    kani::cover!(review && issuer.endpoint == peer.endpoint && !ok(issued));
+}
+
+#[kani::proof]
+#[kani::unwind(35)]
+fn storage_request() {
+    let tag: u8 = kani::any();
+    let Some(scope) = Scope::decode(tag) else {
+        return;
+    };
+    let owner = Subject {
+        account: [1; 32],
+        endpoint: [2; 32],
+    };
+    let peer = Subject {
+        account: [3; 32],
+        endpoint: [4; 32],
+    };
+    let grant = Grant {
+        id: [5; 32],
+        issuer: owner,
+        subject: peer,
+        resource: [6; 32],
+        scope,
+        generation: kani::any(),
+        not_before_ms: kani::any(),
+        expires_ms: kani::any(),
+    };
+    let requested: u64 = kani::any();
+    let now: u64 = kani::any();
+    let live = match kani::any::<u8>() {
+        0 => Liveness::Unknown,
+        1 => Liveness::Revoked,
+        _ => Liveness::Active {
+            generation: kani::any(),
+        },
+    };
+    let permitted =
+        storage_capacity::permits(&grant, owner, peer, grant.resource, requested, now, live);
+    let expected = tag == 17
+        && requested != 0
+        && requested == grant.generation
+        && live
+            == Liveness::Active {
+                generation: requested,
+            }
+        && grant.not_before_ms <= now
+        && now < grant.expires_ms;
+    assert!(
+        permitted == expected,
+        "exact storage revision and operation"
+    );
+    let valid = authorize(Some(&grant), owner, peer, grant.resource, scope, now, live);
+    kani::cover!(permitted);
+    kani::cover!(valid && tag == 17 && requested != grant.generation && !permitted);
+    kani::cover!(valid && tag == 16 && requested == grant.generation && !permitted);
+    kani::cover!(valid && tag == 6 && requested == grant.generation && !permitted);
+}
+
+#[kani::proof]
+fn rotating_library() {
+    let interval = || (kani::any::<i64>(), kani::any::<i64>());
+    let (old, next, last) = (interval(), interval(), interval());
+    let (a, b, c) = (kani::any::<u64>(), kani::any::<u64>(), kani::any::<u64>());
+    let now = kani::any();
+    let narrowed = narrows_lease(old, next, a, b) && narrows_lease(next, last, b, c);
+    let bounded = session_current(old.0, old.1, old.0);
+    if narrowed {
+        assert!(narrows_lease(old, last, a, c), "transitive rotation");
+        if bounded && session_current(last.0, last.1, now) {
+            assert!(session_current(old.0, old.1, now), "no restored authority");
+            assert!(session_current(next.0, next.1, now));
+        }
+    }
+    kani::cover!(bounded && narrowed && a < b && b < c && session_current(last.0, last.1, now));
+    kani::cover!(
+        bounded
+            && narrowed
+            && a == c
+            && session_current(old.0, old.1, now)
+            && !session_current(last.0, last.1, now)
+    );
+}

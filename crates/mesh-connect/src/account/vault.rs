@@ -136,6 +136,35 @@ mod tests {
     }
 
     #[test]
+    fn every_vault_purpose_is_isolated_at_the_same_revision() {
+        let key = VaultKey::generate().unwrap();
+        let contexts = [
+            Record::Installation,
+            Record::Account(1),
+            Record::Devices(1),
+            Record::Libraries(1),
+            Record::ServerIdentity,
+            Record::Membership(1),
+            Record::MemberSecret,
+            Record::MembershipAnchor,
+            Record::MembershipDelivery(1),
+        ];
+        for (source, kind) in contexts.iter().enumerate() {
+            let sealed = key.seal(*kind, b"fixture").unwrap();
+            for (target, destination) in contexts.iter().enumerate() {
+                assert_eq!(key.open(*destination, &sealed).is_ok(), source == target);
+            }
+        }
+        assert!(key.seal(Record::MemberSecret, &[]).is_err());
+        let bytes = vec![7; MAX + 1];
+        assert!(key.seal(Record::MemberSecret, &bytes).is_err());
+        let sealed = key.seal(Record::Membership(1), &bytes[..MAX]).unwrap();
+        assert_eq!(sealed.len(), MAX + OVERHEAD);
+        assert!(key.open(Record::Membership(1), &sealed).is_ok());
+        assert!(key.open(Record::Membership(2), &sealed).is_err());
+    }
+
+    #[test]
     fn envelope_authenticates_every_byte_the_store_and_revision() {
         let key = VaultKey::generate().unwrap();
         let plain = b"disposable fixture";

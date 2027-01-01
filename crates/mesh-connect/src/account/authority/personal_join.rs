@@ -588,13 +588,39 @@ pub fn reconcile(
     target: Checkpoint,
     pending: &Change,
 ) -> Result<Ledger> {
+    reconcile_enrollment(path, key, installation, prior, target, pending, Role::Personal)
+}
+
+/// Only consume a Browser transition staged by native custody. The Personal
+/// recovery entry point deliberately cannot finish this approval, or vice versa.
+pub fn reconcile_browser(
+    path: &Path,
+    key: VaultKey,
+    installation: &DeviceIdentity,
+    prior: Checkpoint,
+    target: Checkpoint,
+    pending: &Change,
+) -> Result<Ledger> {
+    reconcile_enrollment(path, key, installation, prior, target, pending, Role::Browser)
+}
+
+fn reconcile_enrollment(
+    path: &Path,
+    key: VaultKey,
+    installation: &DeviceIdentity,
+    prior: Checkpoint,
+    target: Checkpoint,
+    pending: &Change,
+    role: Role,
+) -> Result<Ledger> {
     require(
         target.account == prior.account
             && prior.sequence.checked_add(1) == Some(target.sequence)
-            && matches!(&pending.action,Action::Enroll(request) if request.role()==Role::Personal),
+            && matches!(&pending.action,Action::Enroll(request) if request.role()==role),
     )?;
     let copy = VaultKey::from_bytes(Zeroizing::new(*key.for_storage()))?;
     if let Ok(ledger) = Ledger::open(path, copy, target, installation) {
+        require(ledger.device_id()? == pending.signer)?;
         require(
             serde_json::to_vec(&ledger.change(target.sequence)?)
                 .map_err(|_| Error::InvalidFields)?
@@ -617,6 +643,7 @@ pub fn reconcile(
         return Ok(ledger);
     }
     let mut ledger = Ledger::open(path, key, prior, installation)?;
+    require(ledger.device_id()? == pending.signer)?;
     require(ledger.successor(pending)? == target)?;
     ledger.commit(pending)?;
     Ok(ledger)

@@ -2,6 +2,10 @@
 //! The global registry contains only weak references. Each share retains its
 //! own expiry, recipient, resource and revocation fence.
 
+#[path = "media_index.rs"]
+mod media_index;
+use media_index::{GrantIndex, MAX_GRANTS};
+
 use super::super::{PendingConnection, RelayPolicy, installation};
 use super::{
     Authority, DeviceIdentity, Error, PqcEndpoint, Read, Result, SEND_TIMEOUT, SERVICE, serve_reads,
@@ -36,7 +40,6 @@ fn runtime_id() -> Id {
     }
 }
 
-const MAX_GRANTS: usize = 1024;
 const MAX_CONNECTIONS: usize = 128;
 type Registry = BTreeMap<[u8; 32], Weak<Group>>;
 #[cfg(not(target_arch = "wasm32"))]
@@ -54,7 +57,7 @@ fn registry() -> Arc<AsyncMutex<Registry>> {
 
 pub(super) struct Group {
     pub(super) endpoint: PqcEndpoint,
-    grants: Mutex<BTreeMap<[u8; 32], Weak<Authority>>>,
+    grants: GrantIndex<Authority>,
     runtime: Id,
     worker: Mutex<Option<AbortHandle>>,
 }
@@ -197,7 +200,7 @@ async fn serve(endpoint: PqcEndpoint, group: Weak<Group>) {
                     let result = async {
                         let request: Read = channel.receive().await?;
                         let authority = group.upgrade().and_then(|group| {
-                            group.grants.lock().ok()?.get(&request.grant_id)?.upgrade()
+                            media_index::lookup(&group.grants, &request.grant_id)
                         });
                         let Some(authority) = authority else {
                             channel.send_frame(&[0]).await?;

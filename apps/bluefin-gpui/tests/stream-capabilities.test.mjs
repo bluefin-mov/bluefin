@@ -23,9 +23,30 @@ function fixture({direct=true, hdr=true, supported=true, connection}={}) {
     setTimeout, clearTimeout, addEventListener() {}
   }
   const code = source('../../bluefin-universal/web-player.js').replace(/\bexport /g,'')
-  vm.runInNewContext(code + '\nglobalThis.probe = browserPlaybackCapabilities',host)
+  vm.runInNewContext(code + '\nglobalThis.probe = browserPlaybackCapabilities; globalThis.editions = browserEditionCapabilities',host)
   return {video,host}
 }
+
+test('native file probes preserve 4K HDR, fractional HFR and coalesce equivalent editions', async () => {
+  const {host} = fixture()
+  const clip = {contentType:'video/mp4; codecs="hvc1.2.4.L156.B0"', width:3840, height:2160,
+    framerate:119.88, bitrate:96000000, colorGamut:'rec2020', transferFunction:'hlg'}
+  let calls = 0
+  host.navigator.mediaCapabilities.decodingInfo = async ({type,video}) => {
+    ++calls
+    if (type !== 'file' || video.width !== 3840 || video.height !== 2160 ||
+        video.bitrate !== clip.bitrate || video.transferFunction !== 'hlg') throw Error()
+    if (video.framerate === 90) return new Promise(() => {})
+    if (video.framerate === 48) throw Error()
+    return {supported:true, smooth:video.framerate <= 120, powerEfficient:video.framerate===119.88}
+  }
+  const configs = [clip,clip,null,...[60,144,90,48].map(framerate=>({...clip,framerate}))]
+  assert.deepEqual(JSON.parse(await host.editions(JSON.stringify(configs))),
+    ['efficient','efficient',null,'smooth','strained',null,null])
+  assert.equal(calls,5)
+  assert.equal(await host.editions(JSON.stringify(Array(33).fill(clip))), '[]')
+  assert.equal(calls,5)
+})
 
 test('HDR needs a capable display, decoder and direct native plane',async () => {
   for (const setup of [{hdr:false},{direct:false},{supported:false},{}]) {

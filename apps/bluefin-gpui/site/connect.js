@@ -315,8 +315,18 @@ export function installConnect(action, format) {
       <p id="pair-linked-info" role="status" hidden></p>
 
       <div id="pair-start">
-        <h3 id="pair-purpose">Bluefin Connect</h3>
-        <div id="pair-viewer" hidden></div>
+        <details id="pair-guest" hidden>
+          <summary id="pair-purpose">Another person</summary>
+          <div id="pair-resources">
+            <strong>Share access</strong>
+            <p class="small">Movie libraries · Music libraries<br>Choose one library for a read-only viewer.</p>
+            <p class="small">Computers · Private files<br>Excluded from this link. Remote requires separate approval on the computer.</p>
+          </div>
+          <p class="small" id="pair-need-library">Open a library you can share to invite a viewer.</p>
+          <div id="pair-viewer" hidden></div>
+        </details>
+        <h3 id="pair-personal">My device</h3>
+        <p class="small" id="pair-link-only">Link devices without sharing a library, files or computer control.</p>
         <input id="pair-scope" type="hidden" value="device">
         <button id="pair-show"><span id="pair-fin"></span><span id="pair-create">Create a code</span></button>
         <details id="pair-duration"><summary>Expiration · <span id="pair-duration-label">30 minutes</span></summary>
@@ -489,12 +499,16 @@ export function installConnect(action, format) {
       ? get('length').valueAsNumber * Number(get('unit').value)
       : Number(get('expiry').value)
     if (state?.viewer) {
+      if (receiveOnly() || !get('guest').open) return
       const picker = get('folder')
       if (!picker || picker.selectedIndex < 1 || !state.viewer.folders.length) return
       if (!Number.isInteger(seconds) || seconds < 30 || seconds > 86400) return note('Choose 30 seconds to 24 hours.')
       send('showViewer', JSON.stringify([state.viewer.id, picker.selectedIndex - 1, seconds]))
     } else send('show', seconds)
   })
+  get('guest').ontoggle = () => {
+    if (!get('guest').open && state?.viewer && !changingLinks(state)) send('viewer', null)
+  }
   on('install', () => window.dispatchEvent(new Event('bluefin-install')))
   on('stop', () => { finishReview(false); send('stop') })
   on('clear', () => {
@@ -594,9 +608,8 @@ export function installConnect(action, format) {
     if (event.key !== 'Enter' || event.isComposing || event.repeat || review) return
     if (event.target === codeField() || event.target === dialog || event.target === get('title')) {
       event.preventDefault()
-      if (!get('ready').hidden) get('accept').click()
-      else if (codeField().value.trim() && !get('receive').hidden) get('submit').click()
-      else if (event.target !== codeField() && !get('start').hidden) get('show').click()
+      // Only a focused action can accept an invitation or issue a new one.
+      if (codeField().value.trim() && !get('receive').hidden) get('submit').click()
     }
   })
   dialog.addEventListener('paste', event => {
@@ -658,6 +671,9 @@ export function installConnect(action, format) {
         note('Sharing is unavailable. Choose Copy private link.')
       }
     }
+  })
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) finishReview(false)
   })
   window.addEventListener('pagehide', closeConnect)
   window.addEventListener('bluefin-lock', closeConnect)
@@ -739,14 +755,17 @@ function finishReview(approved) {
   visible('match',false)
   visible('main',true)
   visible('status',true)
-  current.resolve(approved && dialog.open && !document.hidden && Date.now() < current.until)
-  note(approved ? 'Match confirmed here. Keep both screens open until the link is saved.' : 'Request declined.')
+  const accepted = approved && dialog.open && !document.hidden && Date.now() < current.until &&
+    (!current.issuer || (current.sequence === sequence && Date.now() < expires))
+  current.resolve(accepted)
+  note(accepted ? 'Match confirmed here. Keep both screens open until the link is saved.' : 'Request declined.')
 }
 
 export function confirmMatch(digits,issuer) {
-  if (review || !dialog.open || document.hidden || (issuer && !get('code').value)) return Promise.resolve(false)
+  if (review || !dialog.open || document.hidden ||
+      (issuer && (!get('code').value || Date.now() >= expires))) return Promise.resolve(false)
   return new Promise(resolve => {
-    review = {resolve,issuer,until:Date.now()+21000,timer:setTimeout(()=>finishReview(false),21000)}
+    review = {resolve,issuer,sequence,until:Date.now()+21000,timer:setTimeout(()=>finishReview(false),21000)}
     visible('main',false)
     visible('status',false)
     visible('match',true)
@@ -906,7 +925,11 @@ function renderViewer(next) {
   const choice = next.viewer
   const create = get('show')
   create.disabled = !!choice
-  text('purpose',routes.length ? 'Share with another person' : 'Link a device')
+  visible('guest', !receiveOnly())
+  get('guest').open = routes.length > 0
+  visible('need-library', !routes.length)
+  visible('personal', !choice)
+  visible('link-only', !choice)
   create.classList.toggle('device-only', !!routes.length && !choice)
   text('create', choice ? 'Create library link' : routes.length ? 'Link device only' : 'Create a code')
   box.replaceChildren()

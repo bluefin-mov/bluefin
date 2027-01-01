@@ -42,7 +42,9 @@ unattended sharing or allow a web login to replace the installation identity.
    signing, installation, WebAuthn support or permission to capture a screen.
 4. Choose an already linked peer in Remote on each device. Select the same
    control and sound permissions, review the Mac's system display selection,
-   and check the viewer, host and requested access in each system browser.
+   and review the peer, direction and requested access on each native device.
+   Choose **Approve once** and authenticate locally, then check the request
+   in each system browser.
    Denial, disconnect, timeout or account change requires a fresh attempt.
    Revoke the Connect link to withdraw the peer's access. Stop old sessions
    and replace both pinned builds when changing the owner credential.
@@ -94,15 +96,18 @@ security review before release.
 
 The request includes the pinned owner, ordered installation and certificate
 identifiers, connection binding, local role, exact service bits and a fresh
-installation nonce. Only a proof for this end and a commitment to the other
+installation nonce. The native application checks the current paired device,
+shows the requested rights and requires local owner authentication. Rust
+compares the entire reviewed request before accepting a browser answer.
+Only a proof for this end and a commitment to the other
 end's proof travel back in the OS authentication session. The app checks
 the exact callback, request hash and signature and consumes the attempt on
 the first answer. The 65-second local deadline bounds approval. It never
 limits an active stream. Each side independently proves its role over the
 live Connect channel. A library invitation cannot produce either proof.
 
-No cookie, vault key, passkey, reusable grant, separate broker or paid
-relay is required by this exchange. No custom callback handler is registered
+The browser still needs the original passkey. No cookie, vault key, reusable
+grant, separate broker or paid relay travels in the response. No custom callback handler is registered
 for arbitrary external links. Backgrounding, browser support for PRF and
 Ed25519, real system callbacks, package signing and owner assertions still
 require qualification on the intended devices. No automatic fallback changes

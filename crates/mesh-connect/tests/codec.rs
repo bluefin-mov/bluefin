@@ -31,6 +31,54 @@ fn independent_binary_fixture_and_all_text_entry_forms_agree() {
     }
 }
 
+#[test]
+fn invitation_round_trips_preserve_intent_deadline_and_route_independent_identity() {
+    let (base, _) = fixture();
+    for intent in [
+        InviteIntent::Login,
+        InviteIntent::Signup,
+        InviteIntent::DeviceApproval,
+        InviteIntent::DeviceConnect,
+    ] {
+        for generation in [1, 255, 1 << 32, u64::MAX] {
+            for length in [1, 31, 32, 64] {
+                let invite = ConnectInvite {
+                    authority_generation: generation,
+                    intent,
+                    service: "a".repeat(length),
+                    account_hint: matches!(
+                        intent,
+                        InviteIntent::DeviceApproval | InviteIntent::DeviceConnect
+                    )
+                    .then_some([9; 32]),
+                    ..base.clone()
+                };
+                let identity = invite.server_address().identity();
+                for route in 0..4 {
+                    let mut value = invite.clone();
+                    match route {
+                        0 => value.direct_addresses.clear(),
+                        1 => value.relay_urls.clear(),
+                        2 => value.direct_addresses = vec!["[2001:db8::1]:4433".parse().unwrap()],
+                        _ => value.relay_urls.push("https://second.example/".into()),
+                    }
+                    let bytes = value.to_bytes().unwrap();
+                    assert_eq!(ConnectInvite::from_bytes(&bytes).unwrap(), value);
+                    assert_eq!(value.server_address().identity(), identity);
+                    let end = value.expires_at_unix_ms;
+                    for text in [value.to_code().unwrap(), value.to_uri().unwrap()] {
+                        assert_eq!(ConnectInvite::parse_at(&text, end - 1).unwrap(), value);
+                        assert!(matches!(
+                            ConnectInvite::parse_at(&text, end),
+                            Err(Error::Expired)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 #[test]
 fn numeric_locator_requires_a_live_device_invitation_and_cannot_replace_it() {

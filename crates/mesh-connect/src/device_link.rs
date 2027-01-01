@@ -32,6 +32,16 @@ pub fn validate_claim_window(
 }
 pub(crate) const MAX_CONNECTIONS: usize = 4;
 
+pub const MAX_MATCH_ATTEMPTS: u8 = 5;
+
+/// A numeric locator is public. Reserve an attempt before processing an
+/// incoming connection and retire the locator before releasing its capsule.
+#[derive(Clone, Copy)]
+pub enum MatchStep {
+    Attempt,
+    Deliver,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Peer {

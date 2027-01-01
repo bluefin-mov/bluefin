@@ -36,6 +36,50 @@ class MutationEvidence(unittest.TestCase):
                 release.mutation_counts(changed)
 
 
+class RetainedOutputs(unittest.TestCase):
+    def setUp(self):
+        import artifacts
+        self.outputs = artifacts
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        (self.base / "site").mkdir()
+        (self.base / "site/index.html").write_bytes(b"fixture")
+        (self.base / "candidate").mkdir()
+        binary = self.base / "candidate/server"
+        binary.write_bytes(b"executable fixture")
+        site = "Bluefin CI SHA-256 site " + artifacts.site_digest(self.base / "site") + "\n"
+        server = artifacts.file_digest(binary)
+        self.logs = {
+            "packaged-browser": site + "browser output\n" + site,
+            "server-process": f"{server}  /ci/candidate/server\nprocess output\n/ci/candidate/server: OK\n",
+        }
+        for suite in ("connect", "screen", "remote"):
+            path = self.base / (suite + ".json")
+            path.write_text(json.dumps({"suite": suite}))
+            self.logs[suite + "-proof"] = f"Bluefin CI SHA-256 {suite} {artifacts.file_digest(path)}\n"
+
+    def test_retained_bytes_must_match_every_producing_step(self):
+        self.outputs.compare(self.logs, self.base)
+        for name in ("site/index.html", "candidate/server", "remote.json", "connect.json", "screen.json"):
+            path = self.base / name
+            original = path.read_bytes()
+            path.write_bytes(original + b" ")
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.outputs.compare(self.logs, self.base)
+            path.write_bytes(original)
+        (self.base / "site/added.js").write_bytes(b"extra")
+        with self.assertRaises(ValueError):
+            self.outputs.compare(self.logs, self.base)
+
+    def test_missing_duplicate_and_wrong_step_are_not_evidence(self):
+        for step, text in self.logs.items():
+            for wrong in ("", text * 2, text.splitlines()[0], self.logs.get("screen-proof", "")):
+                if wrong != text:
+                    with self.subTest(step=step), self.assertRaises(ValueError):
+                        self.outputs.compare({**self.logs, step: wrong}, self.base)
+
+
 class ReleaseRequirements(unittest.TestCase):
     def test_missing_settings_are_reported_together_without_values(self):
         with patch.dict(release.os.environ, {"BLUEFIN_FORGE_CHECKOUT": "/private/checkout",

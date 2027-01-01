@@ -73,6 +73,11 @@ fn relay_ceiling() {
     let reference = (rate as u128 * 3 / 5).clamp(135000, 40000000);
     assert!(limit as u128 == reference);
     assert!(relay_budget(None) == 4000000);
+    let ceiling: u64 = kani::any();
+    let direct = direct_video_budget(Some(rate), ceiling);
+    let expected = (rate as u128 * 3 / 5).clamp(135000, 120000000);
+    assert!(direct as u128 == expected.min(ceiling as u128));
+    assert!(direct_video_budget(None, ceiling) == 40000000u64.min(ceiling));
     kani::cover!(limit == 135000);
     kani::cover!(limit > 135000 && limit < 40000000);
     kani::cover!(limit == 40000000);

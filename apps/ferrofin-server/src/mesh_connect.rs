@@ -474,6 +474,70 @@ impl Bound {
     }
 }
 
+#[test]
+fn receiver_selection_preserves_adoption_across_independent_restores() {
+    use std::fs::{create_dir, write};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = |name: &str| {
+        let path = root.path().join(name);
+        create_dir(&path).unwrap();
+        path.canonicalize().unwrap()
+    };
+    let data = dir("data");
+    let restored = dir("restored-data");
+    let config = |name: &str| Config {
+        secret_seed_file: dir(name).join("identity"),
+        compatibility_only: true,
+        bind_address: ([127, 0, 0, 1], 0).into(),
+        relay_urls: vec![],
+        relay_callout: None,
+        web_launch_url: None,
+        native_passkeys: None,
+        allow_experimental_pqc: true,
+    };
+    let original = config("original");
+    let fresh = config("fresh");
+    let mut retained = config("retained-head");
+    assert!(receiver_directory(&restored, None, None).unwrap().is_none());
+    assert!(
+        receiver_directory(&restored, Some(&fresh), None)
+            .unwrap()
+            .is_none()
+    );
+
+    // With no policy present, each surviving marker must independently
+    // prevent selecting the compatibility issuer after a partial restore.
+    remember_adoption(&data, &original).unwrap();
+    assert!(receiver_directory(&data, None, None).is_err());
+    assert!(receiver_directory(&data, Some(&fresh), None).is_err());
+    assert!(receiver_directory(&restored, Some(&original), None).is_err());
+    let witness = retained
+        .secret_seed_file
+        .with_file_name(".bluefin-membership-head");
+    write(&witness, [7; 32]).unwrap();
+    assert!(receiver_directory(&restored, Some(&retained), None).is_err());
+
+    // This preflight checks file presence only. Policy replay follows later.
+    let policy = dir("policy");
+    write(policy.join("members.json"), b"{}").unwrap();
+    write(policy.join("current.sha256"), [7; 32]).unwrap();
+    retained.compatibility_only = false;
+    let select = |data, config| receiver_directory(data, Some(config), Some(policy.clone()));
+    let resumed = select(&restored, &retained).unwrap().unwrap();
+    assert!(!resumed.first_activation);
+    assert_eq!(resumed.witness, witness);
+    let mut replacement = fresh;
+    replacement.compatibility_only = false;
+    assert!(select(&data, &replacement).is_err());
+    assert!(
+        select(&restored, &replacement)
+            .unwrap()
+            .unwrap()
+            .first_activation
+    );
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

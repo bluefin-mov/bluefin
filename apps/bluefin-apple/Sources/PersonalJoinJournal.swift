@@ -25,7 +25,7 @@ extension PersonalAccountHead {
 // The wrapping key never goes in the public journal file. Version 2 is
 // deliberately unreadable by the live Remote session until publication.
 struct PersonalJoinIntent: Equatable {
-    enum Role: UInt8 { case administrator = 1, viewer = 2 }
+    enum Role: UInt8, Sendable { case administrator = 1, viewer = 2, browser = 3 }
     let role: Role
     let prior: PersonalAccountHead
     let target: PersonalAccountHead
@@ -35,7 +35,7 @@ struct PersonalJoinIntent: Equatable {
     init(role: Role, prior: PersonalAccountHead, target: PersonalAccountHead,
          peer: BluefinDevicePeer, digest: Data) throws {
         guard prior.account == target.account, prior.sequence < target.sequence,
-              role != .administrator || target.sequence == prior.sequence + 1,
+              role == .viewer || target.sequence == prior.sequence + 1,
               prior.head != target.head, digest.count == 32 else { throw PersonalRemoteError.changed }
         _ = try PersonalRemoteAccount.pin(peer)
         self.role = role
@@ -101,7 +101,7 @@ final class PersonalJoinJournal {
             guard staged.role == role, staged.prior == prior, staged.peer == peer,
                   original.suffix(32) == key else { throw PersonalRemoteError.changed }
             pending = staged
-        } else if role == .administrator {
+        } else if role == .administrator || role == .browser {
             guard original == PersonalJoinIntent.active(prior, key: key) else { throw PersonalRemoteError.changed }
         } else {
             guard original == Self.prepared(prior: prior, peer: peer, key: key) else { throw PersonalRemoteError.changed }
@@ -179,6 +179,13 @@ final class PersonalJoinJournal {
     }
 
     func publish(_ next: PersonalAccountHead) throws {
+        // A lost receipt may be sent again for the same verified keys. Require
+        // a fresh comparison with the protected active anchor even on retry.
+        if role == .browser, !published, pending == nil, prior == next {
+            try replace(original, original)
+            published = true
+            return
+        }
         guard !published, let intent = pending, next == intent.target else { throw PersonalRemoteError.changed }
         _ = try read(intent)
         try replace(original, PersonalJoinIntent.active(next, key: key))
@@ -214,6 +221,22 @@ import Foundation
 import UIKit
 import LocalAuthentication
 
+// A local, admitted library selects the route only. No web message, text
+// field or display name can select the account head or the browser target.
+private struct BrowserTarget: Equatable, Sendable {
+    let server: String
+    let reference: String
+
+    static func current() throws -> Self {
+        guard let session = try SessionVault.loadNativeChecked(),
+              let reference = session.meshSessionId, !reference.isEmpty,
+              let server = session.meshServerIdentity, MeshServerIdentity.valid(server),
+              server.contains(where: { $0 != "0" })
+        else { throw PersonalRemoteError.changed }
+        return Self(server: server, reference: reference)
+    }
+}
+
 struct NativeJoinReview: Sendable {
     let role: PersonalJoinIntent.Role
     let peer: BluefinDevicePeer
@@ -221,15 +244,18 @@ struct NativeJoinReview: Sendable {
     let member: Data
     let installation: Data
     let decision: Data
+    let server: String?
 
-    init(details: BFPersonalJoinDetails, journal: PersonalJoinJournal) throws {
+    init(details: BFPersonalJoinDetails, journal: PersonalJoinJournal, server: String? = nil) throws {
         role = journal.role
+        self.server = server
         peer = journal.peer
         account = try PersonalAccountHead(copying: details.current)
         member = withUnsafeBytes(of: details.member) { Data($0) }
         installation = withUnsafeBytes(of: details.installation) { Data($0) }
         decision = withUnsafeBytes(of: details.decision) { Data($0) }
-        guard account.account == journal.prior.account, account.sequence >= journal.prior.sequence,
+        guard (role == .browser) == (server != nil),
+              account.account == journal.prior.account, account.sequence >= journal.prior.sequence,
               account.sequence != journal.prior.sequence || account == journal.prior,
               role == .viewer || account == journal.prior,
               withUnsafeBytes(of: details.paired.endpoint_id, { $0.elementsEqual(peer.endpointID) }),
@@ -321,6 +347,10 @@ private extension PersonalJoinJournal {
                         return bf_native_personal_join_reconcile_host(installation, wrapping, file, file.count,
                             &old, &next, bytes, data.count, context, publish, &output)
                     }
+                    if role == .browser {
+                        return bf_native_browser_join_reconcile_host(installation, wrapping, file, file.count,
+                            &old, &next, bytes, data.count, context, publish, &output)
+                    }
                     let viewer = try viewerHandle(link)
                     defer { bf_native_personal_join_free(viewer) }
                     return bf_native_personal_join_recover_viewer(viewer, wrapping, file, file.count,
@@ -335,15 +365,16 @@ private extension PersonalJoinJournal {
 // The user authorizes the exact offer after transport verification. A
 // direction, peer, installation or account change invalidates that review.
 enum NativeJoinSession {
+    enum Outcome: Sendable { case personal, browserReceipt, browserReconciled }
     typealias Confirm = @MainActor @Sendable (NativeJoinReview) async -> Bool
     typealias Present = @MainActor @Sendable (Data, PersonalAccountHead) -> Void
 
     @MainActor
     static func run(peer: BluefinDevicePeer, role: PersonalJoinIntent.Role,
                     approved: InPersonCheckpoint? = nil, present: @escaping Present,
-                    confirm: @escaping Confirm) async throws {
+                    confirm: @escaping Confirm) async throws -> Outcome {
         let links = BluefinDeviceLinks.shared
-        guard let link = links.remoteLink(for: peer), UIApplication.shared.applicationState == .active
+        guard let link = links.enrollmentLink(for: peer, role: role), UIApplication.shared.applicationState == .active
         else { throw PersonalRemoteError.changed }
         let service = BluefinKeychainServices.service("identity.personal.v1")
         let context = LAContext()
@@ -353,11 +384,11 @@ enum NativeJoinSession {
             throw PersonalRemoteError.locked
         }
         try Task.checkCancellation()
-        guard links.remoteLink(for: peer) == link, UIApplication.shared.applicationState == .active
+        guard links.enrollmentLink(for: peer, role: role) == link, UIApplication.shared.applicationState == .active
         else { throw PersonalRemoteError.changed }
         links.stopPersonalRemote()
         let cancellation = JoinCancellation()
-        let worker = Task.detached(priority: .userInitiated) {
+        let worker = Task.detached(priority: .userInitiated) { () async throws -> Outcome in
             let journal: PersonalJoinJournal
             try Task.checkCancellation()
             do {
@@ -377,14 +408,19 @@ enum NativeJoinSession {
             try Task.checkCancellation()
             if journal.pending != nil {
                 try journal.reconcile(link)
-                return
+                return role == .browser ? .browserReconciled : .personal
             }
             let review: Confirm = { details in
-                guard !Task.isCancelled, links.remoteLink(for: peer) == link,
+                guard !Task.isCancelled, links.enrollmentLink(for: peer, role: role) == link,
                       UIApplication.shared.applicationState == .active, await confirm(details) else { return false }
                 let owner = LAContext()
                 defer { owner.invalidate() }
-                let action = role == .viewer ? "Join this personal account through" : "Approve personal membership for"
+                let action: String
+                switch role {
+                case .viewer: action = "Join this personal account through"
+                case .administrator: action = "Approve personal membership for"
+                case .browser: action = "Approve browser membership only for"
+                }
                 let device = peer.id.prefix(12).uppercased()
                 let decision = details.decision.prefix(6).map { String(format: "%02X", $0) }.joined()
                 let reason = "\(action) device \(device), review \(decision). This does not share your screen."
@@ -392,16 +428,18 @@ enum NativeJoinSession {
                     return false
                 }
                 return !Task.isCancelled && UIApplication.shared.applicationState == .active &&
-                    links.remoteLink(for: peer) == link && !links.hasRemoteCall
+                    links.enrollmentLink(for: peer, role: role) == link && !links.hasRemoteCall
             }
             switch role {
-            case .administrator:
-                try await host(journal, link, cancellation, present, review)
+            case .administrator, .browser:
+                let target = role == .browser ? try BrowserTarget.current() : nil
+                try await host(journal, link, cancellation, present, review, target)
             case .viewer:
                 try await viewer(journal, link, approved?.route ?? link.route, cancellation, review)
             }
+            return role == .browser ? .browserReceipt : .personal
         }
-        try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: {
+        return try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: {
             worker.cancel()
             cancellation.stop()
         })
@@ -444,12 +482,19 @@ enum NativeJoinSession {
     }
 
     private static func host(_ journal: PersonalJoinJournal, _ link: NativeRemoteLink,
-                             _ stop: JoinCancellation, _ present: Present, _ confirm: Confirm) async throws {
+                             _ stop: JoinCancellation, _ present: Present, _ confirm: Confirm,
+                             _ target: BrowserTarget?) async throws {
+        guard (journal.role == .browser) == (target != nil) else { throw PersonalRemoteError.changed }
+        let server = target.map { Array($0.server.utf8) }
         var tip = journal.prior.native
         var pin = try PersonalRemoteAccount.pin(journal.peer)
         let path = try journal.ledgerPath, relays = Array(link.relays)
         let listener = try journal.withSecrets(link) { seed, key in
-            bf_native_personal_join_host_listen(seed, key, path, path.count, &tip, &pin, relays, relays.count)
+            if let server {
+                return bf_native_browser_join_host_listen(seed, key, path, path.count, &tip, &pin,
+                                                          relays, relays.count, server, server.count)
+            }
+            return bf_native_personal_join_host_listen(seed, key, path, path.count, &tip, &pin, relays, relays.count)
         }
         guard let listener else { throw PersonalRemoteError.invalidMembership }
         defer { stop.detach(); bf_native_personal_join_host_free(listener) }
@@ -464,16 +509,32 @@ enum NativeJoinSession {
         defer { stop.detach(); bf_native_personal_join_host_review_free(review) }
         try stop.use(.review(review))
         var details = BFPersonalJoinDetails()
-        guard bf_native_personal_join_host_details(review, &details),
-              try await confirm(NativeJoinReview(details: details, journal: journal)) else {
+        let verified: Bool
+        if let server, let target {
+            guard try BrowserTarget.current() == target else { throw PersonalRemoteError.changed }
+            verified = bf_native_browser_join_host_details(review, server, server.count, &details)
+        } else {
+            verified = bf_native_personal_join_host_details(review, &details)
+        }
+        guard verified,
+              try await confirm(NativeJoinReview(details: details, journal: journal, server: target?.server)) else {
             throw PersonalRemoteError.locked
+        }
+        if let target {
+            guard try BrowserTarget.current() == target else { throw PersonalRemoteError.changed }
         }
         try Task.checkCancellation()
         var output = BFPersonalCheckpoint()
         let ok = journal.withCallbacks { context, stage, publish in
-            bf_native_personal_join_host_confirm(review, &details, context, stage, publish, 15_000, &output)
+            if let server {
+                return bf_native_browser_join_host_confirm(review, &details, server, server.count,
+                                                           context, stage, publish, 15_000, &output)
+            }
+            return bf_native_personal_join_host_confirm(review, &details, context, stage, publish, 15_000, &output)
         }
-        guard ok, journal.published || journal.prior.matches(output) else { throw PersonalRemoteError.changed }
+        guard ok, journal.published || (target == nil && journal.prior.matches(output)) else {
+            throw PersonalRemoteError.changed
+        }
     }
 }
 #endif

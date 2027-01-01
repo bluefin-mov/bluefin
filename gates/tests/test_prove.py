@@ -14,6 +14,9 @@ SPEC = importlib.util.spec_from_file_location('bluefin_prove', DRIVER)
 prove = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(prove)
 
+# Keep the simulated Connect producer independent of the coordinator.
+CONNECT_MODELS = ('Connect', 'Membership', 'Receiver', 'Enrollment')
+
 
 class PackagedProofInputs(unittest.TestCase):
     def test_screen_sources_are_shipped_byte_for_byte(self):
@@ -58,11 +61,13 @@ class ProofBatch(unittest.TestCase):
         self.calls.append(driver.parent.name)
         sources = {str(driver.relative_to(cwd)): prove.digest(driver)}
         report = dict(sources=sources, proofs=[])
-        for kind in prove.BACKENDS[driver.parent.name]:
+        backends = (('kani',) + ('tlc',) * len(CONNECT_MODELS)
+                    if driver.parent.name == 'connect' else prove.BACKENDS[driver.parent.name])
+        for kind in backends:
             contract = dict(inputs={'source.sha256': prove.sha(prove.fingerprint(sources).encode())},
                             obligation={'kind': kind})
             if driver.parent.name == 'connect' and kind == 'tlc':
-                model = ('Connect', 'Membership', 'Receiver')[len(report['proofs']) - 1]
+                model = CONNECT_MODELS[len(report['proofs']) - 1]
                 contract['inputs'].update({model + ext: 'fixture' for ext in ('.tla', '.cfg')})
             proof = dict(contract=contract, receipt={'contract_sha256': prove.fingerprint(contract)})
             report['proofs'].append(proof)
@@ -84,9 +89,10 @@ class ProofBatch(unittest.TestCase):
                              prove.digest(self.out / (gate + '-proofs.json')))
 
     def test_each_connect_model_is_required_once(self):
-        # A stale three-proof fixture must fail even if every child exits zero.
-        self.assertEqual(prove.BACKENDS['connect'], ('kani', 'tlc', 'tlc', 'tlc'))
-        for i, model in enumerate(('Connect', 'Membership', 'Receiver'), 1):
+        # A stale four-proof fixture must fail even if every child exits zero.
+        self.assertEqual(prove.CONNECT_MODELS, CONNECT_MODELS)
+        self.assertEqual(prove.BACKENDS['connect'], ('kani', 'tlc', 'tlc', 'tlc', 'tlc'))
+        for i, model in enumerate(CONNECT_MODELS, 1):
             for fault in ('omit', 'replay', 'ambiguous'):
                 with self.subTest(model=model, fault=fault):
                     self.out = self.work / f'{model}-{fault}'
@@ -98,7 +104,7 @@ class ProofBatch(unittest.TestCase):
                         if fault == 'omit':
                             proofs.pop(i)
                         elif fault == 'replay':
-                            proofs[i] = proofs[i % 3 + 1]
+                            proofs[i] = proofs[i % len(CONNECT_MODELS) + 1]
                         else:
                             proof = proofs[i]
                             proof['contract']['inputs']['other.tla'] = 'fixture'
@@ -157,6 +163,13 @@ class ProofBatch(unittest.TestCase):
 
 
 class ConnectSource(unittest.TestCase):
+    def test_connect_models_match_the_production_snapshot(self):
+        suite = runpy.run_path(str(DRIVER.parent / "connect" / "verify.py"))
+        models = {name for name in suite["snapshot"]() if name.endswith((".tla", ".cfg"))}
+        expected = {f"gates/connect/{model}.{ext}" for model in prove.CONNECT_MODELS
+                    for ext in ("tla", "cfg")}
+        self.assertEqual(models, expected)
+
     def test_packaged_connect_source_must_match(self):
         suite = runpy.run_path(str(DRIVER.parent / "connect" / "verify.py"))
         name = "crates/mesh-connect/src/trust.rs"

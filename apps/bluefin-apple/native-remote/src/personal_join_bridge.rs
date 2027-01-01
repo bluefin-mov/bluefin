@@ -10,6 +10,7 @@ use mesh_connect::{
         },
         vault::VaultKey,
     },
+    membership::consent,
     native::PqcEndpoint,
 };
 use personal_custody::{NativeCheckpoint, NativePeer};
@@ -142,6 +143,9 @@ pub struct Enrollment {
     life: Arc<Life>,
 }
 struct HostState {
+    // Selected by native custody before listening. A peer cannot choose the
+    // protocol, the account, or the target server.
+    browser_server: Option<String>,
     ledger: Ledger,
     installation: DeviceIdentity,
     peer: Peer,
@@ -152,10 +156,28 @@ pub struct Listener {
     route: Vec<u8>,
     life: Arc<Life>,
 }
+enum HostDecision {
+    Personal(join::HostReview),
+    Browser(consent::Pending),
+}
+impl HostDecision {
+    fn details(&self, host: &HostState) -> join::JoinDetails {
+        match self {
+            Self::Personal(review) => review.details(),
+            Self::Browser(review) => join::JoinDetails {
+                current: host.ledger.checkpoint(),
+                paired: host.peer,
+                member: review.device_id(),
+                installation: review.installation_id(),
+                decision: review.decision_id(),
+            },
+        }
+    }
+}
 struct ReviewState {
     host: HostState,
     channel: mesh_connect::native::PqcConnection,
-    review: join::HostReview,
+    review: HostDecision,
 }
 pub struct Review {
     state: Mutex<Option<ReviewState>>,
@@ -438,6 +460,75 @@ pub unsafe extern "C" fn bf_native_personal_join_host_listen(
     relays: *const u8,
     m: usize,
 ) -> *mut Listener {
+    unsafe {
+        listen(
+            installation,
+            wrapping,
+            path_ptr,
+            n,
+            trusted,
+            joiner,
+            relays,
+            m,
+            None,
+        )
+    }
+}
+
+unsafe fn server_id(server: *const u8, length: usize) -> Result<String> {
+    let bytes = unsafe { data(server, length, 64) }?;
+    require(
+        bytes.len() == 64
+            && bytes.iter().any(|b| *b != b'0')
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)),
+    )?;
+    String::from_utf8(bytes.to_vec()).map_err(|_| Error::InvalidFields)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_browser_join_host_listen(
+    installation: *const [u8; 32],
+    wrapping: *const [u8; 32],
+    path_ptr: *const u8,
+    n: usize,
+    trusted: *const NativeCheckpoint,
+    joiner: *const NativePeer,
+    relays: *const u8,
+    m: usize,
+    server: *const u8,
+    length: usize,
+) -> *mut Listener {
+    let Some(server) = closed(|| unsafe { server_id(server, length) }) else {
+        return std::ptr::null_mut();
+    };
+    unsafe {
+        listen(
+            installation,
+            wrapping,
+            path_ptr,
+            n,
+            trusted,
+            joiner,
+            relays,
+            m,
+            Some(server),
+        )
+    }
+}
+
+unsafe fn listen(
+    installation: *const [u8; 32],
+    wrapping: *const [u8; 32],
+    path_ptr: *const u8,
+    n: usize,
+    trusted: *const NativeCheckpoint,
+    joiner: *const NativePeer,
+    relays: *const u8,
+    m: usize,
+    browser_server: Option<String>,
+) -> *mut Listener {
     closed(|| {
         let installation = DeviceIdentity::from_seed(*unsafe { seed(installation) }?)?;
         let key = key(unsafe { seed(wrapping) }?)?;
@@ -454,7 +545,11 @@ pub unsafe extern "C" fn bf_native_personal_join_host_listen(
                 &installation,
                 ([0, 0, 0, 0], 0).into(),
                 relays,
-                join::SERVICE,
+                if browser_server.is_some() {
+                    consent::SERVICE
+                } else {
+                    join::SERVICE
+                },
             ))
         })?;
         let address = endpoint.server_address()?;
@@ -469,6 +564,7 @@ pub unsafe extern "C" fn bf_native_personal_join_host_listen(
         .map_err(|_| Error::InvalidFields)?;
         Ok(Listener {
             state: Mutex::new(Some(HostState {
+                browser_server,
                 ledger,
                 installation,
                 peer,
@@ -516,13 +612,24 @@ pub unsafe extern "C" fn bf_native_personal_join_host_receive(
             runtime.block_on(async {
                 let effect = async {
                     let mut channel = state.endpoint.accept().await?;
-                    let result = join::HostReview::receive(
-                        &state.ledger,
-                        &state.installation,
-                        state.peer,
-                        &mut channel,
-                    )
-                    .await;
+                    let result = match &state.browser_server {
+                        Some(server) => consent::Pending::receive(
+                            &state.ledger,
+                            state.peer,
+                            server.clone(),
+                            &mut channel,
+                        )
+                        .await
+                        .map(HostDecision::Browser),
+                        None => join::HostReview::receive(
+                            &state.ledger,
+                            &state.installation,
+                            state.peer,
+                            &mut channel,
+                        )
+                        .await
+                        .map(HostDecision::Personal),
+                    };
                     match result {
                         Ok(review) => Ok(ReviewState {
                             host: state,
@@ -550,13 +657,35 @@ pub unsafe extern "C" fn bf_native_personal_join_host_details(
     p: *const Review,
     out: *mut NativeJoinDetails,
 ) -> bool {
+    unsafe { host_details(p, out, None) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_browser_join_host_details(
+    p: *const Review,
+    server: *const u8,
+    length: usize,
+    out: *mut NativeJoinDetails,
+) -> bool {
+    let Some(server) = closed(|| unsafe { server_id(server, length) }) else {
+        return false;
+    };
+    unsafe { host_details(p, out, Some(&server)) }
+}
+
+unsafe fn host_details(
+    p: *const Review,
+    out: *mut NativeJoinDetails,
+    server: Option<&str>,
+) -> bool {
     closed(|| {
         require(!out.is_null())?;
         let p = unsafe { p.as_ref() }.ok_or(Error::InvalidFields)?;
         require(p.life.active())?;
         let state = p.state.lock().map_err(|_| Error::Closed)?;
         let state = state.as_ref().ok_or(Error::Closed)?;
-        unsafe { out.write(state.review.details().into()) };
+        require(state.host.browser_server.as_deref() == server && !state.channel.is_closed())?;
+        unsafe { out.write(state.review.details(&state.host).into()) };
         Ok(())
     })
     .is_some()
@@ -570,6 +699,46 @@ pub unsafe extern "C" fn bf_native_personal_join_host_confirm(
     publish: Option<Publish>,
     timeout_ms: u32,
     out: *mut NativeCheckpoint,
+) -> bool {
+    unsafe { host_confirm(p, details, context, stage, publish, timeout_ms, out, None) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_browser_join_host_confirm(
+    p: *const Review,
+    details: *const NativeJoinDetails,
+    server: *const u8,
+    length: usize,
+    context: *mut c_void,
+    stage: Option<Stage>,
+    publish: Option<Publish>,
+    timeout_ms: u32,
+    out: *mut NativeCheckpoint,
+) -> bool {
+    // Even a malformed confirmation consumes the pending decision.
+    unsafe {
+        host_confirm(
+            p,
+            details,
+            context,
+            stage,
+            publish,
+            timeout_ms,
+            out,
+            Some((server, length)),
+        )
+    }
+}
+
+unsafe fn host_confirm(
+    p: *const Review,
+    details: *const NativeJoinDetails,
+    context: *mut c_void,
+    stage: Option<Stage>,
+    publish: Option<Publish>,
+    timeout_ms: u32,
+    out: *mut NativeCheckpoint,
+    server: Option<(*const u8, usize)>,
 ) -> bool {
     closed(|| {
         let p = unsafe { p.as_ref() }.ok_or(Error::InvalidFields)?;
@@ -588,25 +757,57 @@ pub unsafe extern "C" fn bf_native_personal_join_host_confirm(
             }))),
             _ => None,
         };
-        let result = match (confirmed, hooks, !out.is_null()) {
-            (Some(details), Some(hooks), true) => personal_custody::io(|runtime| {
-                runtime.block_on(p.life.wait(
-                    timeout_ms,
-                    state.review.approve(
-                        details.into(),
-                        &mut state.host.ledger,
-                        &mut state.channel,
-                        |prior, next, change| {
-                            hooks.lock().map_err(|_| Error::Closed)?.stage(
-                                prior,
-                                next,
-                                &serde_json::to_vec(change).map_err(|_| Error::InvalidFields)?,
-                            )
-                        },
-                        |next| hooks.lock().map_err(|_| Error::Closed)?.publish(next),
-                    ),
-                ))
-            }),
+        let selected = server
+            .map(|(ptr, len)| unsafe { server_id(ptr, len) })
+            .transpose();
+        let result = match (confirmed, hooks, selected) {
+            (Some(details), Some(hooks), Ok(server))
+                if !out.is_null()
+                    && server == state.host.browser_server
+                    && state.review.details(&state.host) == details.into() =>
+            {
+                let prior = state.host.ledger.checkpoint();
+                personal_custody::io(|runtime| {
+                    let stage = |old, next, change: &mesh_connect::account::authority::Change| {
+                        hooks.lock().map_err(|_| Error::Closed)?.stage(
+                            old,
+                            next,
+                            &serde_json::to_vec(change).map_err(|_| Error::InvalidFields)?,
+                        )
+                    };
+                    let publish = |next| hooks.lock().map_err(|_| Error::Closed)?.publish(next);
+                    runtime.block_on(p.life.wait(timeout_ms, async {
+                        match state.review {
+                            HostDecision::Personal(review) => {
+                                review
+                                    .approve(
+                                        details.into(),
+                                        &mut state.host.ledger,
+                                        &mut state.channel,
+                                        stage,
+                                        publish,
+                                    )
+                                    .await
+                            }
+                            HostDecision::Browser(review) => {
+                                review
+                                    .approve(
+                                        details.decision,
+                                        &mut state.host.ledger,
+                                        &mut state.channel,
+                                        |next, change| stage(prior, next, change),
+                                        |ledger, old| {
+                                            require(old == prior)?;
+                                            publish(ledger.checkpoint())
+                                        },
+                                    )
+                                    .await?;
+                                Ok(state.host.ledger.checkpoint())
+                            }
+                        }
+                    }))
+                })
+            }
             _ => Err(Error::InvalidFields),
         };
         if result.is_ok() {
@@ -677,6 +878,70 @@ pub unsafe extern "C" fn bf_native_personal_join_reconcile_host(
     publish: Option<Publish>,
     out: *mut NativeCheckpoint,
 ) -> bool {
+    unsafe {
+        reconcile_host(
+            installation,
+            wrapping,
+            path_ptr,
+            n,
+            prior,
+            target,
+            pending,
+            m,
+            context,
+            publish,
+            out,
+            false,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_browser_join_reconcile_host(
+    installation: *const [u8; 32],
+    wrapping: *const [u8; 32],
+    path_ptr: *const u8,
+    n: usize,
+    prior: *const NativeCheckpoint,
+    target: *const NativeCheckpoint,
+    pending: *const u8,
+    m: usize,
+    context: *mut c_void,
+    publish: Option<Publish>,
+    out: *mut NativeCheckpoint,
+) -> bool {
+    unsafe {
+        reconcile_host(
+            installation,
+            wrapping,
+            path_ptr,
+            n,
+            prior,
+            target,
+            pending,
+            m,
+            context,
+            publish,
+            out,
+            true,
+        )
+    }
+}
+
+unsafe fn reconcile_host(
+    installation: *const [u8; 32],
+    wrapping: *const [u8; 32],
+    path_ptr: *const u8,
+    n: usize,
+    prior: *const NativeCheckpoint,
+    target: *const NativeCheckpoint,
+    pending: *const u8,
+    m: usize,
+    context: *mut c_void,
+    publish: Option<Publish>,
+    out: *mut NativeCheckpoint,
+    browser: bool,
+) -> bool {
     closed(|| {
         require(!out.is_null())?;
         let prior = (*unsafe { prior.as_ref() }.ok_or(Error::InvalidFields)?).into();
@@ -688,7 +953,12 @@ pub unsafe extern "C" fn bf_native_personal_join_reconcile_host(
             .map_err(|_| Error::InvalidFields)?;
         let publish = publish.ok_or(Error::InvalidFields)?;
         personal_custody::checked_path(&path, true)?;
-        let ledger = join::reconcile(&path, key, &install, prior, target, &change)?;
+        let reconcile = if browser {
+            join::reconcile_browser
+        } else {
+            join::reconcile
+        };
+        let ledger = reconcile(&path, key, &install, prior, target, &change)?;
         require(publish(context, &ledger.checkpoint().into()))?;
         unsafe { out.write(ledger.checkpoint().into()) };
         Ok(())

@@ -438,7 +438,12 @@ impl Bluefin {
                 && let Ok(code) = invite.to_code()
                 && let Ok((side, bytes)) = connect::invitation_pixels(invite, true)
             {
-                let locator = web_match::pairing_locator(invite).unwrap_or_default();
+                let locator = if v.numeric_available {
+                    web_match::pairing_locator(invite).unwrap_or_default()
+                } else {
+                    panel.failed = true;
+                    String::new()
+                };
                 showInvitation(
                     &locator,
                     &format!("https://bluefin.mov/#bluefin-connect={code}"),

@@ -1,6 +1,7 @@
 //! Enrollment on a separate, already paired Connect channel. Nothing here
 //! grants access to a library. Only public material crosses the channel.
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::device_link::Peer;
 use crate::device_link_journal::Profile;
 
@@ -116,6 +117,8 @@ impl BrowserJoin {
             Some(account) => account == receipt.account,
             None => profile.browser_targets.len() < crate::device_link_journal::MAX_PEERS,
         })?;
+        require(profile.browser_enrollments.get(&server).is_none_or(|head| *head == receipt.head))?;
+        profile.browser_enrollments.insert(server.clone(), receipt.head);
         profile.browser_targets.insert(server, receipt.account);
         Ok(())
     }
@@ -191,6 +194,15 @@ impl Pending {
         statement(&self.offer, &self.request)
     }
 
+    /// Public identifiers for foreground review, after verification of all
+    /// three distinct keys. The decision also binds the server and channel.
+    pub fn device_id(&self) -> Id {
+        self.request.device_id()
+    }
+    pub fn installation_id(&self) -> Id {
+        self.request.installation_id()
+    }
+
     /// The caller publishes the updated independently protected checkpoint
     /// before acknowledging the browser. A lost receipt can be redelivered
     /// to precisely the same keys without a second enrollment.
@@ -220,11 +232,14 @@ impl Pending {
             stage(ledger.successor(&change)?, &change)?;
             ledger.commit(&change)?;
         }
+        // Retries after unrelated changes must pin the original signed
+        // enrollment, not an arbitrary later position in a different branch.
+        let head = ledger.account().browser_enrollment(&device)?;
         publish(ledger, prior)?;
         channel
             .send(&Receipt {
                 account: prior.account,
-                head: ledger.checkpoint().head,
+                head,
                 device,
                 binding: channel.binding(),
             })
@@ -239,6 +254,79 @@ mod tests {
         account::{authority::Action, vault::VaultKey},
         native::PqcEndpoint,
     };
+
+    #[test]
+    fn session_transcript_binds_every_byte_in_order() {
+        // Independent layout for the public device and installation transcript.
+        let domain = b"bluefin/connect/account/session/v1\0";
+        let mut fields = [[0u8; 32]; 4];
+        for offset in 0..128 {
+            fields[offset / 32][offset % 32] = (offset + 1) as u8;
+        }
+        let [account, head, device, exporter] = fields;
+        let mut expected = domain.to_vec();
+        expected.extend(1u8..=128);
+        let mut proof = SessionProof {
+            device,
+            browser_enrollment: None,
+            installation_proof: Vec::new(),
+            device_proof: Vec::new(),
+        };
+        assert_eq!(proof.message(account, head, exporter), expected);
+
+        // A saved browser receipt names the enrollment change, independently
+        // of the current account head. Both are in the public transcript.
+        let enrollment = [129u8; 32];
+        proof.browser_enrollment = Some(enrollment);
+        let mut browser = b"bluefin/connect/browser-session/v1\0".to_vec();
+        browser.extend(enrollment);
+        browser.extend(expected);
+        assert_eq!(proof.message(account, head, exporter), browser);
+    }
+
+    #[test]
+    fn consent_and_admission_use_closed_public_records() {
+        use serde_json::{Value, json};
+
+        // Use inert wire values. Exercise the actual encoders and decoders
+        // without constructing identities or making an authorization decision.
+        fn check<T: Serialize + serde::de::DeserializeOwned>(expected: Value) {
+            let decoded: T = serde_json::from_value(expected.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
+            let mut extended = expected;
+            extended["extra"] = json!(1);
+            assert!(serde_json::from_value::<T>(extended).is_err());
+        }
+
+        let (account, head, device, binding) = ([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]);
+        let request = json!({
+            "device": {"ed": device, "pq": [5]},
+            "installation": {"ed": ([6u8; 32]), "pq": [7]},
+            "role": "browser", "device_proof": [8], "installation_proof": [9]
+        });
+        check::<Offer>(json!({
+            "account": account, "head": head, "server": "a".repeat(64), "binding": binding
+        }));
+        check::<Answer>(json!({
+            "request": request, "pairing_proof": [10], "installation_proof": [11]
+        }));
+        check::<Receipt>(json!({
+            "binding": binding, "device": device, "account": account, "head": head
+        }));
+        check::<BrowserFrame>(json!({
+            "type": "membership_v1", "account": account, "head": head, "binding": binding
+        }));
+        check::<BrowserFrame>(json!({"type": "verified_v1", "binding": binding}));
+        check::<SessionProof>(json!({
+            "device": device, "installation_proof": [12], "device_proof": [13]
+        }));
+        check::<SessionProof>(json!({
+            "device": device, "browser_enrollment": ([14u8; 32]),
+            "installation_proof": [12], "device_proof": [13]
+        }));
+        check::<PublicKey>(request["device"].clone());
+        check::<Request>(request);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn consent_uses_paired_identity_current_channel_and_one_native_decision() {

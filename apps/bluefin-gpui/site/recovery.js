@@ -44,7 +44,7 @@ function params(profile, i, iv) {
 // Keep portable fields explicit even for the installation record. New journal
 // fields need review before either export or restore can carry them.
 const portableV1 = [
-  ['version', 'seed', 'browser_member', 'browser_targets', 'peers', 'pending', 'issue',
+  ['version', 'seed', 'browser_member', 'browser_targets', 'browser_enrollments', 'peers', 'pending', 'issue',
     'issuer_state', 'notification_groups', 'mesh_paused', 'peer_routes', 'manual_lookup'],
   ['version', 'seed'],
   ['version', 'seed', 'state', 'approval_return'],
@@ -62,6 +62,14 @@ function check(records) {
     }
     return record
   })
+  if (device && Object.hasOwn(device, 'browser_enrollments')) {
+    const pins = device.browser_enrollments
+    const digest = value => Array.isArray(value) && value.length === 32 && value.some(Boolean) &&
+      value.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)
+    if (!pins || typeof pins !== 'object' || Array.isArray(pins) || !digest(device.browser_member) ||
+        Object.entries(pins).some(([server, head]) => !/^[a-f0-9]{64}$/.test(server) ||
+          !digest(device.browser_targets?.[server]) || !digest(head))) throw Error('Invalid record')
+  }
   if (device?.issue || device?.pending || device?.issuer_state || device?.manual_lookup ||
       (mesh && (mesh.state.phase !== 'connected' || mesh.state.logout_id || mesh.approval_return)) ||
       (links?.lookup && !links.lookup.complete && links.lookup.code) ||

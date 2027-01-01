@@ -3,6 +3,12 @@ import XCTest
 @testable import Bluefin
 
 final class PersonalJoinJournalTests: XCTestCase {
+    func testBrowserApprovalLabelMatchesConnect() {
+        let peer = BluefinDevicePeer(endpointID: Array(repeating: 0xab, count: 32),
+                                     certificateSHA256: Array(repeating: 5, count: 32))
+        XCTAssertEqual(peer.browserApprovalLabel, "Bluefin abababab · 050505050505")
+    }
+
     func testInterruptedViewerAndAdministratorPublishOnlyTheReviewedTransition() throws {
         let original = try PersonalAccountHead(account: Data(repeating: 1, count: 32),
                                                 head: Data(repeating: 2, count: 32), sequence: 1)
@@ -14,14 +20,14 @@ final class PersonalJoinJournalTests: XCTestCase {
         let other = BluefinDevicePeer(endpointID: peer.certificateSHA256, certificateSHA256: peer.endpointID)
         let key = Data(repeating: 7, count: 32)
         let proof = Data("public test evidence".utf8)
-        for role in [PersonalJoinIntent.Role.administrator, .viewer] {
+        for role in [PersonalJoinIntent.Role.administrator, .viewer, .browser] {
             let manager = FileManager.default
             let folder = manager.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
             try manager.createDirectory(at: folder, withIntermediateDirectories: false)
             defer { try? manager.removeItem(at: folder) }
-            let initial = role == .administrator ? PersonalJoinIntent.active(original, key: key) :
-                PersonalJoinJournal.prepared(prior: original, peer: peer, key: key)
-            let target = role == .administrator ? next : later
+            let initial = role == .viewer ? PersonalJoinJournal.prepared(prior: original, peer: peer, key: key) :
+                PersonalJoinIntent.active(original, key: key)
+            let target = role == .viewer ? later : next
             var anchor = initial
             var denied = false
             func reopen(_ selected: BluefinDevicePeer) throws -> PersonalJoinJournal {
@@ -37,7 +43,17 @@ final class PersonalJoinJournalTests: XCTestCase {
             XCTAssertThrowsError(try journal.stage(original, foreign, proof))
             XCTAssertThrowsError(try journal.stage(original, target, Data()))
             XCTAssertThrowsError(try journal.stage(original, target, Data(count: PersonalJoinJournal.limit + 1)))
-            if role == .administrator { XCTAssertThrowsError(try journal.stage(original, later, proof)) }
+            if role != .viewer { XCTAssertThrowsError(try journal.stage(original, later, proof)) }
+            if role == .browser {
+                let retry = try reopen(peer)
+                denied = true
+                XCTAssertThrowsError(try retry.publish(original))
+                denied = false
+                try retry.publish(original)
+                XCTAssertTrue(retry.published)
+                XCTAssertEqual(anchor, initial)
+                XCTAssertThrowsError(try retry.publish(original))
+            }
             denied = true
             XCTAssertThrowsError(try journal.stage(original, target, proof))
             XCTAssertEqual(anchor, initial)
@@ -54,6 +70,11 @@ final class PersonalJoinJournalTests: XCTestCase {
                 XCTAssertTrue(ok)
             }
             let staged = anchor
+            if role != .viewer {
+                let otherRole: PersonalJoinIntent.Role = role == .administrator ? .browser : .administrator
+                XCTAssertThrowsError(try PersonalJoinJournal(role: otherRole, peer: peer, prior: original,
+                    key: key, original: staged, directory: folder, replace: { _, _ in XCTFail() }))
+            }
             XCTAssertThrowsError(try journal.stage(original, target, proof))
             XCTAssertThrowsError(try journal.publish(original))
             let stale = try reopen(peer)

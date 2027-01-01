@@ -99,11 +99,19 @@ pub struct Profile {
     // Routing pins only. The resource owner still verifies the signed history.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) browser_targets: std::collections::BTreeMap<String, [u8; 32]>,
+    // The signed enrollment head received on the paired consent channel.
+    // Legacy routing pins are preserved until this particular NAS is reviewed.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) browser_enrollments: std::collections::BTreeMap<String, [u8; 32]>,
     pub peers: Vec<Peer>,
     pub pending: Option<Pending>,
     pub issue: Option<[u8; 16]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer_state: Option<crate::device_link::IssuerSnapshot>,
+    // Only a freshly issued browser invitation starts at zero. Older saved
+    // invitations retain QR/link access but have no trusted attempt history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numeric_attempts: Option<u8>,
     #[serde(default)]
     pub notification_groups: Vec<NotificationGroup>,
     #[serde(default)]
@@ -137,11 +145,13 @@ impl Profile {
             seed,
             browser_member: None,
             browser_targets: Default::default(),
+            browser_enrollments: Default::default(),
             peers: Vec::new(),
             pending: None,
             manual_lookup: None,
             issue: None,
             issuer_state: None,
+            numeric_attempts: None,
             notification_groups: Vec::new(),
             mesh_paused: false,
             peer_routes: Vec::new(),
@@ -152,12 +162,18 @@ impl Profile {
             || self.seed == [0; 32]
             || self.browser_member.is_some_and(|k| k == [0; 32] || k == self.seed)
             || self.browser_targets.len() > MAX_PEERS
+            || self.browser_enrollments.iter().any(|(server, head)| {
+                *head == [0; 32] || !self.browser_targets.contains_key(server)
+            })
             || self.browser_member.is_none() && !self.browser_targets.is_empty()
             || self.browser_targets.iter().any(|(server, account)| {
                 *account == [0; 32] || server.len() != 64
                     || !server.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             })
             || self.peers.len() > MAX_PEERS
+            || self.numeric_attempts.is_some_and(|n| {
+                self.issuer_state.is_none() || n > crate::device_link::MAX_MATCH_ATTEMPTS
+            })
             || self.issue == Some([0; 16])
             || self.pending.is_some() && self.issue.is_some()
         {
@@ -238,6 +254,32 @@ impl Profile {
         }
         Ok(())
     }
+    #[cfg(any(target_arch = "wasm32", test))]
+    /// Apply to a private candidate copy. Persist before permitting the
+    /// transport step, including a delivery whose network write can fail.
+    pub fn record_numeric_match(
+        &mut self,
+        invitation_id: [u8; 32],
+        step: crate::device_link::MatchStep,
+        now: u64,
+    ) -> bool {
+        use crate::device_link::{Enrollment, MAX_MATCH_ATTEMPTS, MatchStep};
+        let Some(snapshot) = &self.issuer_state else { return false };
+        if self.issue.is_none()
+            || snapshot.invitation.invitation_id != invitation_id
+            || snapshot.invitation.expires_at_unix_ms <= now
+            || !matches!(snapshot.enrollment, Enrollment::Open)
+        {
+            return false;
+        }
+        self.numeric_attempts = match (step, self.numeric_attempts) {
+            (MatchStep::Attempt, Some(n)) if n < MAX_MATCH_ATTEMPTS => Some(n + 1),
+            (MatchStep::Deliver, Some(1..=MAX_MATCH_ATTEMPTS)) => None,
+            _ => return false,
+        };
+        true
+    }
+
     #[cfg(any(target_arch = "wasm32", test))]
     pub fn decode(text: &str) -> Result<Self> {
         if text.is_empty() || text.len() > MAX_BYTES {
@@ -327,6 +369,7 @@ impl Profile {
     pub fn public(&self) -> Value {
         json!({"schema":1,"peers":self.peers.iter().map(|peer| json!({
             "id":hex(&peer.endpoint_id),"certificate":hex(&peer.certificate_sha256),
+            "sharingLabel":sharing_label(peer),
             "label":format!("Bluefin {}",&hex(&peer.endpoint_id)[..8])})).collect::<Vec<_>>(),
             "pending":self.pending.as_ref().map(|p| json!({"phase":p.phase,
                 "expiresAtUnixMs":p.invitation.expires_at_unix_ms}))
@@ -335,6 +378,18 @@ impl Profile {
                 }))),"issuing":self.issue.is_some()})
     }
 }
+// Match the native sharing display. Keep Remote's separate legacy label
+// and never use a short display alias to authorize access.
+#[cfg(any(target_arch = "wasm32", test))]
+fn sharing_label(peer: &Peer) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(peer.endpoint_id)
+        .chain_update(peer.certificate_sha256)
+        .finalize();
+    format!("Bluefin {}", hex(&digest[..6]))
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -354,6 +409,44 @@ mod tests {
         assert!(restored.peers.is_empty());
         restored.issue = Some([3;16]);
         assert!(restored.validate().is_err());
+    }
+
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    #[test]
+    fn numeric_attempts_and_consumption_survive_issuer_restart() {
+        use crate::device_link::{MAX_MATCH_ATTEMPTS, MatchStep::*};
+        use crate::native::{DeviceIdentity, device_link::DeviceLinkHost};
+        let mut profile = Profile::new([43; 32]);
+        let snapshot = DeviceLinkHost::local_invitation(
+            &DeviceIdentity::from_seed(profile.seed).unwrap(),
+            vec!["https://relay.example/".into()],
+            300,
+        ).unwrap();
+        let id = snapshot.invitation.invitation_id;
+        let deadline = snapshot.invitation.expires_at_unix_ms;
+        profile.issue = Some([5; 16]);
+        profile.issuer_state = Some(snapshot);
+        let reload = |p: &Profile| Profile::decode(&p.encode().unwrap()).unwrap();
+        assert!(!reload(&profile).record_numeric_match(id, Attempt, deadline - 1));
+        profile.numeric_attempts = Some(0);
+        assert!(!profile.record_numeric_match(id, Deliver, deadline - 1));
+        assert!(!profile.record_numeric_match([0; 32], Attempt, deadline - 1));
+        assert!(!profile.record_numeric_match(id, Attempt, deadline));
+        for attempt in 1..=MAX_MATCH_ATTEMPTS {
+            assert!(profile.record_numeric_match(id, Attempt, deadline - 1));
+            profile = reload(&profile);
+            assert_eq!(profile.numeric_attempts, Some(attempt));
+            assert!(!profile.public().to_string().contains("numeric_attempts"));
+        }
+        assert!(!profile.record_numeric_match(id, Attempt, deadline - 1));
+        assert!(!profile.record_numeric_match(id, Deliver, deadline));
+        assert!(profile.record_numeric_match(id, Deliver, deadline - 1));
+        profile = reload(&profile);
+        assert!(!profile.record_numeric_match(id, Deliver, deadline - 1));
+        assert!(!profile.record_numeric_match(id, Attempt, deadline - 1));
+        assert!(profile.peers.is_empty());
+        profile.numeric_attempts = Some(MAX_MATCH_ATTEMPTS + 1);
+        assert!(profile.encode().is_err());
     }
 
     fn peer(n: u8) -> Peer {
@@ -410,6 +503,21 @@ mod tests {
             vec![peer(3)]
         );
     }
+    #[test]
+    fn sharing_alias_uses_both_pins_without_revealing_the_endpoint_prefix() {
+        let first = peer(3);
+        let mut second = first;
+        second.endpoint_id[31] ^= 1;
+        let mut rotated = first;
+        rotated.certificate_sha256[31] ^= 1;
+        let mut profile = Profile::new([42; 32]);
+        profile.remember(first).unwrap();
+        let display = profile.public();
+        assert_eq!(display["peers"][0]["sharingLabel"], "Bluefin 505a9c6ac70b");
+        assert_ne!(sharing_label(&first), sharing_label(&second));
+        assert_ne!(sharing_label(&first), sharing_label(&rotated));
+    }
+
     #[test]
     fn duplicate_or_changed_peer_keys_cannot_replace_an_existing_link() {
         let mut value = Profile::new([42; 32]);

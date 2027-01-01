@@ -301,6 +301,25 @@ struct BluefinStorageBackup: Codable, Sendable {
 
     #if BLUEFIN_NATIVE_PERSONAL_REMOTE
     func stopPersonalRemote() { retireRemote() }
+
+    // The browser initiates the paired consent channel and may have no
+    // listening address. Never invent a dialable route for it or relax the
+    // separate Remote checks. A saved route must still pass normal validation.
+    func enrollmentLink(for peer: BluefinDevicePeer, role: PersonalJoinIntent.Role) -> NativeRemoteLink? {
+        guard role == .browser else { return remoteLink(for: peer) }
+        guard let profile, !protectedProfileUnavailable, profile.meshPaused != true,
+              profile.pendingClaim == nil,
+              profile.issueRequestId == nil || profile.issueRequestId == restoredIssuerRequest,
+              profile.peers.contains(peer), !retiringPeers.contains(peer.id),
+              !BluefinMeshRoute.approvedRelays.isEmpty,
+              let relays = try? JSONEncoder().encode(BluefinMeshRoute.approvedRelays) else { return nil }
+        if profile.meshRoutes?.contains(where: {
+            $0.peer == peer && (!$0.relay_urls.isEmpty || !$0.direct_addresses.isEmpty)
+        }) == true {
+            return remoteLink(for: peer)
+        }
+        return NativeRemoteLink(seed: profile.seed, route: Data(), relays: relays)
+    }
     #endif
 
     private func retireRemote() {

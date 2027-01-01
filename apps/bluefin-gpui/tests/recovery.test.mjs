@@ -62,6 +62,22 @@ test('restore rejects extra authority in every portable journal before writing',
   assert.equal(rows.size, 0)
 })
 
+test('portable native receipts must name an existing server and a public enrollment head', async t => {
+  const {profile, records, rows} = await fixture(t)
+  const server = 'af'.repeat(32)
+  const digest = Array(32).fill(4)
+  const device = {...JSON.parse(records[0]), browser_targets: {[server]: digest}}
+  for (const pins of [null, [], {root_seed: digest}, {['ab'.repeat(32)]: digest},
+    {[server]: {root_seed: digest}}, {[server]: Array(32).fill(0)}, {[server]: [1]}]) {
+    records[0] = JSON.stringify({...device, browser_enrollments: pins})
+    await assert.rejects(stage(profile, records), /Invalid record/)
+    assert.equal(rows.size, 0)
+  }
+  records[0] = JSON.stringify({...device, browser_enrollments: {[server]: digest}})
+  await stage(profile, records)
+  assert.deepEqual(await snapshot(profile), records)
+})
+
 test('snapshot refuses unreviewed fields in an existing installation record', async t => {
   const {rows, profile, records} = await fixture(t)
   await stage(profile, records)

@@ -573,8 +573,8 @@ fn current(stamp: u64) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn account_pin(server: &str) -> Option<[u8; 32]> {
-    PROFILE.with(|saved| saved.borrow().as_ref()?.profile.browser_account(server))
+pub(super) fn account_pin(server: &str) -> Option<BrowserPin> {
+    PROFILE.with(|saved| saved.borrow().as_ref()?.profile.browser_pin(server))
 }
 
 pub(super) async fn admit_browser(
@@ -594,7 +594,7 @@ pub(super) async fn admit_browser(
         Duration::from_secs(15),
         profile.admit_browser_library(server, &installation, channel)
     ).await.map_err(|_| mesh_connect::Error::Authentication)??;
-    if account_pin(server) != profile.browser_account(server) {
+    if account_pin(server) != profile.browser_pin(server) {
         return Err(mesh_connect::Error::Authentication);
     }
     Ok(())
@@ -619,9 +619,14 @@ pub(crate) fn update_profile(profile: Profile, remember: bool, suspended: bool) 
             .borrow()
             .values()
             .filter_map(|session| {
-                let pin = profile.browser_account(&session.server_pin)?;
-                (session.membership.is_none()
-                    && account_pin(&session.server_pin).is_none()
+                let pin = profile.browser_pin(&session.server_pin)?;
+                let upgrade = match session.membership {
+                    None => true,
+                    Some((account, None)) => account == pin.0 && pin.1.is_some(),
+                    Some((_, Some(_))) => false,
+                };
+                (upgrade
+                    && account_pin(&session.server_pin) == session.membership
                     && !session.closing.get()
                     && !session.blocked.get())
                     .then(|| (session.clone(), pin))
@@ -2381,7 +2386,7 @@ pub(crate) async fn panel(state: &Value) -> Result<(Value, Vec<crate::connect::D
         let Some(id) = peer["id"].as_str() else {
             continue;
         };
-        let Some(label) = peer["label"].as_str() else {
+        let Some(label) = peer["sharingLabel"].as_str() else {
             continue;
         };
         let matches = |p: Peer| hex(&p.endpoint_id) == id;

@@ -4,13 +4,32 @@ Connect opens the installation's own fin and one-use device code. It does not re
 
 The standalone identity and claim journal have a separate storage namespace from library accounts. Remembered devices use a non-extractable AES-GCM key in IndexedDB and an exclusive Web Lock for the lifetime of the stable endpoint. A second tab cannot take over that identity. The user can choose a temporary installation instead. Opening ordinary public catalog pages does not open this journal.
 
-The journal keeps the exact request and peer identity. Bluefin saves the confirmed peer before sending the final acknowledgement. Closing the page stops the live connection. A saved browser profile can resume an unexpired invitation after a reload. Use **Cancel invitation** to retire an unused code. Existing links and library grants stay intact. Temporary profiles lose their links on reload.
+The journal keeps the exact request and peer identity. Bluefin saves the confirmed peer before sending the final acknowledgement. Closing the page stops the live connection. A saved browser profile can resume an unexpired invitation after a reload. Use **Revoke invitation** to retire an unused code. Existing links and library grants stay intact. Temporary profiles lose their links on reload.
 
 Both people can return to Home while a first invitation waits for the other browser. Reopen the same profiles before expiry. An approved library can reconnect in the background during this wait. Each new library still requires explicit owner approval.
 
 The DOM shell delegates invitation parsing, image decoding, QR rendering, key generation and transport to Rust. Camera/photo, image import and manual code entry all enter the same claim path. The separate library-account connection remains available in Connect.
 
 The platform's exclusive-owner mechanism follows the [Web Locks specification](https://w3c.github.io/web-locks/). It uses conditional acquisition and never steals a live lock or substitutes an expiring timer lease for endpoint ownership.
+
+## Choose who to link
+
+**My device** creates a device link. It grants no library, computer or file access.
+Under **Another person**, choose **Share access** by selecting a library, then
+create a read-only invitation. Use a trusted owner profile with an eligible
+library. Remote control requires separate approval on the computer.
+
+The three digits locate the other screen. Compare all eight characters and
+approve on both devices. Switching away from the browser declines the current
+comparison. Each invitation allows five incoming attempts on the static player,
+including connections that fail before review. The saved profile records attempts
+before authentication and retires the locator before sending the private link.
+If the code is unavailable, share the QR or link privately or issue a new code.
+
+Older invitations with no saved attempt count keep their QR and link only.
+Before rolling a browser back to a version without the attempt counter, finish
+or revoke its active invitation. Older versions reject an unfamiliar journal
+field while that counter remains saved.
 
 ## Share a collection from the browser
 

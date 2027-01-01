@@ -363,6 +363,7 @@ impl Owner {
             let mut next = self.profile.clone();
             next.issue = None;
             next.issuer_state = None;
+            next.numeric_attempts = None;
             self.commit(next).await?;
         }
         Ok(())
@@ -429,6 +430,8 @@ impl Owner {
                 let link = invitation_url(&code)?;
                 value["invitation"] = json!({"code":code,"webLink":link,"expiresAtUnixMs":invite.expires_at_unix_ms,"singleUse":true});
                 value["invitation"]["manualCode"] = manual_code(invite).map_err(failure)?.into();
+                value["invitation"]["numericAvailable"] = self.profile.numeric_attempts
+                    .is_some_and(|n| n < mesh_connect::device_link::MAX_MATCH_ATTEMPTS).into();
                 if let Some(short_code) = short_code {
                     value["invitation"]["shortCode"] = json!(short_code);
                 }
@@ -479,6 +482,10 @@ impl Owner {
         let operation = *uuid::Uuid::new_v4().as_bytes();
         next.issue = Some(operation);
         next.issuer_state = Some(snapshot);
+        #[cfg(feature = "bundled-connect-policy")]
+        {
+            next.numeric_attempts = Some(0);
+        }
         // Consent is a local snapshot of eligible peers. Do not sign in or
         // open a media session to prepare a device invitation.
         if let Some((route, collection, selection)) = viewer {
@@ -551,6 +558,7 @@ impl Owner {
             let mut next = self.profile.clone();
             next.issue = None;
             next.issuer_state = None;
+            next.numeric_attempts = None;
             self.commit(next).await?;
         }
         if self.host.is_none() && self.profile.issuer_state.is_some() {
@@ -1230,6 +1238,44 @@ fn remembered_browser() -> bool {
         && flag("libraryKey").is_some_and(|v| v.is_object())
         && flag("temporary").is_some_and(|v| v.is_undefined() || v.as_bool() == Some(false))
         && flag("passkeyProfile").is_some_and(|v| v.is_undefined() || v.as_bool() == Some(false))
+}
+
+// The listener can be dropped on navigation or timeout. Keep a started
+// journal write alive until the owner is restored, even after cancellation.
+#[cfg(feature = "bundled-connect-policy")]
+pub(crate) async fn commit_numeric_match(
+    invitation_id: [u8; 32],
+    step: mesh_connect::device_link::MatchStep,
+) -> bool {
+    let (done, result) = tokio::sync::oneshot::channel();
+    wasm_bindgen_futures::spawn_local(async move {
+        for _ in 0..100 {
+            if done.is_closed() || ensure_current().is_err() {
+                return;
+            }
+            if !BUSY.with(Cell::get) {
+                break;
+            }
+            n0_future::time::sleep(Duration::from_millis(25)).await;
+        }
+        let Ok(_operation) = Operation::enter() else { return };
+        let Some(mut owner) = OWNER.with(|slot| slot.borrow_mut().take()) else { return };
+        let mut next = owner.profile.clone();
+        let permitted = !next.mesh_paused
+            && !owner.protocols_suspended
+            && owner.host.as_ref().is_none_or(|host| {
+                host.snapshot().is_ok_and(|s| next.issuer_state.as_ref() == Some(&s))
+            })
+            && now_ms().is_ok_and(|now| next.record_numeric_match(invitation_id, step, now))
+            && owner.commit(next).await.is_ok()
+            && ensure_current().is_ok()
+            && owner.host.as_ref().is_none_or(|host| {
+                host.snapshot().is_ok_and(|s| owner.profile.issuer_state.as_ref() == Some(&s))
+            });
+        OWNER.with(|slot| *slot.borrow_mut() = Some(owner));
+        let _ = done.send(permitted);
+    });
+    result.await.unwrap_or(false)
 }
 
 pub async fn dispatch(input: &str, remember: bool) -> Result<Value> {

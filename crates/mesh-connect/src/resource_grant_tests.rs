@@ -317,3 +317,82 @@ fn library_grants_cannot_issue_administration_permits() {
     check::<AccountAdmin>(Scope::AccountAdmin);
     check::<RemoteAdmin>(Scope::RemoteAdmin);
 }
+
+#[test]
+fn every_typed_consumer_requires_its_own_live_operation() {
+    // authorize() and the typed adapters are separate interfaces. Bind each
+    // consumer to an independent wire number, including positive controls.
+    fn check<O: Operation>(tag: u8) {
+        let owner = subject(1);
+        let sibling = Subject {
+            endpoint: [2; 32],
+            ..owner
+        };
+        let grant = Grant {
+            id: [3; 32],
+            issuer: owner,
+            subject: sibling,
+            resource: [4; 32],
+            scope: Scope::decode(tag).unwrap(),
+            generation: 2,
+            not_before_ms: 10,
+            expires_ms: 20,
+        };
+        let live = Liveness::Active { generation: 2 };
+        for (peer, allowed) in [
+            (owner, tag != 3),
+            (sibling, !matches!(tag, 1 | 18)),
+            (subject(3), matches!(tag, 5..=9 | 16 | 17)),
+        ] {
+            let grant = Grant {
+                subject: peer,
+                ..grant
+            };
+            let permits = |record: Grant, now, status| {
+                record
+                    .permit::<O>(owner, peer, grant.resource, now, status)
+                    .map(|permit| permit.resource())
+            };
+            for scope in (1..=21).map(|n| Scope::decode(n).unwrap()) {
+                assert_eq!(
+                    permits(Grant { scope, ..grant }, 10, live),
+                    (allowed && scope == grant.scope).then_some(grant.resource),
+                    "operation {tag} with {scope:?}"
+                );
+            }
+            assert_eq!(permits(grant, 19, live).is_some(), allowed);
+            assert_eq!(permits(grant, 9, live), None);
+            assert_eq!(permits(grant, 20, live), None);
+            for status in [
+                Liveness::Unknown,
+                Liveness::Revoked,
+                Liveness::Active { generation: 1 },
+                Liveness::Active { generation: 3 },
+            ] {
+                assert_eq!(permits(grant, 10, status), None);
+            }
+        }
+    }
+
+    check::<AccountOwner>(1);
+    check::<AccountAdmin>(2);
+    check::<DeviceEnroll>(3);
+    check::<DeviceRevoke>(4);
+    check::<CatalogRead>(5);
+    check::<MediaRead>(6);
+    check::<MediaDownload>(7);
+    check::<MediaModify>(8);
+    check::<LibraryShare>(9);
+    check::<RemoteView>(10);
+    check::<RemoteInput>(11);
+    check::<RemoteClipboard>(12);
+    check::<RemoteFileRead>(13);
+    check::<RemoteFileTransfer>(14);
+    check::<RemoteAdmin>(15);
+    check::<NetworkConnect>(16);
+    check::<StorageCapacity>(17);
+    check::<PrivateFileRead>(18);
+    check::<RemoteAudio>(19);
+    check::<AppPreview>(20);
+    check::<AppControl>(21);
+}

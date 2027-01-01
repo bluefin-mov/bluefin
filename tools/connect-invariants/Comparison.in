@@ -1,0 +1,49 @@
+import Init
+
+-- hax comparison-only subset. No arithmetic or fallible operations.
+abbrev Std.I64 := Int64
+abbrev Std.U64 := UInt64
+abbrev Std.U128 := Fin (2^128)
+local postfix:max "#i64" => (id (α := Int64))
+local postfix:max "#u64" => (id (α := UInt64))
+local postfix:max "#u128" => (id (α := Std.U128))
+abbrev RustM := Id
+abbrev ok (b : Bool) : RustM Bool := b
+
+EXTRACTED
+
+open resource_grant
+
+theorem readOnly (p v : LibraryBinding) (r s : Bool) :
+    p.accepts v r s = true ↔
+    r = false ∧ s = false ∧ p.library ≠ 0 ∧ p.viewer ≠ 0 ∧ p.folder ≠ 0 ∧
+    p.library ≠ p.viewer ∧ p.library = v.library ∧ p.viewer = v.viewer ∧ p.folder = v.folder := by
+  unfold LibraryBinding.accepts
+  simp only [id, ok, bne_iff_ne]
+  repeat' split
+  all_goals simp_all <;> exact decide_eq_true_iff
+
+theorem lease (a b c d : Int64) (p q : UInt64) :
+    narrows_lease (a, b) (c, d) p q = true ↔
+    p > 0 ∧ q ≥ p ∧ a > 0 ∧ c ≥ a ∧ c < d ∧ d ≤ b := by
+  unfold narrows_lease
+  simp only [id, ok]
+  repeat' split
+  all_goals simp_all only [true_and, false_and, and_false]
+  all_goals first | exact decide_eq_true_iff | exact ⟨Bool.false_ne_true, False.elim⟩
+
+theorem chain (a b c d e f : Int64) (p q r : UInt64)
+    (ab : narrows_lease (a,b) (c,d) p q = true)
+    (bc : narrows_lease (c,d) (e,f) q r = true) :
+    narrows_lease (a,b) (e,f) p r = true := by
+  rw [lease] at ab bc ⊢
+  exact ⟨ab.1, UInt64.le_trans ab.2.1 bc.2.1, ab.2.2.1, Int64.le_trans ab.2.2.2.1 bc.2.2.2.1,
+    bc.2.2.2.2.1, Int64.le_trans bc.2.2.2.2.2 ab.2.2.2.2.2⟩
+
+theorem bothResults (a b : Bool) : trust.both_verified a b = (a && b) := by
+  cases a <;> cases b <;> rfl
+
+#print axioms readOnly
+#print axioms lease
+#print axioms chain
+#print axioms bothResults

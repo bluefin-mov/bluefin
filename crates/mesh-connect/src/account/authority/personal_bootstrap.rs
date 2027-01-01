@@ -14,7 +14,8 @@ use std::{
 use zeroize::Zeroize;
 
 const MAX: usize = 128 * 1024;
-const DOMAIN: &str = "native-personal-bootstrap-v1";
+const LEGACY_DOMAIN: &str = "native-personal-bootstrap-v1";
+const DOMAIN: &str = "native-personal-bootstrap-v2";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
@@ -196,7 +197,7 @@ impl Bootstrap {
         let clear = key.open(Record::MemberSecret, &sealed)?;
         let saved: Saved = serde_json::from_slice(&clear).map_err(|_| Error::Authentication)?;
         require(
-            saved.domain == DOMAIN
+            matches!(saved.domain.as_str(), DOMAIN | LEGACY_DOMAIN)
                 && saved.target == trusted
                 && trusted.sequence == 1
                 && saved.installation == PublicKey::of(&installation)?.id()
@@ -205,7 +206,13 @@ impl Bootstrap {
                 && saved.archive == archive,
         )?;
         let recovery = SecretString::from(credential.to_owned());
-        drop(Root::recover(trusted.account, archive, &recovery)?);
+        // Only a sealed v1 transaction on the original installation can
+        // resume with its exact pre-signature kit. Never retry a failed v2.
+        if saved.domain == LEGACY_DOMAIN {
+            recovery::verify_legacy_pending(trusted.account, archive, &recovery)?;
+        } else {
+            drop(Root::recover(trusted.account, archive, &recovery)?);
+        }
         let value = Self {
             saved,
             installation,
@@ -233,7 +240,7 @@ impl Bootstrap {
         let clear = key.open(Record::MemberSecret, &sealed)?;
         let saved: Saved = serde_json::from_slice(&clear).map_err(|_| Error::Authentication)?;
         require(
-            saved.domain == DOMAIN
+            matches!(saved.domain.as_str(), DOMAIN | LEGACY_DOMAIN)
                 && saved.target.sequence == 1
                 && saved.installation == PublicKey::of(&installation)?.id(),
         )?;
@@ -332,4 +339,76 @@ impl Bootstrap {
         self.cleaned.store(cleanup.is_ok(), Ordering::Release);
         Ok(self.saved.target)
     }
+}
+
+#[cfg(all(test, feature = "update-host"))]
+#[test]
+fn only_the_original_sealed_v1_setup_accepts_its_exact_legacy_kit() -> Result<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = dir.join("pending-bootstrap.sealed");
+    let key = VaultKey::generate()?;
+    let installation = DeviceIdentity::generate()?;
+    let (root, _) = Root::create()?;
+    let public = root.public()?;
+    let account = Account::new(public.clone(), public.id())?;
+    let member = DeviceIdentity::generate()?;
+    let request = Request::prepare(account.head(), &member, &installation, Role::Administrator)?;
+    let first = root.approve(&account, Action::Enroll(Box::new(request)))?;
+    let target = Checkpoint {
+        account: account.id(),
+        head: account.verify_change(&first)?,
+        sequence: 1,
+    };
+    let age = age::pq::Identity::generate();
+    let archive = age::encrypt(&age.to_public(), root.0.export_seed().as_ref()).unwrap();
+    let other = age::encrypt(&age.to_public(), root.0.export_seed().as_ref()).unwrap();
+    let credential = age.to_string();
+    let saved = |domain: &str| Saved {
+        domain: domain.to_owned(),
+        member: *member.export_seed(),
+        installation: PublicKey::of(&installation).unwrap().id(),
+        target,
+        root: public.clone(),
+        first: first.clone(),
+        archive: archive.clone(),
+    };
+    let write = |domain: &str| {
+        let clear = Zeroizing::new(serde_json::to_vec(&saved(domain)).unwrap());
+        write_new(&path, &key.seal(Record::MemberSecret, &clear)?)
+    };
+    let resume = |device, bytes: &[u8]| {
+        Bootstrap::reopen(
+            &path,
+            &key,
+            device,
+            target,
+            bytes,
+            credential.expose_secret(),
+        )
+    };
+    write(DOMAIN)?;
+    assert!(resume(installation.clone(), &archive).is_err());
+    std::fs::remove_file(&path).unwrap();
+    write("native-personal-bootstrap-v1")?;
+    assert!(resume(installation.clone(), &other).is_err());
+    assert!(resume(DeviceIdentity::generate()?, &archive).is_err());
+    let setup = resume(installation.clone(), &archive)?;
+    let ledger = dir.join("membership.redb");
+    let copy = VaultKey::from_bytes(Zeroizing::new(*key.for_storage()))?;
+    let pin = setup.commit(
+        &ledger,
+        copy,
+        |p, _| require(p == target),
+        |p| require(p == target),
+    )?;
+    assert!(setup.cleanup_complete());
+    let reopened = Ledger::open(&ledger, key, pin, &installation)?;
+    assert_eq!(reopened.device_id()?, PublicKey::of(&member)?.id());
+    Ok(())
 }

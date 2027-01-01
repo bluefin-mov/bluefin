@@ -187,6 +187,13 @@ impl Vault {
         regular(&path, &lease)?;
         lease.try_lock().map_err(|_|"Another Bluefin process owns this device identity. Close its Connect window and quit that process before retrying.")?;
         let saved = records(&directory)?;
+        // An existing membership binds the original installation. A missing
+        // profile cannot be treated as first use, even if the vault ID is gone.
+        if saved.is_empty()
+            && crate::desktop_credential_store::present(&directory.join("membership.redb"))?
+        {
+            return Err("Restore the saved device profile for this membership.".into());
+        }
         let key = crate::desktop_credential_store::unlock(
             &directory,
             saved
@@ -342,6 +349,28 @@ mod tests {
         assert_eq!(second.profile.seed, seed);
         assert_eq!(second.profile.peers, vec![peer]);
     }
+    #[test]
+    fn a_retained_membership_prevents_silent_installation_replacement() {
+        use mesh_connect::{account::authority::ledger::Ledger, native::DeviceIdentity};
+        let fixture = Fixture::new();
+        let vault = Vault::open_at(fixture.0.clone()).unwrap();
+        let journal = records(&fixture.0).unwrap().pop().unwrap().1;
+        let installation = DeviceIdentity::from_seed(vault.profile.seed).unwrap();
+        let path = fixture.0.join("membership.redb");
+        let key = || crate::desktop_credential_store::current(&fixture.0).unwrap();
+        let (ledger, _) = Ledger::create(&path, key(), &installation).unwrap();
+        let original = ledger.checkpoint();
+        drop((ledger, vault));
+        let saved = fixture.0.join("retained-profile");
+        fs::rename(&journal, &saved).unwrap();
+        assert!(Vault::open_at(fixture.0.clone()).is_err());
+        assert!(records(&fixture.0).unwrap().is_empty());
+        fs::rename(saved, journal).unwrap();
+        let restored = Vault::open_at(fixture.0.clone()).unwrap();
+        let device = DeviceIdentity::from_seed(restored.profile.seed).unwrap();
+        assert!(Ledger::open(&path, key(), original, &device).is_ok());
+    }
+
     #[test]
     fn desktop_journal_corruption_cannot_silently_reset_or_overwrite_identity() {
         let fixture = Fixture::new();

@@ -36,6 +36,22 @@ These steps describe the native setup flow. They do not establish hardware
 qualification, automated recovery on another Mac or synchronization of later
 membership changes across previously linked phones.
 
+## Approve a remembered browser
+
+Use a Mac with an active native administrator and a paired browser. Open the
+intended connected library on the Mac. In **Remote → Personal devices**, choose
+the paired device, then **Review browser**. In the remembered browser's Connect
+panel, choose **Request browser approval** for the Mac. Check both groups of
+the browser label and the library server on the Mac before approving locally.
+Cancellation before confirmation creates no membership. For an interrupted
+approval, return to the same device and repeat the request after recovery.
+
+The receipt pins the signed enrollment for this server. A receiver must
+already have independent custody of the matching history and a separate
+library grant. Upgrade receivers before issuing receipts to updated clients.
+Older receivers reject the new signed proof. There is no unsigned retry.
+The browser gets no administrator or screen rights through this flow.
+
 ## Build and identity
 
 Use the existing Apple build jobs with `BLUEFIN_NATIVE_REMOTE=1` for both

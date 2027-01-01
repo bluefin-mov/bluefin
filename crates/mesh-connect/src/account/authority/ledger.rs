@@ -133,10 +133,46 @@ impl Ledger {
         let root = Root::recover(trusted.account, &kit.archive, &kit.credential)?;
         let replacement = root.approve(&account, Action::Recover(Box::new(request)))?;
         drop(root);
+        Self::install_replacement(path, key, member, installation, account, history, replacement)
+    }
+
+    /// Complete a locally verified replacement without importing an offline
+    /// root. Recheck the named trustees against the independently pinned prior
+    /// history. Never accept a peer's proposed successor as a trust anchor.
+    pub fn restore_with_trustees(
+        path: &Path,
+        key: VaultKey,
+        member: DeviceIdentity,
+        installation: &DeviceIdentity,
+        trusted: Checkpoint,
+        history: History,
+        replacement: Change,
+    ) -> Result<Self> {
+        require(trusted.sequence < LIMIT && replacement.signer != trusted.account)?;
+        let account = history.verify(trusted)?;
+        Self::install_replacement(path, key, member, installation, account, history, replacement)
+    }
+
+    fn install_replacement(
+        path: &Path,
+        key: VaultKey,
+        member: DeviceIdentity,
+        installation: &DeviceIdentity,
+        account: Account,
+        history: History,
+        replacement: Change,
+    ) -> Result<Self> {
+        let Action::Recover(request) = &replacement.action else {
+            return Err(Error::Authentication);
+        };
+        require(
+            request.device == PublicKey::of(&member)?
+                && request.installation == PublicKey::of(installation)?,
+        )?;
         let next = Checkpoint {
-            account: trusted.account,
+            account: account.id(),
             head: account.verify_change(&replacement)?,
-            sequence: trusted.sequence + 1,
+            sequence: history.changes.len() as u64 + 1,
         };
         let records = history.changes.into_iter().chain([replacement]).map(Ok);
         Self::join(path, key, member, installation, next, history.root, records)
@@ -199,8 +235,9 @@ impl Ledger {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        drop(storage(opts.open(path))?);
-        let db = storage(Database::create(path))?;
+        // Keep the exclusively created file open across initialization.
+        let backend = redb::backends::FileBackend::new(storage(opts.open(path))?);
+        let db = storage(Database::builder().create_with_backend(backend))?;
         let mut ledger = Self {
             db,
             key,
@@ -237,6 +274,14 @@ impl Ledger {
             }
         }
         storage(tx.commit())?;
+        #[cfg(unix)]
+        {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            storage(std::fs::File::open(parent).and_then(|dir| dir.sync_all()))?;
+        }
         Ok(ledger)
     }
 
@@ -249,7 +294,13 @@ impl Ledger {
         installation: &DeviceIdentity,
     ) -> Result<Self> {
         require((1..=LIMIT).contains(&expected.sequence))?;
-        require(storage(path.symlink_metadata())?.is_file())?;
+        let metadata = storage(path.symlink_metadata())?;
+        require(metadata.is_file())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            require(metadata.nlink() == 1 && metadata.mode() & 0o077 == 0)?;
+        }
         let db = storage(Database::open(path))?;
         let (account, device) = {
             let tx = storage(db.begin_read())?;
@@ -351,9 +402,11 @@ impl Ledger {
         self.account.review_operation(&self.device, request, now_ms)
     }
     pub fn vote(&self, replacement: &Request) -> Result<Vote> {
+        require(self.sequence < LIMIT)?;
         self.account.vote(&self.device, replacement)
     }
     pub fn replace_with_votes(&self, replacement: Request, votes: Vec<Vote>) -> Result<Change> {
+        require(self.sequence < LIMIT)?;
         self.account
             .replace_with_votes(&self.device, replacement, votes)
     }
@@ -372,6 +425,56 @@ impl Ledger {
     /// successful write to a replica as authorization by the account owner.
     pub fn commit(&mut self, change: &Change) -> Result<Checkpoint> {
         let next = self.successor(change)?;
+        self.append(next, |table| {
+            let bytes = encode(&self.key, next.sequence, change)?;
+            require(storage(table.insert(next.sequence, bytes.as_slice()))?.is_none())
+        })?;
+        self.account.advance(change, next.head);
+        self.sequence = next.sequence;
+        Ok(next)
+    }
+
+    /// Apply only the missing suffix up to an independently trusted target.
+    /// The caller authenticates the channel and serializes advancement of the
+    /// external pin. An incomplete, extra or conflicting record aborts the
+    /// entire transaction, including any otherwise valid prefix.
+    pub fn commit_extension(
+        &mut self,
+        target: Checkpoint,
+        changes: impl IntoIterator<Item = Result<Change>>,
+    ) -> Result<Checkpoint> {
+        require(
+            target.account == self.account.id()
+                && (self.sequence + 1..=LIMIT).contains(&target.sequence),
+        )?;
+        // Only the bounded public membership state is copied. Neither secret
+        // keys nor a second history are needed to validate the next records.
+        let mut candidate = Account {
+            root: self.public_root(),
+            head: self.account.head,
+            devices: self.account.devices.clone(),
+            recovery: self.account.recovery.clone(),
+        };
+        self.append(target, |table| {
+            let mut changes = changes.into_iter();
+            for index in self.sequence + 1..=target.sequence {
+                let change = changes.next().ok_or(Error::Authentication)??;
+                candidate.apply(&change)?;
+                let bytes = encode(&self.key, index, &change)?;
+                require(storage(table.insert(index, bytes.as_slice()))?.is_none())?;
+            }
+            require(changes.next().is_none() && candidate.head() == target.head)
+        })?;
+        self.account = candidate;
+        self.sequence = target.sequence;
+        Ok(target)
+    }
+
+    fn append(
+        &self,
+        next: Checkpoint,
+        write: impl FnOnce(&mut redb::Table<'_, u64, &'static [u8]>) -> Result<()>,
+    ) -> Result<()> {
         let tx = storage(self.db.begin_write())?;
         {
             let mut t = storage(tx.open_table(TABLE))?;
@@ -381,15 +484,11 @@ impl Ledger {
                     decode::<Checkpoint>(&self.key, TIP, current.value())? == self.checkpoint(),
                 )?;
             }
-            let bytes = encode(&self.key, next.sequence, change)?;
-            require(storage(t.insert(next.sequence, bytes.as_slice()))?.is_none())?;
+            write(&mut t)?;
             let tip = encode(&self.key, TIP, &next)?;
             storage(t.insert(TIP, tip.as_slice()))?;
         }
-        storage(tx.commit())?;
-        self.account.advance(change, next.head);
-        self.sequence = next.sequence;
-        Ok(next)
+        storage(tx.commit())
     }
 }
 
@@ -803,19 +902,27 @@ mod tests {
             assert!(other.successor(&change).unwrap() == next);
             let key = local();
             let wrapping = || VaultKey::from_bytes(Zeroizing::new(*key.for_storage())).unwrap();
-            let records = (1..=trusted.sequence)
-                .map(|i| trustee.change(i))
-                .chain([Ok(change)]);
-            let replacement = Ledger::join(
-                &dest,
-                wrapping(),
-                member,
-                &install,
-                next,
-                trustee.public_root(),
-                records,
-            )
-            .unwrap();
+            let restore = |local_member, installation: &DeviceIdentity, approval| {
+                Ledger::restore_with_trustees(
+                    &dest,
+                    wrapping(),
+                    local_member,
+                    installation,
+                    trusted,
+                    trustee.history(trusted.sequence).unwrap(),
+                    approval,
+                )
+            };
+            assert!(restore(fresh(), &install, change.clone()).is_err());
+            assert!(restore(member.clone(), &fresh(), change.clone()).is_err());
+            if threshold == 2 {
+                let mut incomplete = change.clone();
+                incomplete.votes.clear();
+                assert!(restore(member.clone(), &install, incomplete).is_err());
+            }
+            assert!(!dest.exists());
+            let replacement = restore(member, &install, change).unwrap();
+            assert!(replacement.checkpoint() == next);
             drop((trustee, other, replacement));
             std::fs::remove_file(first_path).unwrap();
             std::fs::remove_file(second_path).unwrap();
@@ -1015,3 +1122,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "ledger_sync_tests.rs"]
+mod sync_tests;

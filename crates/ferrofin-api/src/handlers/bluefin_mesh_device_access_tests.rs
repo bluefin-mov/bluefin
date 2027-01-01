@@ -2636,9 +2636,19 @@ async fn mesh_device_access_friend_can_only_introduce_one_read_only_level() {
             ongoing.unwrap();
         }
     }
+    // The device may also have a sponsor session. Clear Now Playing only
+    // for the withdrawn viewers and leave the sponsor's playback alone.
+    f.sessions.add("child", guest.user, &admitted.device_id);
+    f.sessions.add("owner", user, &admitted.device_id);
+    f.sessions.add("other-device", guest.user, "other");
     let a = router(&f, Some(auth(&f, user, false).await));
     let withdraw = "/Bluefin/Accounts/Mesh/DeviceAccess/Withdraw";
+    assert_eq!(post_json(a.clone(), withdraw, input.clone()).await.0, StatusCode::OK);
+    assert!(!f.sessions.contains("child"));
+    assert!(f.sessions.contains("owner"));
+    assert!(f.sessions.contains("other-device"));
     assert_eq!(post_json(a, withdraw, input).await.0, StatusCode::OK);
+    assert_eq!(f.sessions.close_attempts(), ["child"]);
     assert!(
         f.service
             .authorize_stream_part(&c.public_key(), cid, &admitted)
