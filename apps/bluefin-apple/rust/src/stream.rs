@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::{oneshot, Semaphore},
     task::JoinSet,
@@ -553,6 +553,26 @@ async fn serve(
     }
     Ok(())
 }
+// A decoder can issue several range requests while opening a single item.
+// Batch socket reads, retaining bytes after the delimiter in the reader.
+async fn request_headers(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> Result<Vec<u8>> {
+    let mut input = reader.take(16_384);
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        if input.limit() == 0 {
+            return Err(err("Headers too large"));
+        }
+        if input
+            .read_until(b'\n', &mut bytes)
+            .await
+            .map_err(|_| err("Request failed"))?
+            == 0
+        {
+            return Err(err("Request failed"));
+        }
+    }
+    Ok(bytes)
+}
 async fn transfer(
     socket: &mut TcpStream,
     state: &Session,
@@ -560,21 +580,11 @@ async fn transfer(
     started: &mut bool,
     trace: &mut Option<MediaFailure>,
 ) -> Result<()> {
-    let mut bytes = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let b = socket.read_u8().await.map_err(|_| err("Request failed"))?;
-            bytes.push(b);
-            if bytes.len() > 16384 {
-                return Err(err("Headers too large"));
-            }
-            if bytes.ends_with(b"\r\n\r\n") {
-                return Ok(());
-            }
-        }
-    })
-    .await
-    .map_err(|_| err("Header timeout"))??;
+    // Only bodyless GET and HEAD are admitted, with one request per connection.
+    let mut reader = BufReader::with_capacity(2048, &mut *socket);
+    let bytes = tokio::time::timeout(Duration::from_secs(5), request_headers(&mut reader))
+        .await
+        .map_err(|_| err("Header timeout"))??;
     let s = std::str::from_utf8(&bytes).map_err(|_| err("Invalid request"))?;
     let mut lines = s.split("\r\n");
     let first = lines.next().ok_or_else(|| err("Invalid request"))?;

@@ -4,6 +4,38 @@ use std::{
     net::{TcpListener as Listener, TcpStream as Socket},
 };
 pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
+#[tokio::test]
+async fn decoder_headers_stop_at_the_delimiter_across_buffer_boundaries() {
+    let headers = b"GET /0 HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=1-2\r\n\r\n";
+    let tail = b"\x00\xff\r\n\r\n";
+    let wire = [headers.as_slice(), tail.as_slice()].concat();
+    for size in 1..=wire.len() {
+        let mut reader = BufReader::with_capacity(size, wire.as_slice());
+        assert_eq!(request_headers(&mut reader).await.unwrap(), headers);
+        let mut remaining = Vec::new();
+        reader.read_to_end(&mut remaining).await.unwrap();
+        assert_eq!(remaining, tail);
+    }
+}
+
+#[tokio::test]
+async fn decoder_headers_count_the_delimiter_in_the_limit_and_require_completion() {
+    let mut wire = vec![b'a'; 16_380];
+    wire.extend_from_slice(b"\r\n\r\n");
+    assert_eq!(request_headers(&mut wire.as_slice()).await.unwrap(), wire);
+    wire.insert(0, b'a');
+    assert_eq!(
+        request_headers(&mut wire.as_slice()).await.unwrap_err(),
+        "Headers too large"
+    );
+    for mut partial in [b"".as_slice(), b"GET /0 HTTP/1.1\r\n\r", b"\n\n"] {
+        assert_eq!(
+            request_headers(&mut partial).await.unwrap_err(),
+            "Request failed"
+        );
+    }
+}
+
 fn fetch(url: &str, method: &str, extra: &str) -> String {
     let u = Url::parse(url).unwrap();
     let mut s = Socket::connect(("127.0.0.1", u.port().unwrap())).unwrap();
