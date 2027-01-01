@@ -48,9 +48,9 @@ impl View<'_, '_> {
         // Hosted scores have a separate provider catalog. Opening an official
         // channel must never label a particular match as verified.
         self.heading("Broadcasters");
-        let prime = self.pill(Command::Publisher(watch::PRIME_TWITCH), "Check Prime Video on Twitch");
+        let prime = self.pill(Command::Publisher(watch::PRIME_TWITCH), "Try the Twitch player");
         self.add(prime);
-        self.message("Twitch controls live coverage and regional availability.");
+        self.message("Some broadcasts only play on Twitch. Use the game’s broadcaster link to open the provider directly.");
     }
 }
 
@@ -1007,7 +1007,7 @@ impl View<'_, '_> {
                 self.message(t.description.chars().take(220).collect::<String>());
             }
         }
-        if !matched && providers.is_empty() && connected {
+        if !matched && (connected || !providers.is_empty()) {
             self.heading("Where to watch");
         }
         if connected && !matched {

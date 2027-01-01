@@ -106,6 +106,26 @@ final class SportsDiscoveryTests: XCTestCase {
         XCTAssertEqual(state.onThird, true)
         XCTAssertEqual(state.balls, 0)
     }
+    func testDiscoveryPrimeDetailUsesOnlyTheSelectedNFLMatch() throws {
+        let event = try XCTUnwrap(teamFixture().event)
+        let title = "https://www.amazon.com/gp/video/detail/B01234ABCD"
+        let raw = """
+        {"event":{"providerId":"espn","competitionId":"espn:football:nfl","eventId":"99"},
+         "scope":"event","observedAt":"2026-11-29T18:00:00Z","playback":"sourceOnly",
+         "offers":[{"id":"fixture","broadcaster":"Amazon Prime","medium":"television","reportedCountry":"US",
+           "territory":"unverified","carriage":"providerListing","entitlement":"unknown","playback":"sourceOnly",
+           "sourceUrl":"https://www.espn.com/nfl/game/_/gameId/99","watchUrl":"\(title)"}]}
+        """
+        let coverage = try JSONDecoder().decode(SportsDiscoveryCoverage.self, from: Data(raw.utf8))
+        let links = try XCTUnwrap(coverage.primeLinks(request: teamRequest, selected: event, live: false))
+        XCTAssertEqual(links.detail?.absoluteString, title)
+        XCTAssertNil(links.twitch)
+        var other = teamRequest
+        other.eventId = "100"
+        XCTAssertNil(coverage.primeLinks(request: other, selected: event, live: true))
+        XCTAssertNil(coverage.primeLinks(request: request, selected: event, live: true))
+    }
+
     func testCoverageIsEventScopedAndCannotBecomeAPlaybackGrant() throws {
         var raw = fixture()
         let offer: [String: Any] = ["id": "fixture-offer", "broadcaster": "Fixture broadcaster", "medium": "radio",

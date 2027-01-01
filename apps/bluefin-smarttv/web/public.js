@@ -1027,7 +1027,7 @@
         panel.appendChild(element('p','Provider listings do not establish regional availability, subscription access or a playable stream.','muted'));
         if(value.observedAt)panel.appendChild(element('p','ESPN · observed '+value.observedAt,'muted'));
         if(!value.offers.length)panel.appendChild(element('p','No coverage listings were reported for this game.'));
-        value.offers.forEach(function(offer){var row=element('section',undefined,'sports-card');row.appendChild(element('h3',offer.broadcaster+' · '+offer.medium));row.appendChild(element('p',offer.note));var handoff=link(row,'Open provider listing',offer.url);handoff.setAttribute('data-sports-focus','offer:'+offer.id);panel.appendChild(row);});
+        value.offers.forEach(function(offer){var row=element('section',undefined,'sports-card');row.appendChild(element('h3',offer.broadcaster+' · '+offer.medium));row.appendChild(element('p',offer.note));var handoff=link(row,'Open provider listing',offer.url);handoff.setAttribute('data-sports-focus','offer:'+offer.id);if(offer.watchUrl)link(row,offer.watchUrl==='https://www.twitch.tv/primevideo'?'Open on Twitch':'Open on Prime Video',offer.watchUrl);if(offer.twitchUrl&&offer.twitchUrl!==offer.watchUrl)link(row,'Open on Twitch',offer.twitchUrl);if(offer.watchUrl||offer.twitchUrl)row.appendChild(element('p','Opens the provider website. Regional and subscription access may apply.'));panel.appendChild(row);});
       }
       root.appendChild(panel);
     }

@@ -470,7 +470,9 @@ struct SportsEventView: View {
                             if let date = current.dateValue { Label { Text(date, style: .date) + Text(" · ") + Text(date, style: .time) } icon: { Image(systemName: "clock") } }
                             if let venue = current.venue { Label(venue, systemImage: "mappin.and.ellipse") }
                             Text("Scores and game information from ESPN.").font(.caption).foregroundStyle(.secondary)
-                            NavigationLink(destination: SportsGameCoverage(game: current, sports: sports, coverage: (publicLiveDetail ?? detail)?.coverage).bluefinBackNavigation()) {
+                            let report = publicLiveDetail ?? detail
+                            NavigationLink(destination: SportsGameCoverage(game: current, sports: sports,
+                                coverage: report?.coverage, stale: report?.stale ?? true).bluefinBackNavigation()) {
                                 Label("Watch and listen", systemImage: "play.tv")
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 12)

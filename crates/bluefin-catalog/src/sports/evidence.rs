@@ -90,6 +90,54 @@ pub struct BroadcastEvidence {
     pub entitlement: String,
     pub playback: String,
     pub source_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_url: Option<String>,
+}
+
+/// Return the broadcaster's event page, with no tuning or entitlement claim.
+/// Only public provider IDs are mapped. No names, affiliate tags or URL parameters
+/// from a guide are sent to the broadcaster. Unknown events stay unlinked.
+pub fn provider_event_page(
+    league: &str,
+    event_id: &str,
+    broadcaster: &str,
+    country: Option<&str>,
+) -> Option<String> {
+    if league != "nfl"
+        || country != Some("US")
+        || ![
+            "Prime Video",
+            "Amazon Prime Video",
+            "Amazon Prime",
+            "PrimeVideo",
+        ]
+        .iter()
+        .any(|label| broadcaster.trim().eq_ignore_ascii_case(label))
+    {
+        return None;
+    }
+    // 2026 Thursday Night Football, https://www.amazon.com/salp/tnf
+    // Paired by scheduled game, never by the date of a viewer's request.
+    let asin = match event_id {
+        "401872932" => "B0H135G3DX",
+        "401872948" => "B0GQJFN3NC",
+        "401872964" => "B0GZ57JWXN",
+        "401872980" => "B0GKJLXV31",
+        "401872995" => "B0GWRV1F59",
+        "401873010" => "B0H1M26ZLP",
+        "401873023" => "B0H1X7MMLP",
+        "401873037" => "B0H1WKR1CQ",
+        "401873052" => "B0GWXL79L9",
+        "401873066" => "B0GZSNFJWK",
+        "401873083" => "B0GH7DNSZX",
+        "401873096" => "B0H1M7M2PM",
+        "401873109" => "B0H1YFNK21",
+        "401873124" => "B0H1XRVZZ7",
+        "401873140" => "B0GYZ88ZBV",
+        "401873156" => "B0GYHYM912",
+        _ => return None,
+    };
+    Some(format!("https://www.amazon.com/gp/video/detail/{asin}"))
 }
 
 /// Extract only broadcasts in the provider's exact event header. Region is
@@ -143,6 +191,12 @@ pub(super) fn provider_coverage(raw: &Value, event: &Event, now: u64) -> Result<
                 event.league,
                 event.id,
                 offers.len()
+            ),
+            watch_url: provider_event_page(
+                &event.league,
+                &event.id,
+                &broadcaster,
+                reported_country.as_deref(),
             ),
             broadcaster,
             medium: medium.into(),

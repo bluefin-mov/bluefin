@@ -215,6 +215,7 @@ struct SportsGameCoverage: View {
     let game: SportsScoreEvent
     @ObservedObject var sports: SportsStore
     var coverage: SportsCoverageEvidence? = nil
+    var stale = true
     @EnvironmentObject private var store: LibraryStore
     @State private var account: UUID?
     @State private var selected: SportsOption?
@@ -255,6 +256,11 @@ struct SportsGameCoverage: View {
             } footer: {
                 Text("Listings match the teams and scheduled time. Check the channel for game carriage in your region.")
             }
+            if let listing = SportsScoreLeague(rawValue: game.league)?.eventURL(id: game.id) {
+                Section("External links") {
+                    SportsPublisherLinks(prime: coverage?.primeLinks(for: game, stale: stale), listing: listing)
+                }
+            }
             if let evidence = coverage, evidence.matches(game) {
                 coverageSection(evidence, medium: "television", title: "Television")
                 coverageSection(evidence, medium: "online", title: "Online")
@@ -265,7 +271,7 @@ struct SportsGameCoverage: View {
                         Text("ESPN · \(time.formatted(date: .abbreviated, time: .shortened))")
                             .font(.caption).foregroundStyle(BluefinStyle.secondaryText)
                     }
-                    Text("Provider listings do not establish regional access or subscription entitlement. Source links open information about this game.")
+                    Text("Provider listings do not establish regional access or subscription entitlement.")
                         .font(.caption).foregroundStyle(BluefinStyle.secondaryText)
                 }
             } else {
@@ -311,9 +317,6 @@ struct SportsGameCoverage: View {
                             Text(details.joined(separator: " · "))
                                 .font(.caption).foregroundStyle(BluefinStyle.secondaryText)
                         }
-                        if let url = offer.sourceURL(for: game) {
-                            Link("Open game source", destination: url)
-                        }
                     }.accessibilityIdentifier("publicSportsCoverage-" + offer.id)
                 }
                 if offers.isEmpty {
@@ -322,5 +325,49 @@ struct SportsGameCoverage: View {
                 }
             }
         }
+    }
+}
+
+struct SportsPublisherLinks: View {
+    let prime: SportsPrimeLinks?
+    let listing: URL
+
+    var body: some View {
+        if let url = prime?.detail {
+            SportsPublisherLink(title: "Open game on Prime Video", url: url)
+        }
+        if let url = prime?.twitch {
+            SportsPublisherLink(title: "Open Prime Video channel on Twitch", url: url)
+        }
+        SportsPublisherLink(title: "View event listing on ESPN", url: listing)
+    }
+}
+
+private struct SportsPublisherLink: View {
+    let title: LocalizedStringKey
+    let url: URL
+    #if os(tvOS)
+    @State private var showingCode = false
+    #endif
+
+    var body: some View {
+        #if os(tvOS)
+        Button { showingCode = true } label: {
+            Label(title, systemImage: "qrcode")
+        }
+        .sheet(isPresented: $showingCode) {
+            VStack(spacing: 24) {
+                Text(title).font(.title2.bold())
+                BluefinQrCode(text: url.absoluteString, compactControls: true, maximumArtworkWidth: 340)
+                Text("Scan to open on your phone.").font(.headline)
+                if let host = url.host, let destination = ProviderDestination.validated(name: host, rawURL: url.absoluteString) {
+                    ProviderHandoffButton(destination: destination, label: "Open on Apple TV")
+                }
+                Button("Done") { showingCode = false }
+            }
+        }
+        #else
+        Link(destination: url) { Label(title, systemImage: "arrow.up.right.square") }
+        #endif
     }
 }

@@ -427,6 +427,41 @@ struct SportsCompetitionCapability: Decodable, Sendable {
     }
 }
 
+protocol SportsBroadcastOffer {
+    var broadcaster: String { get }
+    var medium: String { get }
+    var reportedCountry: String? { get }
+    var watchUrl: String? { get }
+}
+
+/// External handoffs only. The server matches the event against the provider
+/// schedule. A broadcaster name alone can identify a channel, never a title.
+struct SportsPrimeLinks: Sendable {
+    static let channel = "https://www.twitch.tv/primevideo"
+    let detail: URL?
+    let twitch: URL?
+
+    static func detailURL(_ raw: String) -> URL? {
+        guard raw.utf8.count <= 80,
+              raw.range(of: #"\Ahttps://www\.(?:primevideo\.com/detail/[A-Z0-9]{26}|amazon\.com/gp/video/detail/B0[A-Z0-9]{8})\z"#,
+                        options: .regularExpression) != nil else { return nil }
+        return URL(string: raw)
+    }
+
+    init?<Offer: SportsBroadcastOffer>(offers: [Offer], live: Bool) {
+        let prime = offers.filter { offer in
+            guard let country = offer.reportedCountry, country == "US" || country == "us",
+                  ["television", "online", "unknown"].contains(offer.medium) else { return false }
+            let name = offer.broadcaster.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return ["prime video", "amazon prime video", "amazon prime", "primevideo"].contains(name)
+        }
+        guard !prime.isEmpty else { return nil }
+        let matches = Set(prime.compactMap { $0.watchUrl.flatMap(Self.detailURL) })
+        detail = matches.count == 1 ? matches.first : nil
+        twitch = live ? URL(string: Self.channel) : nil
+    }
+}
+
 struct SportsCoverageEvidence: Decodable, Sendable {
     struct Event: Decodable, Sendable {
         let providerId: String
@@ -435,7 +470,8 @@ struct SportsCoverageEvidence: Decodable, Sendable {
         let homeId: String
         let awayId: String
     }
-    struct Offer: Decodable, Identifiable, Sendable {
+    struct Offer: Decodable, Identifiable, Sendable, SportsBroadcastOffer {
+        let watchUrl: String?
         let id: String
         let broadcaster: String
         let medium: String
@@ -468,6 +504,12 @@ struct SportsCoverageEvidence: Decodable, Sendable {
             && offers.count <= 32 && Set(offers.map(\.id)).count == offers.count
             && SportsScoreDate.parse(observedAt) != nil
     }
+    func primeLinks(for game: SportsScoreEvent, stale: Bool) -> SportsPrimeLinks? {
+        guard game.league == "nfl", matches(game) else { return nil }
+        return SportsPrimeLinks(offers: offers.filter { $0.sourceURL(for: game) != nil },
+                                live: game.isLive && !stale)
+    }
+
     func listings(for game: SportsScoreEvent, medium: String) -> [Offer] {
         guard matches(game) else { return [] }
         return offers.filter { $0.medium == medium && $0.sourceURL(for: game) != nil }

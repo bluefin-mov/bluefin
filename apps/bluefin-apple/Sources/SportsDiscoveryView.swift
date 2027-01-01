@@ -183,7 +183,11 @@ private struct SportsDiscoveryPage: View {
                             }
                         }
                         if let contest = response.contest { contestDetail(contest, response: response) }
-                        if let coverage = response.coverage { coverageView(coverage, event: event) }
+                        if let coverage = response.coverage {
+                            let status = response.contest?.status ?? event.status
+                            let live = status.state == "in" && status.completed != true
+                            coverageView(coverage, event: event, live: live && !response.isStale && !feed.isStale)
+                        }
                     }
                     HStack {
                         Text(response.isStale || feed.isStale ? "Last available ESPN response" : "ESPN")
@@ -392,20 +396,20 @@ private struct SportsDiscoveryPage: View {
         }
 
     }
-    private func coverageView(_ value: SportsDiscoveryCoverage, event: SportsDiscoveryEvent) -> some View {
+    private func coverageView(_ value: SportsDiscoveryCoverage, event: SportsDiscoveryEvent, live: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Event coverage").font(.title3.bold())
             Text("These are listings for the parent event. They do not verify every session, your region, subscription access, or an in-app radio stream.")
                 .font(.caption).foregroundStyle(.secondary)
+            if let listing = SportsDiscoveryValidation.eventURL(event.sourceUrl, eventId: event.id, competitionId: request.competitionId) {
+                SportsPublisherLinks(prime: value.primeLinks(request: request, selected: event, live: live), listing: listing)
+            }
             if value.offers.isEmpty { Text("No broadcaster listings were reported for this event.").font(.callout) }
             ForEach(value.offers) { offer in
                 VStack(alignment: .leading, spacing: 4) {
                     Text(offer.broadcaster).font(.headline)
                     Text(([offer.medium] + [offer.reportedCountry.map { "Reported country: " + $0 }, offer.market, offer.language].compactMap { $0 }).joined(separator: " · "))
                         .font(.caption).foregroundStyle(.secondary)
-                    if let url = SportsDiscoveryValidation.eventURL(offer.sourceUrl, eventId: event.id, competitionId: request.competitionId) {
-                        Link("View publisher listing", destination: url)
-                    }
                 }
             }
         }

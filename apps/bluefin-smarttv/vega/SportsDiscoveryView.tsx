@@ -288,6 +288,14 @@ export function SportsDiscoveryView({client, palette, backAction, onOpenSource, 
       return onOpenSource(exact, () => currentScreen() && client.revision === own
         && discovery.openEventLink(window, offer) === exact);
     });
+    const provider = (offer:any, twitch:boolean) => discovery.openEventLink(window,offer)
+      ? discovery.model.providerWatchLink(twitch?'https://www.twitch.tv/primevideo':offer.watchUrl,
+          input.competitionId,offer.broadcaster,offer.reportedCountry,window.latest?.event?.status?.state) : null;
+    const openProvider = (offer:any, twitch:boolean) => takeAction(() => {
+      const url=provider(offer,twitch),own=client.revision;
+      if(!url)throw Error('This provider link changed.');
+      return onOpenSource(url,()=>currentScreen()&&client.revision===own&&provider(offer,twitch)===url);
+    });
     return <View style={{marginVertical:12}}>
       <Text accessibilityRole="header" style={{color:palette.text, fontSize:25}}>Where to watch and listen</Text>
       {onConnectedSports && button('connected-coverage', 'Check your connected Sports guide', takeAction(onConnectedSports))}
@@ -298,7 +306,10 @@ export function SportsDiscoveryView({client, palette, backAction, onOpenSource, 
       {value?.offers?.map((offer:any) => <View key={offer.id} style={{marginVertical:6}}>
         <Text style={{color:palette.text, fontSize:21}}>{compact(offer.broadcaster, offer.medium)}</Text>
         {!!language(offer) && <Text style={{color:palette.muted, fontSize:17}}>Reported market {language(offer)}</Text>}
-        {button('offer-' + offer.id, 'Open listing for ' + offer.broadcaster, open(offer))}
+        {button('offer-' + offer.id, 'View publisher listing for ' + offer.broadcaster, open(offer))}
+        {!!provider(offer,false)&&button('provider-'+offer.id,'Open on Prime Video',openProvider(offer,false))}
+        {!!provider(offer,true)&&provider(offer,true)!==provider(offer,false)&&button('twitch-'+offer.id,'Open on Twitch',openProvider(offer,true))}
+        {(provider(offer,false)||provider(offer,true))&&<Text style={{color:palette.muted}}>Opens the provider website. Regional and subscription access may apply.</Text>}
       </View>)}
       {source && button('event-source', 'Open ESPN event page', open())}
     </View>;

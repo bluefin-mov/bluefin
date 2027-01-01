@@ -398,7 +398,8 @@ internal data class DiscoveryContest(val id: String, val kind: String, val name:
     }
 }
 internal data class DiscoveryOffer(val id: String, val broadcaster: String, val medium: String,
-    val country: String?, val market: String?, val language: String?, val sourceUrl: String)
+    val country: String?, val market: String?, val language: String?, val sourceUrl: String,
+    val watchUrl: String? = null, val twitchUrl: String? = null)
 internal data class DiscoveryCoverage(val observedAt: String, val offers: List<DiscoveryOffer>) {
     companion object {
         fun parse(value: JSONObject, request: PublicSportsDiscoveryRequest, event: DiscoveryEvent): DiscoveryCoverage {
@@ -414,7 +415,11 @@ internal data class DiscoveryCoverage(val observedAt: String, val offers: List<D
                 DiscoveryContract.eventURL(source, requireNotNull(request.competitionId), event.id)
                 DiscoveryOffer(id, requireNotNull(DiscoveryContract.text(it, "broadcaster", 160)), medium,
                     DiscoveryContract.text(it, "reportedCountry", 2, true)?.also { country -> require(country.matches(Regex("[A-Z]{2}"))) },
-                    DiscoveryContract.text(it, "market", 64, true), DiscoveryContract.text(it, "language", 16, true), source)
+                    DiscoveryContract.text(it, "market", 64, true), DiscoveryContract.text(it, "language", 16, true), source,
+                    sportsProviderWatchUrl(it.opt("watchUrl") as? String, request.competitionId,
+                        it.optString("broadcaster"), it.optString("reportedCountry"), event.status.state),
+                    sportsProviderWatchUrl("https://www.twitch.tv/primevideo", request.competitionId,
+                        it.optString("broadcaster"), it.optString("reportedCountry"), event.status.state))
             }
             require(offers.map { it.id }.distinct().size == offers.size)
             return DiscoveryCoverage(requireNotNull(DiscoveryContract.time(value, "observedAt", false)), offers)

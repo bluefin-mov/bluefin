@@ -47,7 +47,8 @@ import UIKit
         guard url.absoluteString.utf8.count <= 2048, url.scheme == "https", url.user == nil,
               url.password == nil, url.port == nil, url.fragment == nil,
               !url.path.contains(".."), !url.path.contains("\\") else { return false }
-        if sportsDestinations.contains(url.absoluteString) { return true }
+        if sportsDestinations.contains(url.absoluteString) || url.absoluteString == SportsPrimeLinks.channel
+            || SportsPrimeLinks.detailURL(url.absoluteString) != nil { return true }
         if availabilityLinks.contains(where: { url.absoluteString.range(of: $0, options: .regularExpression) != nil }) {
             return true
         }

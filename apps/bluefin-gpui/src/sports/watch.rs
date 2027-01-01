@@ -64,7 +64,10 @@ fn destination(name: &str, nfl: bool) -> Option<&'static str> {
         "abc" | "espn" | "espn2" | "espnu" | "espn+" | "espn deportes" | "espnews"
         | "sec network" | "acc network" => Some("https://www.espn.com/watch/"),
         "netflix" => Some("https://www.netflix.com/"),
-        "prime video" | "amazon prime video" => Some("https://www.primevideo.com/"),
+        "prime video" | "amazon prime video" | "amazon prime" | "primevideo" if nfl => {
+            Some("https://www.amazon.com/salp/tnf")
+        }
+        "prime video" | "amazon prime video" | "amazon prime" | "primevideo" => Some("https://www.primevideo.com/"),
         "peacock" => Some("https://www.peacocktv.com/sports"),
         "paramount+" => Some("https://www.paramountplus.com/live-tv/"),
         "apple tv" | "apple tv+" | "mls season pass" => Some("https://tv.apple.com/"),
@@ -110,6 +113,7 @@ pub(super) fn links(base: &Value, country: Option<&str>) -> Vec<Link> {
     let mut result = Vec::new();
     let offers = list(&base["coverage"], "offers");
     let mut seen = std::collections::HashSet::new();
+    let mut us_prime = false;
     // Prefer the detailed listing to the duplicate name in the TV summary.
     let mut sorted: Vec<_> = offers.iter().collect();
     sorted.sort_by_key(|o| {
@@ -159,6 +163,19 @@ pub(super) fn links(base: &Value, country: Option<&str>) -> Vec<Link> {
         } else {
             None
         };
+        // Reconstruct the destination from the event. A detached response
+        // cannot redirect the viewer with a URL copied from a different game.
+        if nfl && code == "US" && provider == Some("https://www.amazon.com/salp/tnf") {
+            us_prime = true;
+            if let Some(url) = bluefin_catalog::sports::provider_event_page(
+                "nfl", text(&base["event"], "id"), name, Some(code)
+            ) {
+                if !result.iter().any(|row: &Link| row.url == url) {
+                    result.push(Link::listing(&title, "Open game on Prime Video", url));
+                }
+                continue;
+            }
+        }
         if let Some(url) = provider {
             result.push(Link::listing(&title, "Open provider", url.into()));
         } else if let Some(url) = source {
@@ -167,10 +184,12 @@ pub(super) fn links(base: &Value, country: Option<&str>) -> Vec<Link> {
     }
     if nfl {
         if country.is_none_or(|c| c == "US")
-            && base["contest"]["status"]["state"] != "post"
-            && result.iter().any(|link| link.url == "https://www.primevideo.com/")
+            && us_prime
+            && base["stale"] != true
+            && matches!(base["contest"]["status"]["state"].as_str()
+                .or_else(|| base["event"]["status"]["state"].as_str()), Some("in" | "live" | "in_progress"))
         {
-            result.push(Link::listing("Prime Video on Twitch", "Check live coverage", PRIME_TWITCH.into()));
+            result.push(Link::listing("Prime Video on Twitch", "Open on Twitch", PRIME_TWITCH.into()));
         }
         result.push(Link::listing(
             "NFL local TV & streaming",
@@ -250,7 +269,16 @@ fn prime_football_is_a_provider_option_and_cannot_attest_tuner_playback() {
         "coverage":{"offers":[{"broadcaster":"Prime Video","reportedCountry":"US"}]}});
     let count = |base: &Value, country| links(base, Some(country)).iter()
         .filter(|l| l.url == PRIME_TWITCH).count();
+    assert_eq!(count(&data, "US"), 0);
+    data["event"] = json!({"id":"401873156"});
+    data["coverage"]["offers"][0]["watchUrl"] = json!("https://example.test/other");
+    data["contest"]["status"]["state"] = json!("in");
+    let rows = links(&data, Some("US"));
+    assert_eq!(rows[0].url, "https://www.amazon.com/gp/video/detail/B0GYHYM912");
     assert_eq!(count(&data, "US"), 1);
+    data["stale"] = json!(true);
+    assert_eq!(count(&data, "US"), 0);
+    data["stale"] = json!(false);
     assert_eq!(count(&data, "CA"), 0);
     data["contest"]["status"]["state"] = json!("post");
     assert_eq!(count(&data, "US"), 0);

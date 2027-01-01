@@ -351,12 +351,12 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
     },30000);
     return()=>{clearInterval(timer);owner.cancel();setBusy(false);};
   },[section,sportsMode,foreground,game?.selection?.id,game?.selection?.league,revision,gameRefresh]);
-  async function openSportsListing(offer:any){
+  async function openSportsListing(offer:any, destination:string = offer.url){
     const selected=gameRef.current,own=serial.current,revision=client.revision;
     if(!selected)return;
     const checked=sports.presentation(selected.feed,selected.selection);
-    if(!checked.offers.some((value:any)=>value.url===offer.url&&value.broadcaster===offer.broadcaster&&value.medium===offer.medium))throw Error('This coverage listing changed.');
-    await onYouTubeOpen(offer.url,()=>mounted.current&&gameRef.current===selected&&serial.current===own&&client.revision===revision&&AppState.currentState==='active');
+    if(!checked.offers.some((value:any)=>value.url===offer.url&&value.broadcaster===offer.broadcaster&&value.medium===offer.medium&&[value.url,value.watchUrl,value.twitchUrl].includes(destination)))throw Error('This coverage listing changed.');
+    await onYouTubeOpen(destination,()=>mounted.current&&gameRef.current===selected&&serial.current===own&&client.revision===revision&&AppState.currentState==='active');
   }
   function reportedSports(coverageOnly:boolean){
     const value=sports.presentation(game.feed,game.selection);
@@ -371,7 +371,10 @@ export function PublicCatalogView({client,palette,onPlay,onYouTubeOpen,onConnect
         {!!value.observedAt&&<Text style={{color:palette.muted,fontSize:16}}>ESPN · observed {value.observedAt}</Text>}
         {value.offers.map((offer:any)=><View key={offer.id} style={{marginVertical:12}}>
           <Text style={{color:palette.text,fontSize:22}}>{offer.broadcaster} · {offer.medium}</Text><Text style={{color:palette.muted,fontSize:18}}>{offer.note}</Text>
-          {control('Open provider listing: '+offer.broadcaster,()=>void action(()=>openSportsListing(offer)))}
+          {control('View publisher listing: '+offer.broadcaster,()=>void action(()=>openSportsListing(offer)))}
+          {!!offer.watchUrl&&control('Open on Prime Video',()=>void action(()=>openSportsListing(offer,offer.watchUrl)))}
+          {!!offer.twitchUrl&&offer.twitchUrl!==offer.watchUrl&&control('Open on Twitch',()=>void action(()=>openSportsListing(offer,offer.twitchUrl)))}
+          {(offer.watchUrl||offer.twitchUrl)&&<Text style={{color:palette.muted}}>Opens the provider website. Regional and subscription access may apply.</Text>}
         </View>)}{!value.offers.length&&<Text style={{color:palette.muted}}>No coverage listings were reported for this game.</Text>}</>}
     </View>;
   }

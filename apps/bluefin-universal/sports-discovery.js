@@ -201,6 +201,13 @@ function eventLink(raw,competitionId,eventId){
  if(url.search||!parts.some((part,index)=>['gameId','eventId','id'].includes(part)&&parts[index+1]===eventId))return null;
  return url.href;
 }
+function providerWatchLink(raw,competition,broadcaster,country,state){
+ if(competition!=='espn:football:nfl'||String(country||'').toLowerCase()!=='us'||
+  !['prime video','amazon prime video','amazon prime','primevideo'].includes(String(broadcaster||'').trim().toLowerCase()))return null;
+ if(typeof raw!=='string'||raw!==raw.trim())return null;
+ if(/^https:\/\/www\.primevideo\.com\/detail\/[A-Z0-9]{26}$/.test(raw)||/^https:\/\/www\.amazon\.com\/gp\/video\/detail\/B0[A-Z0-9]{8}$/.test(raw))return raw;
+ return raw==='https://www.twitch.tv/primevideo'&&['in','live','in_progress'].includes(String(state||'').toLowerCase())?raw:null;
+}
 function coverage(value,input,selectedEvent){
  if(value==null)return null;
  if(value.scope!=='event'||value.playback!=='sourceOnly'||value.event?.providerId!=='espn'||
@@ -503,7 +510,7 @@ function visualState(input,envelope){
  return result.field||result.baseball?result:null;
 }
 
-const api={followTarget,followKey,legacyFollowKey,legacyFollowTarget,validateFollowTargets,followed,followedTargets,followCount,editFollow,visualState,PAGE,MAX_PAGES,OPS,competitionKey,day,request,preparedURL,competition,event,contest,participant,page,coverage,eventLink,summaryFields,equalPlay,create,selection,statusText};
+const api={followTarget,followKey,legacyFollowKey,legacyFollowTarget,validateFollowTargets,followed,followedTargets,followCount,editFollow,visualState,PAGE,MAX_PAGES,OPS,competitionKey,day,request,preparedURL,competition,event,contest,participant,page,coverage,eventLink,providerWatchLink,summaryFields,equalPlay,create,selection,statusText};
 const root=typeof window!=='undefined'?window:typeof globalThis!=='undefined'?globalThis:null;
 if(root)root.BluefinSportsDiscovery=api;if(typeof module!=='undefined'&&module.exports)module.exports=api;
 })();

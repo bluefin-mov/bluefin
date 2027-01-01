@@ -477,8 +477,15 @@ internal object SportsShortcuts {
                                         Text(offer.broadcaster + " · " + offer.medium)
                                         Text(offer.note, style = MaterialTheme.typography.bodySmall)
                                         TextButton(onClick = { runCatching { uri.openUri(offer.sourceUrl) }.onFailure { sourceProblem = true } }) {
-                                            Text("Open provider listing")
+                                            Text("View publisher listing")
                                         }
+                                        offer.watchUrl?.let { url ->
+                                            TextButton(onClick = { runCatching { uri.openUri(url) }.onFailure { sourceProblem = true } }) { Text(if (url == "https://www.twitch.tv/primevideo") "Open on Twitch" else "Open on Prime Video") }
+                                        }
+                                        offer.twitchUrl?.takeIf { it != offer.watchUrl }?.let { url ->
+                                            TextButton(onClick = { runCatching { uri.openUri(url) }.onFailure { sourceProblem = true } }) { Text("Open on Twitch") }
+                                        }
+                                        if (offer.watchUrl != null || offer.twitchUrl != null) Text("Opens the provider website. Regional and subscription access may apply.")
                                     }
                                     if (sourceProblem) Text("This device could not open the provider page.")
                                 } else Text("The provider has not supplied event-specific broadcast listings.")

@@ -5,6 +5,13 @@
   else root.BluefinSports = api;
 }(typeof window === 'object' ? window : globalThis, function () {
   'use strict';
+function providerWatchLink(raw,competition,broadcaster,country,state){
+ if(competition!=='espn:football:nfl'||String(country||'').toLowerCase()!=='us'||
+  !['prime video','amazon prime video','amazon prime','primevideo'].includes(String(broadcaster||'').trim().toLowerCase()))return null;
+ if(typeof raw!=='string'||raw!==raw.trim())return null;
+ if(/^https:\/\/www\.primevideo\.com\/detail\/[A-Z0-9]{26}$/.test(raw)||/^https:\/\/www\.amazon\.com\/gp\/video\/detail\/B0[A-Z0-9]{8}$/.test(raw))return raw;
+ return raw==='https://www.twitch.tv/primevideo'&&['in','live','in_progress'].includes(String(state||'').toLowerCase())?raw:null;
+}
   var PATHS = {nhl:'hockey/nhl',nfl:'football/nfl',nba:'basketball/nba',mlb:'baseball/mlb',wnba:'basketball/wnba',epl:'soccer/eng.1',mls:'soccer/usa.1'};
   var SPORTS = {nhl:'hockey',nfl:'football',nba:'basketball',mlb:'baseball',wnba:'basketball',epl:'soccer',mls:'soccer'};
   var PLAY_FIELDS = ['id','text','period','clock','homeScore','awayScore','scoring','teamId'];
@@ -135,13 +142,15 @@
            offer.entitlement!=='unknown'||offer.playback!=='sourceOnly'||['television','radio','online','unknown'].indexOf(offer.medium)<0)
           throw Error('Invalid provider coverage listing.');
         var key=text(offer.id,256);if(seen[key])throw Error('Repeated provider coverage listing.');seen[key]=true;
-        var country=optional(offer,'reportedCountry',2);if(country!=null&&!/^[A-Z]{2}$/.test(country))throw Error('Invalid reported region.');
+        var country=optional(offer,'reportedCountry',2);if(country!=null&&!/^[A-Za-z]{2}$/.test(country))throw Error('Invalid reported region.');
         var note=[optional(offer,'market',64),country==null?null:'Reported region: '+country,optional(offer,'language',16),'Access and territory unverified'].filter(Boolean).join(' · ');
-        offers.push({id:key,broadcaster:text(offer.broadcaster,160),medium:offer.medium,note:note,url:link});
+        offers.push({id:key,broadcaster:text(offer.broadcaster,160),medium:offer.medium,note:note,url:link,
+          watchUrl:providerWatchLink(offer.watchUrl,'espn:'+PATHS[league].replace('/',':'),offer.broadcaster,country,event.status.state),
+          twitchUrl:providerWatchLink('https://www.twitch.tv/primevideo','espn:'+PATHS[league].replace('/',':'),offer.broadcaster,country,event.status.state)});
       });
     }
     return {rows:rows,offers:offers,observedAt:observedAt,updatedAt:updatedAt,stale:stale,phase:eventPhase,
       freshness:stale?'Saved provider response — refresh for current state.':'Updated from ESPN · '+updatedAt};
   }
-  return {presentation:presentation};
+  return {presentation:presentation,providerWatchLink:providerWatchLink};
 }));

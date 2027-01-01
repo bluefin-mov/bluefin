@@ -122,7 +122,16 @@ data class PublicSportsEvent(val id: String, val league: PublicSportsLeague, val
     }
 }
 
-data class PublicSportsCoverage(val broadcaster: String, val medium: String, val note: String, val sourceUrl: String)
+/** Provider handoffs are external pages; they carry no in-app playback rights. */
+internal fun sportsProviderWatchUrl(raw: String?, competition: String?, broadcaster: String?, country: String?, state: String?): String? {
+    if (competition != "espn:football:nfl" || !country.equals("US", true) ||
+        broadcaster?.trim()?.lowercase() !in setOf("prime video", "amazon prime video", "amazon prime", "primevideo")) return null
+    if (raw?.matches(Regex("https://www\\.primevideo\\.com/detail/[A-Z0-9]{26}")) == true) return raw
+    if (raw?.matches(Regex("https://www\\.amazon\\.com/gp/video/detail/B0[A-Z0-9]{8}")) == true) return raw
+    return raw?.takeIf { it == "https://www.twitch.tv/primevideo" && state?.lowercase() in setOf("in", "live", "in_progress") }
+}
+
+data class PublicSportsCoverage(val broadcaster: String, val medium: String, val note: String, val sourceUrl: String, val watchUrl: String? = null, val twitchUrl: String? = null)
 data class PublicSportsDetail(val rows: List<Pair<String, String>>, val offers: List<PublicSportsCoverage>,
     val coverageObservedAt: String?) {
     companion object {
@@ -246,7 +255,11 @@ data class PublicSportsDetail(val rows: List<Pair<String, String>>, val offers: 
                         sportsText(offer, "reportedCountry", 128, true)?.let { "Reported region: $it" },
                         sportsText(offer, "language", 128, true))
                     PublicSportsCoverage(requireNotNull(sportsText(offer, "broadcaster", 256)), medium,
-                        (notes + "Access and territory unverified").joinToString(" · "), link)
+                        (notes + "Access and territory unverified").joinToString(" · "), link,
+                        sportsProviderWatchUrl(offer.opt("watchUrl") as? String, "espn:$providerPath".replace('/', ':'),
+                            offer.optString("broadcaster"), offer.optString("reportedCountry"), event.status.state),
+                        sportsProviderWatchUrl("https://www.twitch.tv/primevideo", "espn:$providerPath".replace('/', ':'),
+                            offer.optString("broadcaster"), offer.optString("reportedCountry"), event.status.state))
                 }
             }.orEmpty()
             return PublicSportsDetail(rows, offers, observedAt)

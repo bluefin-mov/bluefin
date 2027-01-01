@@ -5492,7 +5492,14 @@ function discoveryCoverage(value,input,event){
   link.dataset.focusKey='sports-listing|'+input.eventId+'|'+offer.id;
   entry.append(node('h3',offer.broadcaster+' · '+offer.medium));
   const labels=[offer.market,offer.reportedCountry?'Reported region: '+offer.reportedCountry:null,offer.language,'Access and territory unverified'].filter(Boolean);
-  entry.append(node('p',labels.join(' · '),'secondary'),link);box.append(entry);
+  entry.append(node('p',labels.join(' · '),'secondary'),link);
+  const provider=module.providerWatchLink(offer.watchUrl,input.competitionId,offer.broadcaster,offer.reportedCountry,event?.status?.state);
+  const twitch=module.providerWatchLink('https://www.twitch.tv/primevideo',input.competitionId,offer.broadcaster,offer.reportedCountry,event?.status?.state);
+  for(const [url,label] of new Map([[provider,provider==='https://www.twitch.tv/primevideo'?'Open on Twitch':'Open on Prime Video'],[twitch,'Open on Twitch']]))if(url){
+   const handoff=node('a',label);handoff.href=url;handoff.target='_blank';handoff.rel='noopener noreferrer';handoff.referrerPolicy='no-referrer';entry.append(handoff);
+  }
+  if(provider||twitch)entry.append(node('p','Opens the provider website. Regional and subscription access may apply.','secondary'));
+  box.append(entry);
  }
  box.append(node('small','Observed '+new Date(report.observedAt).toLocaleString()));return box;
 }
@@ -5999,6 +6006,13 @@ function sportsStandings(route){
   }table.append(body);card.append(table);panel.append(card);
  }return panel;
 }
+function sportsProviderWatchLink(raw,competition,broadcaster,country,state){
+ if(competition!=='espn:football:nfl'||String(country||'').toLowerCase()!=='us'||
+  !['prime video','amazon prime video','amazon prime','primevideo'].includes(String(broadcaster||'').trim().toLowerCase()))return null;
+ if(typeof raw!=='string'||raw!==raw.trim())return null;
+ if(/^https:\/\/www\.primevideo\.com\/detail\/[A-Z0-9]{26}$/.test(raw)||/^https:\/\/www\.amazon\.com\/gp\/video\/detail\/B0[A-Z0-9]{8}$/.test(raw))return raw;
+ return raw==='https://www.twitch.tv/primevideo'&&['in','live','in_progress'].includes(String(state||'').toLowerCase())?raw:null;
+}
 function sportsDetailPresentation(detail){
  const event=detail.event,league=detail.league,rows=[],offers=[];
  const sport={nhl:'hockey',nfl:'football',nba:'basketball',mlb:'baseball',wnba:'basketball',epl:'soccer',mls:'soccer'}[league];
@@ -6054,7 +6068,10 @@ function sportsDetailPresentation(detail){
   for(const offer of coverage.offers){
    if(offer.sourceUrl!==link||offer.territory!=='unverified'||offer.carriage!=='providerListing'||offer.entitlement!=='unknown'||offer.playback!=='sourceOnly'||!['television','radio','online','unknown'].includes(offer.medium))throw Error('Invalid provider coverage listing.');
    const note=[optional(offer,'market',256),optional(offer,'reportedCountry',128)?.replace(/^/,'Reported region: '),optional(offer,'language',128),'Access and territory unverified'].filter(Boolean).join(' · ');
-   offers.push({broadcaster:text(offer.broadcaster,256),medium:offer.medium,note,url:link});
+   const provider=sportsProviderWatchLink;
+   offers.push({broadcaster:text(offer.broadcaster,256),medium:offer.medium,note,url:link,
+    watchUrl:provider(offer.watchUrl,'espn:'+path.replace('/',':'),offer.broadcaster,offer.reportedCountry,event.status?.state),
+    twitchUrl:provider('https://www.twitch.tv/primevideo','espn:'+path.replace('/',':'),offer.broadcaster,offer.reportedCountry,event.status?.state)});
   }
  }
  return {rows,offers,observedAt};
@@ -6068,7 +6085,12 @@ function sportsReportedDetail(route){
   panel.append(node('h2','Reported coverage'),node('p','Provider listings do not establish a playable stream or subscription access.','secondary'));
   if(presentation.observedAt)panel.append(node('small','ESPN · '+presentation.observedAt));
   for(const offer of presentation.offers){const row=node('div',undefined,'sports-detail-card');row.append(node('strong',offer.broadcaster+' · '+offer.medium),node('p',offer.note,'secondary'));
-   const link=node('a','Open provider listing');link.href=offer.url;link.target='_blank';link.rel='noopener noreferrer';row.append(link);panel.append(row);}
+   const link=node('a','Open provider listing');link.href=offer.url;link.target='_blank';link.rel='noopener noreferrer';link.referrerPolicy='no-referrer';row.append(link);
+   for(const [url,label]of new Map([[offer.watchUrl,offer.watchUrl==='https://www.twitch.tv/primevideo'?'Open on Twitch':'Open on Prime Video'],[offer.twitchUrl,'Open on Twitch']]))if(url){
+    const handoff=node('a',label);handoff.href=url;handoff.target='_blank';handoff.rel='noopener noreferrer';handoff.referrerPolicy='no-referrer';row.append(handoff);
+   }
+   if(offer.watchUrl||offer.twitchUrl)row.append(node('p','Opens the provider website. Regional and subscription access may apply.','secondary'));
+   panel.append(row);}
  }
  return panel;
 }

@@ -236,6 +236,11 @@ function create(options){
    row.appendChild(node('p',[offer.reportedCountry?'Reported country: '+offer.reportedCountry:null,offer.market,offer.language].filter(Boolean).join(' · ')));
    const url=api.eventLink(offer.sourceUrl,input.competitionId,input.eventId);
    if(url)row.appendChild(button('View publisher listing','coverage:'+offer.id,()=>options.handoff(url)));
+   const provider=api.providerWatchLink(offer.watchUrl,input.competitionId,offer.broadcaster,offer.reportedCountry,value.event?.status?.state);
+   const twitch=api.providerWatchLink('https://www.twitch.tv/primevideo',input.competitionId,offer.broadcaster,offer.reportedCountry,value.event?.status?.state);
+   if(provider)row.appendChild(button(provider==='https://www.twitch.tv/primevideo'?'Open on Twitch':'Open on Prime Video','provider:'+offer.id,()=>options.handoff(provider)));
+   if(twitch&&twitch!==provider)row.appendChild(button('Open on Twitch','twitch:'+offer.id,()=>options.handoff(twitch)));
+   if(provider||twitch)row.appendChild(node('p','Opens the provider website. Regional and subscription access may apply.'));
    panel.appendChild(row);
   }
   if(!report.offers.length)panel.appendChild(node('p','No broadcaster listing was reported for this event.'));

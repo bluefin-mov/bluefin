@@ -9,6 +9,24 @@ import org.junit.Test
 
 /** Normalized shared-contract examples derived from the reviewed NHL provider fixtures. */
 class PublicSportsTest {
+    @Test fun providerHandoffsAreCanonicalScopedAndTwitchRequiresLiveCoverage() {
+        val prime = "https://www.primevideo.com/detail/" + "A".repeat(26)
+        val amazon = "https://www.amazon.com/gp/video/detail/B0ABCDEFGH"
+        val twitch = "https://www.twitch.tv/primevideo"
+        fun link(url: String?, competition: String = "espn:football:nfl", name: String = "Prime Video", country: String? = "US", state: String = "in") =
+            sportsProviderWatchUrl(url, competition, name, country, state)
+        assertEquals(prime, link(prime))
+        assertEquals(amazon, link(amazon, country = "us", name = "PrimeVideo"))
+        assertEquals(twitch, link(twitch))
+        for (state in listOf("pre", "post", "unknown")) assertNull(link(twitch, state = state))
+        for (url in listOf(prime + "?token=x", prime + "#x", prime + "/", prime.lowercase(), amazon + "/extra", twitch + "/", "javascript:alert(1)",
+            prime.replace("www.primevideo.com", "evil.test"), prime.replace("www.primevideo.com", "user@www.primevideo.com"))) assertNull(link(url))
+        assertNull(link(prime, competition = "espn:basketball:nba"))
+        assertNull(link(prime, country = "CA"))
+        assertNull(link(prime, country = null))
+        assertNull(link(prime, name = "Other"))
+    }
+
     private class Store(owner: Account? = null) : CleanupStore {
         var state = CleanupState(owner = owner)
         override fun load() = state

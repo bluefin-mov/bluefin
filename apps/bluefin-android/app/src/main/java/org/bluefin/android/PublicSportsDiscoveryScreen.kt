@@ -460,6 +460,9 @@ private class DiscoveryNames {
                     Text(listOfNotNull(offer.medium, offer.country?.let { "Reported country: " + it }, offer.market, offer.language).joinToString(" · "),
                         style = MaterialTheme.typography.bodySmall)
                     TextButton(onClick = { providerLink(offer.sourceUrl) }) { Text("View publisher listing") }
+                    offer.watchUrl?.let { url -> TextButton(onClick = { providerLink(url) }) { Text(if (url == "https://www.twitch.tv/primevideo") "Open on Twitch" else "Open on Prime Video") } }
+                    offer.twitchUrl?.takeIf { it != offer.watchUrl }?.let { url -> TextButton(onClick = { providerLink(url) }) { Text("Open on Twitch") } }
+                    if (offer.watchUrl != null || offer.twitchUrl != null) Text("Opens the provider website. Regional and subscription access may apply.")
                 }
             }
         }

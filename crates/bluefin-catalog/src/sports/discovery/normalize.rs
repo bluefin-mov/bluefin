@@ -273,11 +273,17 @@ fn contests(key: &CompetitionKey, event: &Value) -> Result<Vec<Value>> {
 }
 fn event_source(key: &CompetitionKey, event: &Value) -> Option<String> {
     let id = event["id"].as_str()?;
+    if id.is_empty() || id.len() > 20 || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     for link in event["links"].as_array()? {
-        if !link["rel"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|v| v == "summary"))
-        {
+        let Some(rel) = link["rel"].as_array() else {
+            continue;
+        };
+        let summary = rel.iter().any(|v| v == "summary");
+        let gamecast =
+            rel.iter().any(|v| v == "live" || v == "preview") && rel.iter().any(|v| v == "event");
+        if !summary && !gamecast {
             continue;
         }
         let Some(raw) = link["href"].as_str() else {
@@ -312,6 +318,17 @@ fn event_source(key: &CompetitionKey, event: &Value) -> Option<String> {
         if !allowed_prefix {
             continue;
         }
+        // ESPN switches link relation and moves the id into a query during
+        // play. Rebuild the same path form clients validate outside live play.
+        if segments.len() == 2
+            && matches!(segments[1], "game" | "match")
+            && raw == format!("https://www.espn.com/{prefix}/{}?gameId={id}", segments[1])
+        {
+            return Some(format!(
+                "https://www.espn.com/{prefix}/{}/_/gameId/{id}",
+                segments[1]
+            ));
+        }
         if key.sport == "golf" {
             if u.path() == "/golf/leaderboard"
                 && u.query() == Some(format!("tournamentId={id}").as_str())
@@ -328,7 +345,7 @@ fn event_source(key: &CompetitionKey, event: &Value) -> Option<String> {
     }
     None
 }
-fn coverage(raw: &Value, url: Option<&str>, now: u64) -> Result<Value> {
+fn coverage(key: &CompetitionKey, raw: &Value, url: Option<&str>, now: u64) -> Result<Value> {
     let Some(url) = url else {
         return Ok(
             json!({"observedAt":utc_timestamp(now)?,"offers":[],"scope":"event","playback":"sourceOnly"}),
@@ -350,9 +367,17 @@ fn coverage(raw: &Value, url: Option<&str>, now: u64) -> Result<Value> {
             language.clone().unwrap_or_default(),
         ]);
         if seen.insert(identity.clone()) && rows.len() < 32 {
-            rows.push(json!({"id":format!("espn-listing:{identity}"),"broadcaster":name,"medium":medium,
+            let mut offer = json!({"id":format!("espn-listing:{identity}"),"broadcaster":name,"medium":medium,
                 "reportedCountry":country,"market":market,"language":language,"territory":"unverified",
-                "carriage":"providerListing","entitlement":"unknown","playback":"sourceOnly","sourceUrl":url}));
+                "carriage":"providerListing","entitlement":"unknown","playback":"sourceOnly","sourceUrl":url});
+            if let Some(league) = key.legacy()
+                && let Some(id) = raw["id"].as_str()
+                && let Some(page) =
+                    crate::sports::provider_event_page(league, id, &name, country.as_deref())
+            {
+                offer["watchUrl"] = Value::String(page);
+            }
+            rows.push(offer);
         }
     };
     for comp in list(raw, "competitions", MAX_CONTESTS)? {
@@ -502,7 +527,7 @@ pub(super) fn complete(request: &Request, raw: &Value, now: u64) -> Result<Value
         .find(|(_, v, _)| v["id"].as_str() == request.event_id.as_deref())
         .ok_or_else(|| err("The selected event is not in the current provider response"))?;
     result["event"] = event_summary;
-    result["coverage"] = coverage(event, result["event"]["sourceUrl"].as_str(), now)?;
+    result["coverage"] = coverage(key, event, result["event"]["sourceUrl"].as_str(), now)?;
     result["coverage"]["event"] =
         json!({"providerId":"espn","competitionId":key.id(),"eventId":request.event_id});
     if request.operation == "publicSportsEventContests" {
@@ -606,4 +631,43 @@ pub(super) fn followed(
         return Err(err("Followed contest response is too large"));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod live_links {
+    use super::*;
+
+    #[test]
+    fn live_gamecast_query_retains_broadcast_without_granting_access() {
+        let key = CompetitionKey::parse("espn:football:nfl").unwrap();
+        let mut event = json!({"id":"401873156",
+            "links":[{"rel":["live","desktop","event"],"href":"https://www.espn.com/nfl/game?gameId=401873156"}],
+            "competitions":[{"geoBroadcasts":[{"type":{"shortName":"Streaming"},"region":"us",
+                "media":{"shortName":"Prime Video","href":"https://example.org/fake"}}]}]});
+        let page = event_source(&key, &event).unwrap();
+        assert_eq!(page, "https://www.espn.com/nfl/game/_/gameId/401873156");
+        let rows = coverage(&key, &event, Some(&page), 1_795_000_000).unwrap();
+        let offer = &rows["offers"][0];
+        assert_eq!(
+            offer["watchUrl"],
+            "https://www.amazon.com/gp/video/detail/B0GYHYM912"
+        );
+        assert_eq!(offer["playback"], "sourceOnly");
+        assert_eq!(offer["entitlement"], "unknown");
+        for invalid in [
+            "https://www.espn.com/nfl/game?gameId=401873157",
+            "https://www.espn.com/nfl/game?gameId=401873156&other=1",
+            "https://www.espn.com/nba/game?gameId=401873156",
+            "https://example.org/nfl/game?gameId=401873156",
+            "https://www.espn.com/nfl/game?foo=401873156",
+        ] {
+            event["links"][0]["href"] = json!(invalid);
+            assert!(event_source(&key, &event).is_none());
+        }
+        let page = crate::sports::provider_event_page;
+        assert!(page("nfl", "401873156", "Prime Video", Some("CA")).is_none());
+        assert!(page("nhl", "401873156", "Prime Video", Some("US")).is_none());
+        assert!(page("nfl", "401873156", "Local TV", Some("US")).is_none());
+        assert!(page("nfl", "123", "Prime Video", Some("US")).is_none());
+    }
 }

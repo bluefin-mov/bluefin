@@ -61,12 +61,25 @@ labels and times must match exactly. The server accepts a regular file up to
 number and name. Only the operator's trusted decoder should write this file.
 The evidence grants no permissions and contains no media URLs or credentials.
 
-Broadcaster links are separate from verified Watch actions. On the public
-HTTPS site the viewer can select Prime Video on Twitch to open the official
-player. Twitch receives the public origin and controls eligibility and
-playback. A small viewport or unsupported host uses the official channel
-link. Bluefin never treats a Twitch page or channel name as a successful
-decoder check.
+Broadcaster links are separate from verified Watch actions. The ESPN adapter
+accepts both summary links and event-specific live Gamecast or preview links.
+It checks the competition and game ID before converting query-style links to
+the path form used by clients. A provider listing still carries no stream
+authority.
+
+When the US broadcaster is Prime Video, the 2026 NFL Thursday schedule in
+[Amazon’s guide](https://www.amazon.com/salp/tnf) supplies a direct game page
+for each mapped event. The shared catalog builds the optional `watchUrl` from
+the event ID and the published product ID. Keep these pairs current when the
+schedule changes. Never infer the game from a channel name or a weekday.
+Other events can have a provider or ESPN listing without an exact stream link.
+
+The live Prime Video channel action opens Twitch directly because some games
+are restricted to its website. The separate player preview on the public
+HTTPS site opens only on request and sends Twitch the public hostname.
+Twitch controls eligibility, regions and embedding. A small viewport or an
+unsupported host uses the official channel link. Opening a page, mounting a
+player or seeing a live badge never qualifies as a decoder check.
 
 Opaque favorites are retained but cannot be matched to verified events with the
 available guide metadata. This feed therefore makes no personalized-event-match

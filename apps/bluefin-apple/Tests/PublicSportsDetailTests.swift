@@ -63,6 +63,43 @@ final class PublicSportsDetailTests: XCTestCase {
             from: Data(invalid.utf8)).matches(selected))
     }
 
+    func testPrimeHandoffsRequireTheSelectedUSNFLBroadcast() throws {
+        let live = try event(league: "nfl", state: "in")
+        let title = "https://www.primevideo.com/detail/0123456789ABCDEFGHIJKLMNOP"
+        let raw = """
+        {"event":{"providerId":"espn","league":"nfl","id":"401892824","homeId":"1","awayId":"22"},
+         "sourceUrl":"https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary?event=401892824",
+         "observedAt":"2026-11-29T13:00:00Z","offers":[{
+           "id":"prime","broadcaster":"Prime Video","medium":"online","reportedCountry":"us",
+           "territory":"unverified","carriage":"providerListing","entitlement":"unknown","playback":"sourceOnly",
+           "sourceUrl":"https://www.espn.com/nfl/game/_/gameId/401892824","watchUrl":"\(title)"}]}
+        """
+        func evidence(_ json: String) throws -> SportsCoverageEvidence {
+            try JSONDecoder().decode(SportsCoverageEvidence.self, from: Data(json.utf8))
+        }
+        for label in ["Prime Video", "Amazon Prime Video", "Amazon Prime", "PrimeVideo"] {
+            let value = try evidence(raw.replacingOccurrences(of: "Prime Video", with: label))
+            let links = try XCTUnwrap(value.primeLinks(for: live, stale: false))
+            XCTAssertEqual(links.detail?.absoluteString, title)
+            XCTAssertEqual(links.twitch?.absoluteString, "https://www.twitch.tv/primevideo")
+            XCTAssertNil(value.primeLinks(for: live, stale: true)?.twitch)
+            for state in ["pre", "post"] {
+                let other = try event(league: "nfl", state: state)
+                XCTAssertNil(value.primeLinks(for: other, stale: false)?.twitch)
+            }
+            XCTAssertNil(value.primeLinks(for: try event(id: "123", league: "nfl"), stale: false))
+        }
+        for (key, replacement) in [("Prime Video", "Other"), ("\"us\"", "\"CA\""), ("online", "radio"),
+                                   ("sourceOnly", "playable"), ("gameId/401892824", "gameId/123")] {
+            let value = try evidence(raw.replacingOccurrences(of: key, with: replacement))
+            XCTAssertNil(value.primeLinks(for: live, stale: false))
+        }
+        let changed = try evidence(raw.replacingOccurrences(of: title, with: title + "?token=no"))
+        XCTAssertNil(changed.primeLinks(for: live, stale: false)?.detail)
+        XCTAssertEqual(changed.offers.first?.sourceURL(for: live), SportsScoreLeague.nfl.eventURL(id: live.id))
+        XCTAssertNil(SportsPrimeLinks.detailURL("https://www.twitch.tv/primevideo"))
+    }
+
     func testCoverageKeepsRadioListingDistinctFromPlaybackAndBindsExactGameAndSource() throws {
         let selected = try event(id: "401907965", league: "mlb")
         let raw = """

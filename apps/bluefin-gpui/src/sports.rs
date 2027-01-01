@@ -609,7 +609,6 @@ impl Bluefin {
             Command::Provider(link) => {
                 let region = self.market_hint.country(&self.preferences.country);
                 if watch::links(&s.page.base, region.as_ref().map(|c| c.as_str())).contains(&link)
-                    && !watch::open_embedded(&link.url)
                     && let Err(error) = link.open(cx)
                 {
                     s.notice = error.into();

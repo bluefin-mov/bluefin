@@ -403,7 +403,8 @@ struct SportsDiscoveryContest: Decodable, Identifiable, Sendable {
 
 struct SportsDiscoveryCoverage: Decodable, Sendable {
     struct Event: Decodable, Sendable { let providerId: String; let competitionId: String; let eventId: String }
-    struct Offer: Decodable, Identifiable, Sendable {
+    struct Offer: Decodable, Identifiable, Sendable, SportsBroadcastOffer {
+        let watchUrl: String?
         let id: String; let broadcaster: String; let medium: String
         let reportedCountry: String?; let market: String?; let language: String?
         let territory: String; let carriage: String; let entitlement: String; let playback: String; let sourceUrl: String
@@ -413,6 +414,12 @@ struct SportsDiscoveryCoverage: Decodable, Sendable {
     let observedAt: String
     let playback: String
     let offers: [Offer]
+    func primeLinks(request: SportsDiscoveryRequest, selected: SportsDiscoveryEvent, live: Bool) -> SportsPrimeLinks? {
+        guard request.competitionId == "espn:football:nfl", request.eventId == selected.id,
+              valid(request: request, selected: selected) else { return nil }
+        return SportsPrimeLinks(offers: offers, live: live)
+    }
+
     func valid(request: SportsDiscoveryRequest, selected: SportsDiscoveryEvent) -> Bool {
         event.providerId == "espn" && event.competitionId == request.competitionId && event.eventId == selected.id
             && scope == "event" && playback == "sourceOnly" && SportsScoreDate.parse(observedAt) != nil
