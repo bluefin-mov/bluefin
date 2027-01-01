@@ -12,7 +12,9 @@ globalThis.addEventListener('pagehide',event=>{
   if (event.persisted) globalThis.bluefinAppleMusicSource.disconnect()
   else globalThis.bluefinAppleMusicSource.destroy()
 })
-import { installRelease } from './release.js'
+import { installRelease, keepViewport } from './release.js'
+if (CSS.supports('(-webkit-touch-callout: none) and (height: 100lvh)') &&
+    matchMedia('(display-mode: browser) and (pointer: coarse)').matches) keepViewport()
 import { prepare, warmPlayer } from './startup.js'
 import { browserProfile, openProfile, temporaryProfile, profileState, profileChanged, readBackup } from './vault.js'
 import { startStream, stopStream, streamOptions, watchDecoder } from './streams.js'

@@ -188,3 +188,50 @@ export function installRelease(resources, reload, canReload) {
   window.addEventListener('online',refresh)
   setInterval(refresh, 5 * 60 * 1000)
 }
+
+// The document carries artwork above and below the visible rectangle on
+// touch Safari. The snap anchor can be lost on return from native media or
+// a viewport change. Restore it only at rest, never on camera/scroll frames.
+export function keepViewport() {
+  const body=document.body, viewport=window.visualViewport
+  let frame=0, touching=false, deferred=false, room
+  const schedule=()=>{
+    if (frame) return
+    frame=requestAnimationFrame(()=>{
+      frame=0
+      deferred=touching
+      if (touching || document.hidden || document.fullscreenElement || document.webkitFullscreenElement ||
+          document.pictureInPictureElement || (viewport && Math.abs(viewport.scale-1)>.001) ||
+          !body.querySelector(':scope > canvas') ||
+          body.querySelector('video[data-native-player],dialog[open],input:focus,textarea:focus:not([inputmode=none]),[contenteditable=true]:focus')) return
+      const anchor=getComputedStyle(body,'::before')
+      if (anchor.scrollSnapAlign!=='start') return
+      const y=parseFloat(anchor.top)
+      if (Number.isFinite(y) && y>0 && Math.abs(window.scrollY-y)>1)
+        window.scrollTo({top:y,behavior:'instant'})
+    })
+  }
+  const changes=new MutationObserver(schedule)
+  function attach() {
+    const next=document.getElementById('bf-room')
+    if (next!==room) {
+      changes.disconnect()
+      room=next
+      if (room) changes.observe(room,{attributeFilter:['data-edit','data-full-video','data-ready','data-couch','data-theater']})
+    }
+    schedule()
+  }
+  new MutationObserver(attach).observe(body,{childList:true,attributeFilter:['data-player-docked']})
+  for (const name of ['pageshow','resize','orientationchange']) window.addEventListener(name,schedule)
+  for (const name of ['visibilitychange','fullscreenchange','webkitfullscreenchange','webkitendfullscreen',
+                      'leavepictureinpicture','webkitpresentationmodechanged','focusout','close'])
+    document.addEventListener(name,schedule,true)
+  viewport?.addEventListener('resize',schedule)
+  const touch=e=>{
+    touching=e.touches.length>0
+    if (!touching && deferred) schedule()
+  }
+  for (const name of ['touchstart','touchend','touchcancel'])
+    document.addEventListener(name,touch,{passive:true,capture:true})
+  attach()
+}

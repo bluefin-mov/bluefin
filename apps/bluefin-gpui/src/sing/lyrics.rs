@@ -93,6 +93,38 @@ impl Lyrics {
         Some(self.times[i.checked_sub(1)?].1)
     }
 
+    // Show instrumental time only when the source actually supplies a gap.
+    // Untimed lyrics and a long sentence without an end time keep their text.
+    fn gap(&self, position: f64) -> bool {
+        if !position.is_finite() || position < 0. || self.times.is_empty() {
+            return false;
+        }
+        let next = self.times.partition_point(|&(t, _)| t <= position);
+        if next == 0 {
+            return self.times[0].0 - position > 1.;
+        }
+        let Some(&(_, row)) = self.times.get(next - 1) else {
+            return false;
+        };
+        let line = &self.lines[row];
+        if line.text.trim().is_empty() {
+            return self.times.get(next).is_some();
+        }
+        if let Some(&(_, end, _, _)) = line.cues.last() {
+            let sustaining = self
+                .lines
+                .iter()
+                .any(|l| l.voice.is_some() && l.singing(position, false));
+            return !sustaining
+                && position >= end
+                && self
+                    .times
+                    .get(next)
+                    .is_some_and(|&(start, _)| start - end > 1.5);
+        }
+        false
+    }
+
     pub fn follow(&mut self) {
         self.browsing = false;
         self.anchor = None;
@@ -130,6 +162,7 @@ impl Lyrics {
         let Some(list) = &self.list else { return div() };
         let position = state.status.position;
         let current = self.current(position);
+        let gap = self.gap(position);
         if !self.browsing && self.anchor != current {
             self.anchor = current;
             // Leave the preceding part visible during a duet.
@@ -144,52 +177,93 @@ impl Lyrics {
         let owner = cx.weak_entity();
         let min = state.offset();
         let duration = state.status.duration;
-        div().size_full().overflow_hidden().child(
-            gpui::list(list.clone(), move |i, _, _| {
-                let line = &lines[i];
-                let active = line.singing(position, current == Some(i));
-                let seek = line.start.is_some_and(|v| valid_seek(v, min, duration));
-                let target = owner.clone();
-                let mut row = div()
-                    .id(("sing-line", i))
-                    .w_full()
-                    .py_2()
-                    .px_3()
-                    .flex()
-                    .flex_col()
-                    .rounded_lg()
-                    .items_start()
-                    .when(selected == Some(i), |d| d.bg(material::player_focus()))
-                    .when(
-                        !active && line.start.is_some() && selected != Some(i),
-                        |d| d.opacity(0.65),
-                    )
-                    .when(seek, |d| {
-                        d.cursor_pointer()
-                            .map(material::player_row)
-                            .on_click(move |_, _, cx| {
-                                let _ = target
-                                    .update(cx, |this, cx| this.sing_command(Control::Line(i), cx));
-                            })
-                    });
-                if let Some(voice) = line.voice {
-                    let label = match voice {
-                        Voice::Lead => "Voice 1",
-                        Voice::Partner => "Voice 2",
-                        Voice::Together => "Together",
-                        Voice::Backing => "Backing",
-                    };
-                    row = row
-                        .when(voice == Voice::Partner, |d| d.items_end())
-                        .when(voice == Voice::Together, |d| d.items_center())
-                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label));
-                }
-                row.child(line_text(line, active, position, font))
-                    .into_any_element()
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .when(gap, |d| {
+                d.child(pause_dots(
+                    position,
+                    state.status.paused || motion::reduced(cx),
+                ))
             })
-            .size_full(),
-        )
+            .child(
+                gpui::list(list.clone(), move |i, _, _| {
+                    let line = &lines[i];
+                    let active = !gap && line.singing(position, current == Some(i));
+                    let seek = line.start.is_some_and(|v| valid_seek(v, min, duration));
+                    let target = owner.clone();
+                    let mut row = div()
+                        .id(("sing-line", i))
+                        .w_full()
+                        .py_2()
+                        .px_3()
+                        .flex()
+                        .flex_col()
+                        .rounded_lg()
+                        .items_start()
+                        .when(selected == Some(i), |d| d.bg(material::player_focus()))
+                        .when(
+                            !active && line.start.is_some() && selected != Some(i),
+                            |d| d.opacity(0.65),
+                        )
+                        .when(seek, |d| {
+                            d.cursor_pointer().map(material::player_row).on_click(
+                                move |_, _, cx| {
+                                    let _ = target.update(cx, |this, cx| {
+                                        this.sing_command(Control::Line(i), cx)
+                                    });
+                                },
+                            )
+                        });
+                    if let Some(voice) = line.voice {
+                        let label = match voice {
+                            Voice::Lead => "Voice 1",
+                            Voice::Partner => "Voice 2",
+                            Voice::Together => "Together",
+                            Voice::Backing => "Backing",
+                        };
+                        row = row
+                            .when(voice == Voice::Partner, |d| d.items_end())
+                            .when(voice == Voice::Together, |d| d.items_center())
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label));
+                    }
+                    row.child(line_text(line, active, position, font))
+                        .into_any_element()
+                })
+                .size_full()
+                .flex_1()
+                .min_h_0(),
+            )
     }
+}
+
+fn pause_dots(position: f64, still: bool) -> impl gpui::IntoElement {
+    let mut dots = div()
+        .id("lyrics-interlude")
+        .aria_label("Instrumental passage")
+        .flex()
+        .items_center()
+        .h(px(32.))
+        .gap_2()
+        .px_3()
+        .flex_none();
+    for i in 0..3 {
+        let phase = (position * 3.5 - i as f64 * 0.9).sin() as f32;
+        dots = dots.child(
+            div()
+                .size(px(7.))
+                .rounded_full()
+                .bg(rgb(0xffffff))
+                .opacity(if still {
+                    0.65
+                } else {
+                    0.35 + (phase + 1.) * 0.325
+                }),
+        );
+    }
+    dots
 }
 
 pub(super) fn valid_seek(start: f64, min: f64, duration: f64) -> bool {
@@ -335,5 +409,44 @@ mod tests {
         assert!(!valid_seek(20., 2., 20.));
         assert!(!valid_seek(f64::NAN, 0., 20.));
         assert!(valid_seek(2., 2., 20.));
+    }
+    #[test]
+    fn interludes_require_source_timing_and_keep_sustaining_duets() {
+        let line = |text: &str, start: f64, end: Option<f64>, voice| Line {
+            text: text.to_owned(),
+            start: Some(start),
+            voice,
+            cues: end
+                .map(|end| vec![(start, end, 0, text.len())])
+                .unwrap_or_default(),
+        };
+        let lines = vec![
+            line("First", 2., Some(4.), None),
+            line("", 5., None, None),
+            line("Next", 10., None, None),
+        ];
+        let l = Lyrics {
+            times: follow_times(&lines),
+            lines: Rc::new(lines),
+            ..Default::default()
+        };
+        assert!(l.gap(0.));
+        assert!(!l.gap(2.5));
+        assert!(l.gap(5.5));
+        assert!(!l.gap(10.));
+        assert!(!l.gap(80.)); // No end time, never guess an instrumental break.
+        assert!(!l.gap(f64::NAN));
+        let lines = vec![
+            line("Sustain", 1., Some(8.), Some(Voice::Lead)),
+            line("Reply", 3., Some(4.), Some(Voice::Partner)),
+            line("Next", 12., Some(14.), None),
+        ];
+        let l = Lyrics {
+            times: follow_times(&lines),
+            lines: Rc::new(lines),
+            ..Default::default()
+        };
+        assert!(!l.gap(5.));
+        assert!(l.gap(9.));
     }
 }

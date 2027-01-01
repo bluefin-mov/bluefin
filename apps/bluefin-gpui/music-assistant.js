@@ -367,6 +367,53 @@ class Connection {
   }
 }
 
+// The user opts in before sign-in. Read stable personal library snapshots;
+// provider credentials and playback URLs never cross into the import result.
+async function importCollections(client) {
+  await client.verify()
+  const revision=client.libraryRevision
+  const snapshot=async()=>{
+    const collections=[], seen=new Set()
+    if (client.has('playlist')) for (let offset=0;;) {
+      const page=list(await client.browse('playlist',offset,undefined,''),pageSize)
+      check(revision===client.libraryRevision,changed)
+      if (!page.length) break
+      check(offset+page.length<=200,'Import up to 200 playlists at once. Choose collections individually for a larger library.')
+      for(const item of page){
+        const value=libraryItem(item,'playlist')
+        check(value && !seen.has(value.itemId),changed)
+        seen.add(value.itemId)
+        if(!value.dynamic) collections.push(value)
+      }
+      offset+=page.length
+    }
+    if(client.has('favorites')) collections.push({kind:'favorites',title:favoritesLabel})
+    check(collections.length<=200,'Import up to 200 collections at once.')
+    return collections
+  }
+  const collections=await snapshot()
+  check(JSON.stringify(collections)===JSON.stringify(await snapshot()),changed)
+  const imports=[]
+  let size=0
+  for (const parent of collections) {
+    const first=await client.importRows(parent)
+    check(revision===client.libraryRevision,changed)
+    const second=await client.importRows(parent)
+    check(revision===client.libraryRevision,changed)
+    // Empty collections are skipped, never converted into fabricated tracks.
+    if(!first.length && !second.length) continue
+    const raw=playlistText(parent.title,first)
+    check(raw===playlistText(parent.title,second),changed)
+    size+=bytes(raw)
+    check(size<=maxBytes,'Collection metadata exceeds 8 MiB. Import fewer playlists at once.')
+    imports.push(raw)
+  }
+  await client.verify()
+  check(revision===client.libraryRevision,changed)
+  check(imports.length,'No nonempty personal playlists or favorites are available. Finish syncing your sources and try again.')
+  return JSON.stringify({imports})
+}
+
 function libraryItem(item, kind) {
   if (item?.media_type !== kind || item.provider !== 'library' ||
       typeof item.item_id !== 'string' || !/^[1-9]\d{0,18}$/.test(item.item_id)) return
@@ -417,6 +464,8 @@ const template = `<style>
 #bf-ma label :is(input,select){display:block;margin-top:5px}
 #bf-ma option{background:#112337}
 #bf-ma input::placeholder{color:#b2c2d7}
+#bf-ma #ma-auto-label{display:flex;align-items:center;gap:10px;min-height:44px}
+#bf-ma #ma-auto-import{display:inline-block;width:22px;min-height:22px;height:22px;flex:none;margin:0;padding:0;accent-color:#c4cdff}
 #bf-ma button{cursor:pointer;line-height:1.2;font-size:14px;font-weight:650;touch-action:manipulation}
 #bf-ma button:is(:hover,:focus-visible):enabled{border-color:#c4d1ff;background-color:#ffffff24}
 #bf-ma button:is(.primary,[aria-pressed=true]):enabled{color:#0b1730;background:linear-gradient(#d2ddff,#acbdfa)}
@@ -460,6 +509,8 @@ const template = `<style>
     <div class="pane stack">
       <label>Profile token<input type="password" autocomplete="off" spellcheck="false" autocapitalize="off"></label>
       <p>In Music Assistant, open Settings → Profile and create a long-lived access token. It stays in this panel and is cleared after sign-in.</p>
+      <label id="ma-auto-label" hidden><input type="checkbox" id="ma-auto-import"> Import all personal playlists and favorite songs after connecting</label>
+      <p id="ma-auto-hint" hidden>Bluefin matches these collections to your library, saves private playlists and preserves existing playlists. Dynamic and empty collections are skipped. No music is copied.</p>
       <button id="ma-connect" class="primary">Connect</button>
     </div>
     <details class="pane">
@@ -557,6 +608,7 @@ export async function openMusicAssistant(mode = 'browse') {
   const panelClass = connected => importing ? 'import-mode' : connected ? 'wide' : ''
   box.className = panelClass(false)
   if (importing) {
+    get('#ma-auto-label').hidden = get('#ma-auto-hint').hidden = false
     get('#bf-ma-title').textContent = 'Import from Music Assistant'
     get('#ma-intro').textContent = 'Bring playlists and favorite songs from your connected services into Bluefin. Connect your Music Assistant profile, choose a collection and review the matches.'
   }
@@ -850,6 +902,12 @@ export async function openMusicAssistant(mode = 'browse') {
     password.value = ''
     await client.connect()
     if (done) return
+    if (importing && get('#ma-auto-import').checked) {
+      message('Reading and verifying your personal playlists…')
+      const imports=await importCollections(client)
+      if(!done && box.open) close(imports)
+      return
+    }
     start.hidden = true
     direct.hidden = false
     box.className = panelClass(true)

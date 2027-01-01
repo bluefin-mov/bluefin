@@ -61,8 +61,10 @@ impl Lane {
     }
     pub(super) fn accepts(self, tile: &Tile) -> bool {
         match self {
-            Self::Songs => shuffle::song(tile)
-                || (tile.source == crate::apple_music::SOURCE && tile.category == "Audio"),
+            Self::Songs => {
+                shuffle::song(tile)
+                    || (tile.source == crate::apple_music::SOURCE && tile.category == "Audio")
+            }
             Self::Recent | Self::Favorites => shuffle::song(tile),
             Self::Albums => tile.category == "MusicAlbum",
             Self::Artists => tile.category == "MusicArtist",
@@ -76,7 +78,9 @@ impl Lane {
 // The empty key is the cached landing page. Explicit Albums remains alphabetical.
 pub(super) fn latest_songs(user: Uuid) -> Request {
     let mut request = Request::items(user, "Audio", None);
-    request.query.push(("SortBy", "DateCreated,SortName".into()));
+    request
+        .query
+        .push(("SortBy", "DateCreated,SortName".into()));
     request.query.push(("SortOrder", "Descending".into()));
     request
 }
@@ -90,7 +94,11 @@ pub(super) fn request(user: Uuid, term: &str) -> Request {
                 .find(|l| l.name() == name)
                 .map(|l| (l, q))
         })
-        .unwrap_or(if term == "music:Home|" { (Lane::Songs, "") } else { (Lane::Albums, "") });
+        .unwrap_or(if term == "music:Home|" {
+            (Lane::Songs, "")
+        } else {
+            (Lane::Albums, "")
+        });
     let mut request = Request::items(user, lane.kind(), None);
     request.query.push((
         "SortBy",
@@ -132,12 +140,19 @@ mod tests {
     use super::*;
     #[test]
     fn landing_is_recent_and_album_index_is_alphabetical() {
-        for (term, order) in [(String::new(), "DateCreated,SortName"),
-            (Lane::Albums.term(""), "SortName"), ("music:Home|".into(),"DatePlayed,SortName")] {
-            let query = request(Uuid::nil(),&term).query;
-            assert!(query.contains(&("SortBy",order.into())));
+        for (term, order) in [
+            (String::new(), "DateCreated,SortName"),
+            (Lane::Albums.term(""), "SortName"),
+            ("music:Home|".into(), "DatePlayed,SortName"),
+        ] {
+            let query = request(Uuid::nil(), &term).query;
+            assert!(query.contains(&("SortBy", order.into())));
         }
-        assert!(latest_songs(Uuid::nil()).query.contains(&("IncludeItemTypes","Audio".into())));
+        assert!(
+            latest_songs(Uuid::nil())
+                .query
+                .contains(&("IncludeItemTypes", "Audio".into()))
+        );
     }
 
     #[test]
@@ -185,8 +200,8 @@ fn normalized(value: &str) -> String {
 }
 fn rank(row: &Tile) -> Option<music_policy::Source> {
     use music_policy::Source;
-    let song = shuffle::song(row)
-        || (row.source == crate::apple_music::SOURCE && row.category == "Audio");
+    let song =
+        shuffle::song(row) || (row.source == crate::apple_music::SOURCE && row.category == "Audio");
     if !song || row.plan["playable"] == false {
         return None;
     }
@@ -203,9 +218,15 @@ fn rank(row: &Tile) -> Option<music_policy::Source> {
 /// filename by itself is never an identity, even within a single provider.
 pub(super) fn unify(rows: &mut Vec<&Tile>) {
     let mut first = std::collections::HashMap::new();
+    let mut identities = std::collections::HashSet::new();
     let mut count = 0;
     for index in 0..rows.len() {
         let row = rows[index];
+        // Paged service lists can repeat the same resource. Source namespaces
+        // stay distinct until recording metadata proves a cross-source match.
+        if !identities.insert((&row.source, &row.id)) {
+            continue;
+        }
         if let Some(record) = row.plan.get("recording").and_then(recording_key) {
             let position = *first.entry(record).or_insert(count);
             if position < count {
@@ -258,9 +279,16 @@ async fn match_playlist(
 
     let mut missing = input.skipped;
     let mut ambiguous = 0;
-    // Limit simultaneous searches without reordering the user's playlist.
-    let matches: Vec<_> = stream::iter(input.tracks)
-        .map(|track| {
+    // Search each title once. Repeated tracks and songs shared between editions
+    // still retain their original positions and receive independent matching.
+    let mut titles = std::collections::BTreeMap::new();
+    for track in &input.tracks {
+        titles
+            .entry(normalized(&track.title))
+            .or_insert_with(|| track.title.clone());
+    }
+    let pages: std::collections::HashMap<_, _> = stream::iter(titles)
+        .map(|(key, title)| {
             let session = &session;
             async move {
                 let query = vec![
@@ -268,41 +296,65 @@ async fn match_playlist(
                     ("Recursive", "true".into()),
                     ("IncludeItemTypes", "Audio".into()),
                     ("Fields", "ProviderIds".into()),
-                    ("SearchTerm", track.title.clone()),
+                    ("SearchTerm", title),
                     ("Limit", "60".into()),
                 ];
                 let page = api(&session.base, &session.token, "GET", "Items", &query, None).await?;
-                match_candidates(&track, &page)
+                Ok::<_, String>((key, page))
             }
         })
         .buffered(4)
         .try_collect()
         .await?;
+    let matches = input
+        .tracks
+        .iter()
+        .map(|track| match_candidates(track, &pages[&normalized(&track.title)]));
     for result in matches {
-        match result {
+        match result? {
             LibraryMatch::Matched(id) => ids.push(id),
             LibraryMatch::Missing => missing += 1,
             LibraryMatch::Ambiguous => ambiguous += 1,
         }
     }
     Ok(Preview {
-        name: input.name.trim().into(),
+        name: input.name.split_whitespace().collect::<Vec<_>>().join(" "),
         ids,
         missing,
         ambiguous,
     })
 }
+// The storage is account/library scoped. Exact content produces the same key
+// across retries, while changing order or repeated occurrences changes the key.
+fn playlist_identity(name: &str, ids: &[Uuid]) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(&("bluefin-import-v1", normalized(name), ids)).unwrap();
+    let digest = Sha256::digest(bytes);
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    // RFC 9562 custom UUID, with a domain-separated digest as the payload.
+    id[6] = (id[6] & 0x0f) | 0x80;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(id)
+}
+
 async fn commit_playlist(
     session: bluefin_universal::protocol::Session,
     p: Preview,
 ) -> Result<String, String> {
     use bluefin_universal::protocol::request as api;
     use serde_json::json;
+    if p.ids.is_empty() {
+        return Err("No matching songs to import.".into());
+    }
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     if bluefin_universal::mesh::is_mesh(&session.token) {
         return bluefin_universal::mesh::personal_music_lists(
             &session.token,
-            Some(json!({"id":Uuid::new_v4(),"name":p.name,"ids":p.ids}).to_string()),
+            Some(
+                json!({"id":playlist_identity(&p.name, &p.ids),"name":p.name,"ids":p.ids})
+                    .to_string(),
+            ),
         )
         .await;
     }
@@ -314,6 +366,18 @@ async fn commit_playlist(
         ("Limit", "60".into()),
     ];
     let lists = api(&session.base, &session.token, "GET", "Items", &query, None).await?;
+    let rows = lists["Items"]
+        .as_array()
+        .ok_or("Invalid playlist library response.")?;
+    if lists["TotalRecordCount"]
+        .as_u64()
+        .is_some_and(|n| n > rows.len() as u64)
+    {
+        return Err(
+            "More playlists match this name than can be checked. Choose a unique name.".into(),
+        );
+    }
+    let mut collision = false;
     for row in lists["Items"]
         .as_array()
         .into_iter()
@@ -323,6 +387,7 @@ async fn commit_playlist(
         let Some(id) = row["Id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
             continue;
         };
+        collision = true;
         if let Ok(existing) = api(
             &session.base,
             &session.token,
@@ -333,12 +398,36 @@ async fn commit_playlist(
         )
         .await
         {
-            let old: Vec<_> = existing["ItemIds"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().and_then(|s| Uuid::parse_str(s).ok()))
-                .collect();
+            let old: Vec<_> = if let Some(ids) = existing["ItemIds"].as_array() {
+                ids.iter()
+                    .filter_map(|v| v.as_str().and_then(|s| Uuid::parse_str(s).ok()))
+                    .collect()
+            } else {
+                let page = api(
+                    &session.base,
+                    &session.token,
+                    "GET",
+                    &format!("Playlists/{id}/Items"),
+                    &[
+                        ("UserId", session.user.to_string()),
+                        ("Limit", "3001".into()),
+                    ],
+                    None,
+                )
+                .await?;
+                let rows = page["Items"]
+                    .as_array()
+                    .ok_or("Could not verify existing playlist songs.")?;
+                if page["TotalRecordCount"]
+                    .as_u64()
+                    .is_some_and(|n| n > rows.len() as u64)
+                {
+                    continue;
+                }
+                rows.iter()
+                    .filter_map(|row| row["Id"].as_str().and_then(|s| Uuid::parse_str(s).ok()))
+                    .collect()
+            };
             if old == p.ids {
                 return Ok(format!(
                     "Already imported · {} songs. No duplicates added.",
@@ -346,6 +435,12 @@ async fn commit_playlist(
                 ));
             }
         }
+    }
+    if collision {
+        return Err(
+            "A different playlist has this name. Existing playlist preserved; choose a new name."
+                .into(),
+        );
     }
     api(&session.base,&session.token,"POST","Playlists",&[],Some(json!({"Name":p.name,"UserId":session.user,"Ids":p.ids,"MediaType":"Audio","IsPublic":false}))).await?;
     Ok(format!(
@@ -388,6 +483,68 @@ impl ImportState {
     }
 }
 impl Bluefin {
+    #[cfg(target_family = "wasm")]
+    pub(super) fn import_music_batch(&mut self, lists: Vec<String>, cx: &mut Context<Self>) {
+        if self.music_import.busy() {
+            return;
+        }
+        if lists.is_empty()
+            || lists.len() > 200
+            || lists.iter().map(String::len).sum::<usize>() > 8 * 1024 * 1024
+        {
+            self.music_import.notice = "Import 1–200 playlists up to 8 MiB at once.".into();
+            self.changed(cx);
+            return;
+        }
+        let Some(session) = self
+            .library
+            .session
+            .as_ref()
+            .or(self.on_device.session.as_ref())
+            .cloned()
+        else {
+            self.music_import.notice =
+                "Connect your Bluefin library before importing playlists.".into();
+            self.changed(cx);
+            return;
+        };
+        self.music_import.preview = None;
+        self.music_import.session = Some(session.clone());
+        self.music_import.notice = format!("Importing {} playlists…", lists.len());
+        // The Job cancels on an account/library change. Every request uses the
+        // captured authenticated session and never uploads provider credentials.
+        let mut job = instance::run(async move {
+            let (mut saved, mut unavailable, mut failed) = (0usize, 0usize, 0usize);
+            let mut seen = std::collections::HashSet::new();
+            for raw in lists {
+                match match_playlist(session.clone(), raw).await {
+                    Ok(preview) => {
+                        unavailable += preview.missing + preview.ambiguous;
+                        if preview.ids.is_empty() {
+                            failed += 1;
+                            continue;
+                        }
+                        if !seen.insert(playlist_identity(&preview.name, &preview.ids)) {
+                            continue;
+                        }
+                        match commit_playlist(session.clone(), preview).await {
+                            Ok(message) if !message.contains("different playlist") => saved += 1,
+                            _ => failed += 1,
+                        }
+                    }
+                    Err(_) => failed += 1,
+                }
+            }
+            Ok(format!(
+                "{} playlists available · {} unavailable songs · {} playlists need attention. Existing playlists preserved.",
+                saved, unavailable, failed
+            ))
+        });
+        job.notify_on_completion(cx);
+        self.music_import.saving = Some(job);
+        self.changed(cx);
+    }
+
     pub(super) fn import_music_playlist(&mut self, raw: String, cx: &mut Context<Self>) {
         if raw.len() > 1_000_000 {
             self.music_import.notice = "Playlist file exceeds 1 MB.".into();
@@ -497,6 +654,17 @@ mod import_tests {
     use super::*;
     use bluefin_contract::music_services::Track as ImportTrack;
     #[test]
+    fn playlist_import_identity_is_idempotent_and_preserves_repetitions() {
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        let id = playlist_identity(" Shared  Mix ", &[a, b, a]);
+        assert_eq!(id, playlist_identity("shared mix", &[a, b, a]));
+        assert_ne!(id, playlist_identity("shared mix", &[a, b]));
+        assert_ne!(id, playlist_identity("shared mix", &[b, a, a]));
+        assert_ne!(id, playlist_identity("another mix", &[a, b, a]));
+        assert_eq!(Uuid::parse_str(&id.to_string()), Ok(id));
+    }
+    #[test]
     fn safe_merges_keep_editions_and_unidentified_songs_separate() {
         use serde_json::json;
         let song = |id: u128, source: &str, explicit: bool| {
@@ -525,7 +693,7 @@ mod import_tests {
         unknown.plan["recording"]["ProviderIds"] = json!({});
         let mut preferred = song(5, attached::SOURCE, false);
         preferred.plan["appleMusic"] = true.into();
-        let mut visible = vec![&local, &unknown, &server, &alternate];
+        let mut visible = vec![&local, &unknown, &unknown, &server, &alternate, &alternate];
         unify(&mut visible);
         assert_eq!(
             visible.iter().map(|item| &item.id).collect::<Vec<_>>(),

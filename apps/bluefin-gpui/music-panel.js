@@ -167,7 +167,7 @@ export async function readSpotifyPlaylists(token, signal, request) {
     ...rows.filter(p => p?.owner?.id === me.id && /^[A-Za-z0-9]+$/.test(p.id) && typeof p.name === 'string')
       .map(p => ({id:p.id,name:p.name,url:'https://open.spotify.com/playlist/'+p.id}))]
 }
-export async function readSpotifyTracks(list, token, signal, request) {
+export async function readSpotifyTracks(list, token, signal, request, skipEmpty=false) {
   if (list.id !== 'liked' && !/^[A-Za-z0-9]+$/.test(list.id)) throw Error('Choose a Spotify playlist.')
   const path=list.id === 'liked' ? '/v1/me/tracks?limit=50' : '/v1/playlists/'+list.id+'/items?limit=50'
   const rows=await spotifyPages(path,token,signal,sourceLimit,request)
@@ -183,6 +183,7 @@ export async function readSpotifyTracks(list, token, signal, request) {
       ...(typeof track.external_ids?.isrc === 'string' ? {isrc:track.external_ids.isrc} : {}),
       ...(Number.isSafeInteger(track.duration_ms) && track.duration_ms >= 0 ? {durationMs:track.duration_ms} : {})})
   }
+  if (!tracks.length && skipEmpty) return null
   if (!tracks.length) throw Error('This collection has no song titles and artists to match.')
   const bytes=new TextEncoder().encode(JSON.stringify({name:list.name,tracks,skipped}))
   if (bytes.length > 1000000) throw Error('Choose a smaller playlist.')
@@ -269,6 +270,8 @@ export function pickMusicServicePlaylist(provider, parse) {
     #bf-music-picker h2{margin:0;font-size:25px}#bf-music-picker p{font-size:14px;color:#c3cee2;overflow-wrap:anywhere}
     #bf-music-picker :is(input,select,button){font:inherit;box-sizing:border-box;min-height:46px;padding:11px;border:1px solid #bdccff44;border-radius:12px;background:#ffffff10;color:inherit}
     #bf-music-picker :is(input,select){display:block;width:100%;margin:6px 0 12px}#bf-music-picker label{font-size:14px}
+    #bf-music-picker .batch{display:flex;align-items:center;gap:10px;margin:14px 0}
+    #bf-music-picker input[data-all]{flex:none;width:22px;height:22px;min-height:0;margin:0;accent-color:#a5befc}
     #bf-music-picker footer{display:flex;gap:10px;margin-top:15px}#bf-music-picker footer button{flex:1}
     #bf-music-picker a{color:#c4cdff}#bf-music-picker button{cursor:pointer}#bf-music-picker button:disabled{opacity:.5;cursor:default}
     #bf-music-picker :focus-visible{outline:3px solid #c4cdff;outline-offset:2px}#bf-music-picker [hidden]{display:none!important}
@@ -277,6 +280,7 @@ export function pickMusicServicePlaylist(provider, parse) {
     <section data-setup><label>Spotify app Client ID<input name="client" autocomplete="off" spellcheck="false"></label>
     <p>Create your own Spotify developer app and register this exact redirect URI: <strong data-callback></strong>. Account access depends on Spotify's app tier and allowlist.</p>
     <p><a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener noreferrer">Spotify developer dashboard</a></p>
+    <label class="batch"><input type="checkbox" data-all checked> Automatically save all my playlists and Liked Songs to Bluefin</label>
     <button type="button" data-connect>Sign in to Spotify</button></section>
     <section data-choices hidden><label>Collection<select></select></label>
     <p><a data-source target="_blank" rel="noopener noreferrer">Open in Spotify</a></p>
@@ -294,10 +298,12 @@ export function pickMusicServicePlaylist(provider, parse) {
   let token='', lists=[], generation=0, result=null, useFile=false, busy=false
   $('#bf-source-title').textContent=provider === 'spotify' ? 'Import from Spotify' : 'Apple Music import'
   $('[data-intro]').textContent=provider === 'spotify'
-    ? 'Read your own playlists or Liked Songs, then match them to your Bluefin library. Spotify is never modified. Only song titles go to your library for matching. Sign-in tokens stay in memory until this dialog closes.'
+    ? 'Read your own playlists or Liked Songs, then match them to your Bluefin library. Spotify is never modified. Song metadata is used to match tracks you already have. Unmatched tracks are skipped. Sign-in tokens stay in memory until this dialog closes.'
     : 'Direct Apple Music sign-in is unavailable in this browser. You can use Apple Music in the native app or your own Music Assistant connection. To import an exported playlist, use Music on a Mac or PC to export XML or text, then choose Use a file.'
+  const configured=/^[A-Za-z0-9]{16,128}$/.test(client.value)
+  if (configured) for (const el of setup.querySelectorAll('p,label:not(.batch)')) el.hidden=true
   if (provider === 'apple') { setup.hidden=true; submit.hidden=true }
-  status.textContent=provider === 'spotify' ? 'A registered Spotify app is required. Bluefin has no shared Spotify credentials.' : 'Apple Music XML and text exports are supported.'
+  status.textContent=provider === 'spotify' && configured ? '' : provider === 'spotify' ? 'A registered Spotify app is required. Bluefin has no shared Spotify credentials.' : 'Apple Music XML and text exports are supported.'
   const validTitle=() => title.value.trim() && [...title.value.trim()].length <= 200 && new TextEncoder().encode(title.value.trim()).length <= 256
   title.oninput=() => { submit.disabled=busy || !lists[select.selectedIndex] || !validTitle() }
   select.onchange=() => {
@@ -308,6 +314,14 @@ export function pickMusicServicePlaylist(provider, parse) {
     $('[data-source]').href=list.url
     title.oninput()
     status.textContent='Only your own playlists and personal Liked Songs are available. Review library matches before saving.'
+  }
+  const reset=()=>parse(new Uint8Array(),'__bluefin_reset__')
+  function stage(bytes,list) {
+    const parsed=JSON.parse(parse(bytes,list.name))
+    if (parsed.error) throw Error(parsed.error)
+    if (parsed.lists?.length!==1 || !parsed.lists[0].count || parsed.lists[0].count>sourceLimit)
+      throw Error('Choose a playlist with 1–3,000 songs.')
+    return parsed.offset ?? 0
   }
   connect.onclick=async () => {
     if (busy) return
@@ -320,11 +334,37 @@ export function pickMusicServicePlaylist(provider, parse) {
       status.textContent='Reading your playlist names…'
       const loaded=await readSpotifyPlaylists(token,controller.signal)
       if (!box.open) return
-      lists=loaded
+      lists=[...new Map(loaded.map(list=>[list.id,list])).values()]
+      let issue=''
+      if ($('[data-all]').checked) {
+        try {
+          if (lists.length>200) throw Error('Choose one playlist at a time for collections over 200.')
+          const imports=[]
+          let total=0
+          for (const [index,list] of lists.entries()) {
+            status.textContent='Reading collection '+(index+1)+' of '+lists.length+'…'
+            const bytes=await readSpotifyTracks(list,token,controller.signal,undefined,true)
+            if (!box.open) return
+            if (!bytes) continue
+            total+=bytes.length
+            if (total>8*1024*1024) throw Error('Choose one playlist at a time for imports over 8 MiB.')
+            imports.push([stage(bytes,list),list.name])
+          }
+          if (!imports.length) throw Error('No playlists with song metadata were found.')
+          result=JSON.stringify({imports})
+          box.close()
+          return
+        } catch(error) {
+          if (!box.open) return
+          reset()
+          issue='Nothing was saved. '+error.message+' You can choose a single playlist.'
+        }
+      }
       select.replaceChildren()
       lists.forEach((list,i) => select.add(new Option(list.name,String(i))))
       setup.hidden=true; choices.hidden=false
       select.onchange()
+      if (issue) status.textContent=issue
     } catch (error) {
       token=''
       if (box.open) status.textContent=error.message
@@ -337,7 +377,7 @@ export function pickMusicServicePlaylist(provider, parse) {
   return new Promise(resolve => {
     box.onclose=() => {
       ++generation; controller.abort(); token=''; lists=[]; client.value=''; box.remove()
-      if (useFile) resolve(pickMusicPlaylist(parse)); else resolve(result)
+      if (useFile) { reset(); resolve(pickMusicPlaylist(parse)) } else resolve(result)
     }
     $('[data-cancel]').onclick=() => box.close()
     $('[data-file]').onclick=() => { useFile=true; box.close() }
@@ -350,10 +390,7 @@ export function pickMusicServicePlaylist(provider, parse) {
       try {
         const bytes=await readSpotifyTracks(list,token,controller.signal)
         if (!box.open || epoch !== generation) return
-        const parsed=JSON.parse(parse(bytes,list.name))
-        if (parsed.error) throw Error(parsed.error)
-        if (!Array.isArray(parsed.lists) || parsed.lists.length !== 1 || !parsed.lists[0].count || parsed.lists[0].count > sourceLimit) throw Error('Choose a playlist with 1–3,000 songs.')
-        result=JSON.stringify([0,name]); box.close()
+        result=JSON.stringify([stage(bytes,list),name]); box.close()
       } catch (error) {
         if (box.open && epoch === generation) {
           status.textContent=error.message

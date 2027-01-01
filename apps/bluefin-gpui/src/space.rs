@@ -436,7 +436,7 @@ impl Scene {
             .find(|button| button.get_attribute("aria-expanded").as_deref() == Some("true"));
         self.tray("playback");
         if let Some(button) = opener.and_then(|button| button.dyn_into::<HtmlElement>().ok()) {
-            let _ = button.focus();
+            host::focus_in_place(&button);
         }
     }
     fn sync_room_screen(&self) {
@@ -492,7 +492,17 @@ impl Scene {
                 .root
                 .query_selector("#room-picture [aria-pressed=true]")
             {
-                el.scroll_into_view_with_bool(false);
+                // scrollIntoView also scrolls the outer Safari document. Move only
+                // the list, and only when the chosen room is outside its viewport.
+                if let Ok(Some(list)) = el.closest(".room-list") {
+                    let frame = list.get_bounding_client_rect();
+                    let item = el.get_bounding_client_rect();
+                    let shift = (item.top() - frame.top()).min(0.)
+                        + (item.bottom() - frame.bottom()).max(0.);
+                    if shift != 0. {
+                        list.set_scroll_top(list.scroll_top() + shift.round() as i32);
+                    }
+                }
             }
         }
     }
@@ -928,7 +938,7 @@ impl Scene {
                 renderer.refresh_picture();
             }
         }
-        let _ = self.root.focus();
+        host::focus_in_place(&self.root);
         self.sync();
         self.wake();
     }
@@ -2291,7 +2301,7 @@ impl Gallery {
             flag(&scene.root, "data-loading", true);
         }
         scene.sync();
-        let _ = scene.root.focus();
+        host::focus_in_place(&scene.root);
 
         let art = scene.art.clone();
         let first = scene.room_id();

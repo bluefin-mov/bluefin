@@ -4173,7 +4173,9 @@ impl Bluefin {
             });
             return root
                 .when(self.music.expanded(), |d| {
-                    d.when(layer != Layer::Card, |d| d.bg(rgb(NAVY)))
+                    d.when(layer != Layer::Card, |d| {
+                        d.relative().bg(rgb(NAVY)).child(self.music.album_background())
+                    })
                         .pt(area.origin.y)
                         .pb(bottom)
                         .pl(area.origin.x)

@@ -111,11 +111,12 @@ impl Bluefin {
                 .cloned();
             self.music_assistant.owner = Some((self.shelf, owner));
             let revision = self.music_assistant.generation;
-            let mode = if self.shelf == Shelf::Music && self.music_page == music_library::Page::Transfer {
-                "import"
-            } else {
-                "browse"
-            };
+            let mode =
+                if self.shelf == Shelf::Music && self.music_page == music_library::Page::Transfer {
+                    "import"
+                } else {
+                    "browse"
+                };
             cx.spawn(async move |this, cx| {
                 let reply = picker(mode).await;
                 let _ = this.update(cx, |app, cx| {
@@ -137,7 +138,21 @@ impl Bluefin {
                                 if app.shelf != Shelf::Music {
                                     app.browse(Shelf::Music);
                                 }
-                                app.import_music_playlist(raw, cx);
+                                if raw.trim_start().starts_with("{\"imports\":") {
+                                    #[derive(serde::Deserialize)]
+                                    #[serde(deny_unknown_fields)]
+                                    struct Batch {
+                                        imports: Vec<String>,
+                                    }
+                                    match serde_json::from_str::<Batch>(&raw) {
+                                        Ok(batch) => app.import_music_batch(batch.imports, cx),
+                                        Err(_) => app.error =
+                                            "Music Assistant returned an invalid playlist batch."
+                                                .into(),
+                                    }
+                                } else {
+                                    app.import_music_playlist(raw, cx);
+                                }
                             }
                         }
                         Err(_) => app.error = "Music Assistant couldn’t open. Try again.".into(),

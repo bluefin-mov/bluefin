@@ -55,6 +55,20 @@ export function createAppleMusicSource({browser=globalThis, changed=()=>{}, befo
       duration:authorized() ? Math.max(0,Number(controller.music?.currentPlaybackDuration)||0) : 0,
       rows:resources().map(descriptor).filter(Boolean)}
   }
+  // MusicKit stays the owner of the account and the playlist contents.
+  // Follow only the current unfiltered library, stopping on account/search
+  // changes. A partial page remains usable via More after a provider error.
+  async function fillPlaylists() {
+    const page=controller.sections.playlists, owner=account
+    const current=()=>authorized() && owner===account && page===controller.sections.playlists &&
+      controller.source==='library' && !controller.query
+    for (let pages=1; current() && page.next && !page.loading && !page.error &&
+         page.rows.length<2000 && pages<100; pages++) {
+      const next=page.next
+      await controller.loadMore('playlists')
+      if (page.next===next) break
+    }
+  }
   function requireAuthorization() {
     if (!authorized() || !controller.ready) throw Error('Connect Apple Music before browsing or playing.')
   }
@@ -76,7 +90,7 @@ export function createAppleMusicSource({browser=globalThis, changed=()=>{}, befo
       const state=snapshot(); changed(state); return state
     },
     // Do not await preparation here: authorize must run in the click gesture.
-    authorize() { return controller.connect().then(()=>snapshot()) },
+    authorize() { return controller.connect().then(fillPlaylists).then(()=>snapshot()) },
     async list({kind,query='',source='library',more=false}={}) {
       requireAuthorization()
       if (!kinds.includes(kind) || !['library','catalog'].includes(source) || typeof query!=='string' || query.length>512) throw Error('Invalid Apple Music browse request.')
@@ -91,6 +105,9 @@ export function createAppleMusicSource({browser=globalThis, changed=()=>{}, befo
         const pending=controller.search(); browsePromise=pending
         try { await pending } finally { if (browsePromise===pending) browsePromise=null }
       }
+      if (controller.query!==query || controller.source!==source) throw Error('The Apple Music browse request changed.')
+      if (kind==='playlists' && !more && !query && source==='library') await fillPlaylists()
+      requireAuthorization()
       if (controller.query!==query || controller.source!==source) throw Error('The Apple Music browse request changed.')
       return page(controller.sections[kind])
     },

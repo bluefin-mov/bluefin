@@ -58,3 +58,20 @@ test('missing developer configuration produces useful setup text without a brows
   assert.match(snapshot.setup,/developer configuration/)
   assert.match(snapshot.setup,/No Apple account password or private key/)
 })
+test('connecting reads all library playlist pages once and stops on disconnect',async()=>{
+  const {api,c}=fixture()
+  const lists=c.sections.playlists
+  lists.next='two'
+  let calls=0
+  c.loadMore=async kind=>{
+    assert.equal(kind,'playlists')
+    lists.rows.push({type:'library-playlists',id:String(++calls),attributes:{name:'List '+calls}})
+    lists.next=calls===1?'three':null
+  }
+  await api.authorize()
+  assert.deepEqual((await api.list({kind:'playlists'})).rows.map(row=>row.title),['List 1','List 2'])
+  assert.equal(calls,2)
+  lists.next='four'
+  c.loadMore=async()=>{await api.disconnect();lists.next='five'}
+  assert.deepEqual((await api.authorize()).rows,[])
+})

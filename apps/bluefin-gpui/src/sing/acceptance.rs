@@ -85,7 +85,10 @@ fn local_round_trip() {
     });
     window
         .update(&mut app, |view, _, _| {
-            let tile = view.library.retain_match(track.clone(), Shelf::Music).unwrap();
+            let tile = view
+                .library
+                .retain_match(track.clone(), Shelf::Music)
+                .unwrap();
             view.player = Some(view.library.play(&tile).unwrap());
             view.playing = Some(tile);
         })
@@ -168,7 +171,8 @@ fn local_round_trip() {
                 .status
                 .plan
                 .unwrap()
-                .play_session.clone();
+                .play_session
+                .clone();
             assert!(view.music_key("escape", w, cx));
             session
         })
@@ -233,6 +237,43 @@ fn local_round_trip() {
         })
         .unwrap();
     wait!(|_: &Panel, out: &Output| out.status.paused);
+    window
+        .update(&mut app, |view, w, cx| {
+            let before = view
+                .music_output()
+                .unwrap()
+                .status
+                .plan
+                .unwrap()
+                .play_session;
+            view.music_button(Button::Sing, w, cx);
+            assert!(view.music.lyrics);
+            assert!(!view.sing.open);
+            assert!(view.can_pull_player());
+            view.sing_playback(w, false, cx).unwrap();
+            assert_eq!(
+                view.music_output()
+                    .unwrap()
+                    .status
+                    .plan
+                    .unwrap()
+                    .play_session,
+                before
+            );
+        })
+        .unwrap();
+    wait!(|p: &Panel, _: &Output| p.lyrics.timed() && !p.vocals);
+    window
+        .update(&mut app, |view, w, cx| {
+            view.sing.lyrics.select(1);
+            assert!(!view.can_pull_player());
+            view.sing.lyrics.follow();
+            assert!(view.can_pull_player());
+            view.music_button(Button::Sing, w, cx);
+            assert!(!view.music.lyrics);
+            assert!(!view.sing.open);
+        })
+        .unwrap();
     command!(Control::Sing);
     wait!(|p: &Panel, _: &Output| p.lyrics.timed() && !p.vocals);
     command!(Control::Line(1));
@@ -264,7 +305,8 @@ fn local_round_trip() {
                 .status
                 .plan
                 .unwrap()
-                .media_source.clone()
+                .media_source
+                .clone()
         })
         .unwrap();
     runtime
@@ -343,7 +385,8 @@ fn local_round_trip() {
     loop {
         let ready = window
             .update(&mut app, |view, _, _| {
-                view.library.update(Shelf::Music, &view.music_lane.term(""), None, None);
+                view.library
+                    .update(Shelf::Music, &view.music_lane.term(""), None, None);
                 view.library
                     .rows
                     .iter()
@@ -436,8 +479,16 @@ fn now_playing_keeps_seek_and_transport_in_view() {
                 out.status.position = 53.;
                 out.status.paused = true;
                 let area = w.viewport_size();
+                let lyrics = ui.music.lyrics.then(|| {
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_xl().child("Synthetic timed line"))
+                        .child(div().text_xl().child("Another test line"))
+                });
                 ui.music
-                    .now_playing(&self.1, &out, area, ui.television, false, None, cx)
+                    .now_playing(&self.1, &out, area, ui.television, false, None, lyrics, cx)
             })
         }
     }
@@ -506,6 +557,43 @@ fn now_playing_keeps_seek_and_transport_in_view() {
                 );
             })
             .unwrap();
+        let art_seek = window
+            .update(&mut app, |preview, _, cx| {
+                let original = preview.0.read(cx).music.seek.track.get().unwrap();
+                preview.0.update(cx, |ui, cx| {
+                    ui.music.lyrics = true;
+                    cx.notify();
+                });
+                original
+            })
+            .unwrap();
+        app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+            .unwrap();
+        window
+            .update(&mut app, |preview, _, cx| {
+                assert_eq!(
+                    preview.0.read(cx).music.seek.track.get().unwrap(),
+                    art_seek,
+                    "Lyrics moved the transport on {width}x{height}"
+                );
+            })
+            .unwrap();
+        if let Some(dir) = &capture {
+            app.capture_screenshot(window.into())
+                .unwrap()
+                .save(dir.join(format!("now-playing-{width}-lyrics.png")))
+                .unwrap();
+        }
+        window
+            .update(&mut app, |preview, _, cx| {
+                preview.0.update(cx, |ui, cx| {
+                    ui.music.lyrics = false;
+                    cx.notify();
+                });
+            })
+            .unwrap();
+        app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+            .unwrap();
         if let Some(dir) = &capture {
             app.capture_screenshot(window.into())
                 .unwrap()
@@ -515,7 +603,9 @@ fn now_playing_keeps_seek_and_transport_in_view() {
                 for (panel, button) in [("details", Button::Info), ("queue", Button::Queue)] {
                     window
                         .update(&mut app, |preview, w, cx| {
-                            preview.0.update(cx, |ui, cx| ui.music_button(button, w, cx));
+                            preview
+                                .0
+                                .update(cx, |ui, cx| ui.music_button(button, w, cx));
                         })
                         .unwrap();
                     app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))

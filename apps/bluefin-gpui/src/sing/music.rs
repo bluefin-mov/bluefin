@@ -116,6 +116,7 @@ pub(crate) struct Music {
     pub(super) shuffled: bool,
     pub(super) info: bool,
     pub(super) up_next: bool,
+    pub(super) lyrics: bool,
     pub(super) favorite: bool,
     play_recorded: bool,
     pub(super) focus: Option<Button>,
@@ -142,6 +143,7 @@ pub(super) enum Button {
     Next,
     Repeat,
     Sing,
+    Karaoke,
     Info,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     Route,
@@ -162,6 +164,10 @@ impl Music {
         p: gpui::Point<gpui::Pixels>,
     ) -> bool {
         use gpui::TouchPhase::*;
+        if self.lyrics || self.info || self.up_next {
+            self.album_drag = None;
+            return false;
+        }
         if phase == Started {
             if id.is_some() || self.album_drag.is_none() {
                 self.album_drag = self
@@ -191,6 +197,11 @@ impl Music {
         self.dock.is_some()
     }
 
+    // The outer player owns the full canvas. Only its controls are inset.
+    pub(crate) fn album_background(&self) -> gpui::Div {
+        self.light.background()
+    }
+
     pub(crate) fn expanded(&self) -> bool {
         !self.docked() && !self.list.is_empty()
     }
@@ -211,7 +222,13 @@ impl Music {
         Some(&self.list[*next].title)
     }
 
-    pub(super) fn queue(&mut self, tile: &Tile, rows: &[&Tile], pending: &[surface::Target], occurrence: usize) {
+    pub(super) fn queue(
+        &mut self,
+        tile: &Tile,
+        rows: &[&Tile],
+        pending: &[surface::Target],
+        occurrence: usize,
+    ) {
         // Import a shelf shuffle in exactly its existing order. Cross-source
         // selections stay with the shelf's resolver and its account checks.
         let upcoming = pending
@@ -238,8 +255,10 @@ impl Music {
         self.index = self
             .list
             .iter()
-            .enumerate().filter(|(_,t)| t.id == tile.id)
-            .nth(if self.shuffled {0}else{occurrence}).map(|(i,_)|i)
+            .enumerate()
+            .filter(|(_, t)| t.id == tile.id)
+            .nth(if self.shuffled { 0 } else { occurrence })
+            .map(|(i, _)| i)
             .unwrap_or_else(|| {
                 self.list.insert(0, Track::from(tile));
                 0
@@ -364,7 +383,10 @@ impl Bluefin {
 
     #[cfg(not(target_os = "tvos"))]
     pub(crate) fn can_pull_player(&self) -> bool {
-        !self.music.info && !self.music.up_next && !self.sing.open
+        !self.music.info
+            && !self.music.up_next
+            && !self.sing.open
+            && !(self.music.lyrics && self.sing.lyrics.browsing)
     }
 
     #[cfg(not(target_os = "tvos"))]
@@ -469,7 +491,12 @@ impl Bluefin {
     }
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     pub(crate) fn end_docked_library(&mut self, handle: &str) -> bool {
-        if !self.music.dock.as_ref().is_some_and(|d| d.tile.plan["libraryHandle"] == handle) {
+        if !self
+            .music
+            .dock
+            .as_ref()
+            .is_some_and(|d| d.tile.plan["libraryHandle"] == handle)
+        {
             return false;
         }
         self.music = Music::default();
@@ -485,7 +512,10 @@ impl Bluefin {
             self.player = Some(dock.player);
             self.playing = Some(dock.tile);
             #[cfg(target_family = "wasm")]
-            if self.playing.as_ref().is_some_and(|item| item.screen_media())
+            if self
+                .playing
+                .as_ref()
+                .is_some_and(|item| item.screen_media())
                 && let Some(video) = self.video_element()
                 && !crate::host::direct(&video)
             {
@@ -581,8 +611,11 @@ impl Bluefin {
             )
         };
         // Record the first moving decoder clock once, including docked play.
-        let started = !self.music.play_recorded && !state.status.busy && !state.status.paused
-            && !state.ended() && state.status.position > 0.
+        let started = !self.music.play_recorded
+            && !state.status.busy
+            && !state.status.paused
+            && !state.ended()
+            && state.status.position > 0.
             && (matches!(player, instance::Player::Public(_)) || state.status.plan.is_some());
         if started {
             self.remember_music_play(player, tile);
@@ -590,17 +623,30 @@ impl Bluefin {
         self.music.favorite = crate::progress::is_favorite(tile);
         if self.music.list.is_empty() {
             let all = self.results();
-            let rows: Vec<_> = all.iter().copied()
+            let rows: Vec<_> = all
+                .iter()
+                .copied()
                 .filter(|t| t.source == tile.source)
                 .collect();
             let songs =
                 shuffle::tracks(&rows, self.parent.as_ref(), self.preferences.skip_holidays);
             let mut music = Music::default();
             // The same recording may occur several times in a playlist.
-            let occurrence = if self.parent.as_ref().is_some_and(|p|p.category == "Playlist")
-                && all.get(self.selected).is_some_and(|t|t.id == tile.id && t.source == tile.source) {
-                all[..self.selected].iter().filter(|t|t.id == tile.id && t.source == tile.source).count()
-            } else {0};
+            let occurrence = if self
+                .parent
+                .as_ref()
+                .is_some_and(|p| p.category == "Playlist")
+                && all
+                    .get(self.selected)
+                    .is_some_and(|t| t.id == tile.id && t.source == tile.source)
+            {
+                all[..self.selected]
+                    .iter()
+                    .filter(|t| t.id == tile.id && t.source == tile.source)
+                    .count()
+            } else {
+                0
+            };
             music.queue(tile, &songs, &self.shuffle.pending, occurrence);
             music.load(player, tile, self.artwork(tile));
             if music.shuffled {
@@ -660,7 +706,9 @@ impl Bluefin {
                 // the first decoder's temporary grant or object URL.
                 if tile.id == track.id {
                     p.0.set_current_time(0.);
-                    if p.0.paused() { p.toggle(); }
+                    if p.0.paused() {
+                        p.toggle();
+                    }
                 }
                 return;
             }
@@ -761,7 +809,17 @@ impl Bluefin {
                 self.music.shuffle();
             }
             Button::Shuffle => (),
-            Button::Sing => self.sing_command(Control::Sing, cx),
+            Button::Sing => {
+                self.music.lyrics = !self.music.lyrics;
+                self.music.info = false;
+                self.music.up_next = false;
+                self.sing.lyrics.follow();
+            }
+            Button::Karaoke => {
+                self.music.info = false;
+                self.music.lyrics = true;
+                self.sing.open = true;
+            }
             Button::Info => {
                 self.music.up_next = false;
                 self.music.info = !self.music.info;
@@ -816,6 +874,7 @@ impl Bluefin {
                     Previous, Play, Next, Repeat, Favorite, Sing, Queue, Info, Collapse,
                 ];
                 if self.music.info {
+                    buttons.push(Karaoke);
                     buttons.push(Stop);
                 }
                 if self.music.multiple() {

@@ -424,6 +424,9 @@ impl Bluefin {
                     },
                 ))
             })
+            .when(dock && self.music.expanded(), |d| {
+                d.child(self.music.album_background().opacity(controls))
+            })
             .child(
                 div()
                     .absolute()

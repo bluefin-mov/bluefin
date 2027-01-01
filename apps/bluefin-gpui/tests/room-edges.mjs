@@ -20,6 +20,7 @@ try {
       @media (orientation: landscape) { :root {--left:52px;--right:52px;--top:0px;--bottom:21px} }
     </style><body><canvas></canvas><video></video><textarea inputmode="none"></textarea>
     <div id="bf-room" data-tv data-seated data-ready data-seekable data-count="1">${simulateInsets(room)}</div>`)
+  await page.addScriptTag({type:'module',content:read('site/release.js')+'\nkeepViewport()'})
   for (const [width,height] of [[390,694],[844,276],[844,390],[390,844],[390,694]]) {
     await page.setViewportSize({width,height})
     await page.waitForFunction(() => scrollY > 0)
@@ -51,7 +52,7 @@ try {
     const context = engine + ' ' + width + 'x' + height
     console.log(context, JSON.stringify(result))
     assert.equal(result.overflow, 'auto', context)
-    assert.equal(result.background, 'rgba(0, 0, 0, 0)', context)
+    assert.equal(result.background, 'rgb(7, 24, 40)', context)
     assert(result.top >= (width > height ? 115 : 52) && result.bottom >= 96, context)
     assert(result.left === 0 && result.right === width, context)
     assert(result.count > 6 && result.hits && result.behind, context)
@@ -67,7 +68,28 @@ try {
       return bounds
     })
     assert.deepEqual(full, [0,0,width,height], context)
+    const checkAnchor = async () => {
+      await page.waitForFunction(() => {
+        const rect=document.querySelector('body > canvas').getBoundingClientRect()
+        const anchor=parseFloat(getComputedStyle(document.body,'::before').top)
+        return Math.abs(rect.top+anchor)<=1 && rect.bottom >= innerHeight+anchor-1
+      },null,{timeout:2500})
+    }
+    for (const key of ['data-edit','data-couch','data-theater','data-full-video','data-player-docked']) {
+      for (const state of [true,false]) {
+        await page.evaluate(([key,state])=>{
+          const node=key==='data-player-docked'?document.body:document.querySelector('#bf-room')
+          node.toggleAttribute(key,state)
+          // Model a lost resting position during an orientation or view change.
+          document.documentElement.style.scrollSnapType='none'
+          scrollTo(0,0)
+        },[key,state])
+        await checkAnchor()
+        await page.evaluate(()=>document.documentElement.style.removeProperty('scroll-snap-type'))
+      }
+    }
   }
   await page.evaluate(() => document.querySelector('#bf-room').remove())
+  await page.waitForFunction(()=>scrollY >= 95 && getComputedStyle(document.documentElement).overflowY==='auto')
   assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('body > canvas')).pointerEvents),'auto')
 } finally { await browser.close() }

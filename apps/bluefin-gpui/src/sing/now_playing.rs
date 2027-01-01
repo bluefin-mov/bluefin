@@ -61,7 +61,7 @@ impl Music {
             }
             Repeat => "M3 11V9a3 3 0 0 1 3-3h14m-3-3 3 3-3 3M21 13v2a3 3 0 0 1-3 3H4m3-3-3 3 3 3",
             Favorite => "M12 2L15 8.6L22 9.3L16.8 14L18.2 21L12 17.5L5.8 21L7.2 14L2 9.3L9 8.6Z",
-            Sing => {
+            Sing | Karaoke => {
                 "M5 3h14a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3h-6l-5 4v-4H5a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3ZM8 12l2-3H8v1h2m4 2 2-3h-2v1h2"
             }
             Info => "M4 12h.2M12 12h.2M20 12h.2",
@@ -81,6 +81,7 @@ impl Music {
             Repeat => self.repeat,
             Info => self.info,
             Queue => self.up_next,
+            Sing => self.lyrics,
             Favorite => self.favorite,
             _ => false,
         };
@@ -95,6 +96,10 @@ impl Music {
         let jump = !self.multiple() && matches!(kind, Previous | Next);
         div()
             .id(("music-control", kind as usize))
+            .when(kind == Sing, |d| {
+                d.aria_label("Show lyrics").aria_selected(selected)
+            })
+            .when(kind == Karaoke, |d| d.aria_label("Karaoke options"))
             .when(kind == Stop, |d| d.aria_label("Stop playback"))
             .when(kind == Collapse, |d| {
                 d.aria_label("Minimize to mini player")
@@ -359,6 +364,7 @@ impl Music {
         tv: bool,
         moving: bool,
         room: Option<(gpui::Div, gpui::Div)>,
+        lyrics: Option<gpui::Div>,
         cx: &Context<Bluefin>,
     ) -> gpui::Div {
         let (width, height, wide, short, large, pad, gap, small, side) = Self::layout(area, tv);
@@ -524,6 +530,10 @@ impl Music {
                 .relative()
                 .child(material::player_panel(18., self.glass))
         };
+        #[cfg(not(target_os = "tvos"))]
+        if self.lyrics || self.info || self.up_next {
+            self.sleeve.set(None);
+        }
         let art = if self.up_next {
             let mut queue = div()
                 .id("music-queue")
@@ -568,6 +578,7 @@ impl Music {
                 .child(div().id("track-details").size_full().overflow_y_scroll().flex().flex_col()
                     .text_center().gap_2().text_sm()
                     .child(div().flex_none().truncate().font_weight(FontWeight::BOLD).child(tile.source_title.clone()))
+                    .child(self.control(Karaoke, small, false, Some("Karaoke options"), cx))
                     .child(self.control(Stop, small, false, Some("Stop playback"), cx))
                     .map(|d|{
                         #[cfg(all(target_family="wasm",feature="static-site"))]
@@ -577,6 +588,17 @@ impl Music {
                     .when(!tile.credit.is_empty(), |d| d.child(tile.credit.clone()))
                     .when_some(self.next_title(), |d, next| d.child(div().text_color(rgba(0xffffffd9)).child(format!("Next  ·  {next}"))))
                     .child(div().text_color(rgba(0xffffffd9)).child("Up and down seek 10 seconds. Space plays or pauses. M shows or hides the player.")))
+        } else if let Some(lyrics) = lyrics {
+            div()
+                .w(px(if wide {
+                    side.max(184.)
+                } else {
+                    (width - 2. * pad).min(520.)
+                }))
+                .h(px(side))
+                .flex_none()
+                .overflow_hidden()
+                .child(lyrics)
         } else {
             let art = receiver.unwrap_or_else(|| self.cover(tile, side));
             #[cfg(not(target_os = "tvos"))]
@@ -634,9 +656,6 @@ impl Music {
             .p(px(pad))
             .text_color(rgb(PLAYER_INK))
             .relative()
-            .when(!moving && backdrop.is_none(), |d| {
-                d.child(self.light.background())
-            })
             .when_some(backdrop, |d, b| d.child(b))
             .when(!wide && height >= 800., |view| view.pt(px(38.)))
             .children(header)

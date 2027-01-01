@@ -27,17 +27,26 @@ pub(super) enum Source {
 }
 
 #[cfg(target_family = "wasm")]
-async fn web_playlist(source: Source) -> Result<Option<String>, String> {
+async fn web_playlist(source: Source) -> Result<Option<Vec<String>>, String> {
     use std::{cell::RefCell, rc::Rc};
     use wasm_bindgen::closure::Closure;
     // Keep the tracks in Rust. JS receives only playlist names and counts and
     // returns the selected index and user-edited name.
     let choices = Rc::new(RefCell::new(Vec::new()));
     let pending = choices.clone();
-    let parse =
-        Closure::<dyn Fn(Vec<u8>, String) -> String>::new(move |bytes: Vec<u8>, name: String| {
+    let parse = Closure::<dyn Fn(Vec<u8>, String) -> String>::new(
+        move |bytes: Vec<u8>, name: String| {
             let mut pending = pending.borrow_mut();
-            pending.clear();
+            if bytes.is_empty() && name == "__bluefin_reset__" {
+                pending.clear();
+                return serde_json::json!({"offset":0,"lists":[]}).to_string();
+            }
+            // File choices replace a preview. A connected service appends bounded
+            // pages and returns an explicit index for each playlist.
+            if matches!(source, Source::File) {
+                pending.clear();
+            }
+            let offset = pending.len();
             match playlist::read(&bytes, &name) {
                 Ok(lists) => {
                     let summaries: Vec<_> = lists
@@ -48,12 +57,23 @@ async fn web_playlist(source: Source) -> Result<Option<String>, String> {
                             })
                         })
                         .collect();
-                    *pending = lists;
-                    serde_json::json!({"lists": summaries}).to_string()
+                    let bytes: usize = pending
+                        .iter()
+                        .chain(lists.iter())
+                        .try_fold(0usize, |total, list| {
+                            total.checked_add(serde_json::to_vec(list).ok()?.len())
+                        })
+                        .unwrap_or(usize::MAX);
+                    if offset + lists.len() > 200 || bytes > 8 * 1024 * 1024 {
+                        return serde_json::json!({"error":"Import up to 200 playlists and 8 MiB at once."}).to_string();
+                    }
+                    pending.extend(lists);
+                    serde_json::json!({"offset":offset,"lists": summaries}).to_string()
                 }
                 Err(error) => serde_json::json!({"error":error}).to_string(),
             }
-        });
+        },
+    );
     let picked = match source {
         Source::File => pick_music_playlist(parse.as_ref()).await,
         Source::Spotify => pick_music_service_playlist("spotify", parse.as_ref()).await,
@@ -62,14 +82,50 @@ async fn web_playlist(source: Source) -> Result<Option<String>, String> {
     let Some(selected) = picked.as_string() else {
         return Ok(None);
     };
-    let (index, name): (usize, String) =
-        serde_json::from_str(&selected).map_err(|_| "Invalid playlist selection.")?;
-    let mut choices = choices.borrow_mut();
-    let list = choices
-        .get_mut(index)
-        .ok_or("Invalid playlist selection.")?;
-    list.name = name.trim().to_owned();
-    Ok(Some(playlist::encode(list)?))
+    let selections: Vec<(usize, String)> = if selected.trim_start().starts_with('{') {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Batch {
+            imports: Vec<(usize, String)>,
+        }
+        serde_json::from_str::<Batch>(&selected)
+            .map_err(|_| "Invalid playlist selection.")?
+            .imports
+    } else {
+        vec![serde_json::from_str(&selected).map_err(|_| "Invalid playlist selection.")?]
+    };
+    let choices = choices.borrow();
+    encode_selections(&choices, selections).map(Some)
+}
+
+#[cfg(not(target_os = "tvos"))]
+fn encode_selections(
+    choices: &[bluefin_contract::music_services::ImportResult],
+    selections: Vec<(usize, String)>,
+) -> Result<Vec<String>, String> {
+    if selections.is_empty() || selections.len() > 200 {
+        return Err("Choose 1–200 playlists.".into());
+    }
+    let mut output = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut bytes = 0usize;
+    for (index, name) in selections {
+        if !seen.insert(index) {
+            continue;
+        }
+        let mut list = choices
+            .get(index)
+            .ok_or("Invalid playlist selection.")?
+            .clone();
+        list.name = name.trim().to_owned();
+        let raw = playlist::encode(&list)?;
+        bytes = bytes.checked_add(raw.len()).ok_or("Import too large.")?;
+        if bytes > 8 * 1024 * 1024 {
+            return Err("Import up to 8 MiB at once.".into());
+        }
+        output.push(raw);
+    }
+    Ok(output)
 }
 
 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
@@ -170,7 +226,13 @@ impl Bluefin {
                     }
                     match result {
                         #[cfg(target_family = "wasm")]
-                        Ok(text) => app.import_music_playlist(text, cx),
+                        Ok(mut lists) => {
+                            if lists.len() == 1 && matches!(_source, Source::File) {
+                                app.import_music_playlist(lists.remove(0), cx);
+                            } else {
+                                app.import_music_batch(lists, cx);
+                            }
+                        }
                         #[cfg(not(target_family = "wasm"))]
                         Ok(mut lists) => {
                             if lists.len() == 1 {
@@ -189,5 +251,30 @@ impl Bluefin {
             })
             .detach();
         }
+    }
+}
+
+#[cfg(all(test, not(target_os = "tvos")))]
+mod batch_tests {
+    use super::*;
+    #[test]
+    fn batch_selection_retains_order_repeats_and_renames_without_mutating_source() {
+        let list = playlist::read(br#"{"name":"Origin","tracks":[{"title":"Tone","artists":["Signal"]},{"title":"Tone","artists":["Signal"]}]}"#, "Mix").unwrap();
+        let output =
+            encode_selections(&list, vec![(0, " Imported ".into()), (0, "again".into())]).unwrap();
+        assert_eq!(output.len(), 1);
+        let result = bluefin_contract::music_services::import_playlist(
+            &bluefin_contract::music_services::ImportRequest {
+                format: bluefin_contract::music_services::ImportFormat::Json,
+                text: output[0].clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(result.name, "Imported");
+        assert_eq!(result.tracks.len(), 2);
+        assert_eq!(list[0].name, "Origin");
+        assert!(encode_selections(&list, vec![(1, "Missing".into())]).is_err());
+        assert!(encode_selections(&list, vec![]).is_err());
+        assert!(encode_selections(&list, vec![(0, " ".into())]).is_err());
     }
 }

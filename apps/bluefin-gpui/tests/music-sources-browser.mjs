@@ -22,7 +22,7 @@ try {
       let body,type='text/javascript',headers={...globalHeaders}
       if (path==='/') {type='text/html';body='<button id="start">Spotify</button><button id="apple">Apple</button><script type="module" src="/fixture.js"></script>'}
       else if(path==='/fixture.js') body=`import {pickMusicServicePlaylist} from '/music-panel.js';
-        const parse=bytes=>{const list=JSON.parse(new TextDecoder().decode(bytes));window.parsed=list;return JSON.stringify({lists:[{name:list.name,count:list.tracks.length,skipped:list.skipped}]})};
+        let offset=0;const parse=bytes=>{if(!bytes.length){offset=0;return '{}'} const list=JSON.parse(new TextDecoder().decode(bytes));window.parsed=list;return JSON.stringify({offset:offset++,lists:[{name:list.name,count:list.tracks.length,skipped:list.skipped}]})};
         document.querySelector('#start').onclick=()=>{window.pending=pickMusicServicePlaylist('spotify',parse).then(result=>{window.result=result;return result})};
         document.querySelector('#apple').onclick=()=>{window.pending=pickMusicServicePlaylist('apple',parse).then(result=>{window.result=result;return result})};`
       else if(path==='/music-panel.js')body=source
@@ -53,6 +53,7 @@ try {
       const pages={
         '/v1/me':{id:'self'},
         '/v1/me/playlists':{items:[{id:'own',name:'Evening',owner:{id:'self'}},{id:'editorial',name:'Editorial',owner:{id:'spotify'}}],next:null},
+        '/v1/me/tracks':{items:[{track:{type:'track',name:'Liked',artists:[{name:'Artist'}]}}],next:null},
         '/v1/playlists/own/items':{items:[{item:{type:'track',name:'Song',artists:[{name:'Singer'}]}}],next:null}
       }
       assert.ok(pages[path],path)
@@ -69,6 +70,7 @@ try {
   assert.equal(requests.filter(p=>!p.startsWith(origin)).length,0)
   await page.getByRole('button',{name:'Cancel',exact:true}).click()
   await page.click('#start')
+  await page.locator('[data-all]').uncheck()
   await page.locator('[name=client]').fill('a'.repeat(32))
   await page.getByRole('button',{name:'Sign in to Spotify',exact:true}).click()
   await page.locator('[data-choices]').waitFor({state:'visible'}).catch(async error=>{console.log({status:await page.locator('[role=status]').textContent(),requests,errors});throw error})
@@ -80,6 +82,13 @@ try {
   assert.equal(await page.evaluate(()=>window.result),'[0,"My evening"]')
   assert.deepEqual(await page.evaluate(()=>window.parsed.tracks),[{title:'Song',artists:['Singer']}])
   assert.deepEqual(calls,['/v1/me','/v1/me/playlists','/v1/playlists/own/items'])
+  assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0)
+  await page.reload()
+  await page.click('#start')
+  await page.locator('[name=client]').fill('a'.repeat(32))
+  await page.locator('[data-connect]').click()
+  await page.waitForFunction(()=>window.result)
+  assert.deepEqual(await page.evaluate(()=>JSON.parse(window.result)),{imports:[[0,'Liked Songs'],[1,'Evening']]})
   assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0)
   await page.reload()
   assert.equal(await page.locator('dialog').count(),0)

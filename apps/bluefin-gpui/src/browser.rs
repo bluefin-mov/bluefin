@@ -3,6 +3,13 @@ use serde_json::Value;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlVideoElement;
 
+// Focus transfers must never move the page that carries the room and app canvas.
+pub(super) fn focus_in_place(element: &web_sys::HtmlElement) {
+    let options = web_sys::FocusOptions::new();
+    options.set_prevent_scroll(true);
+    let _ = element.focus_with_options(&options);
+}
+
 // Only cross the Wasm boundary when entering or leaving an idle Home
 // screen. The release scheduler separately checks browser-owned activity.
 #[cfg(feature = "static-site")]
@@ -827,7 +834,7 @@ impl Drop for Player {
                 .and_then(|d| d.active_element())
                 .is_none_or(|active| active.tag_name() == "BODY")
         {
-            let _ = receiver.focus();
+            focus_in_place(&receiver);
         }
     }
 }

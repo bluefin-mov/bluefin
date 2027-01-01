@@ -28,6 +28,7 @@ enum Control {
     Room,
     Play,
     Sing,
+    Settings,
     Follow,
     Line(usize),
     Paste,
@@ -213,7 +214,7 @@ impl Panel {
             ));
             actions.push((
                 Control::Sing,
-                if self.open { "Close Sing" } else { "Sing" }.to_owned(),
+                if self.open { "Back to player" } else { "Sing" }.to_owned(),
             ));
         }
         if !self.open || state.status.finished {
@@ -406,7 +407,8 @@ impl Bluefin {
                 }
                 *panel = Panel::default();
             }
-            _ if !panel.open => return,
+            Control::Settings => panel.open = true,
+            _ if !panel.open && !self.music.lyrics => return,
             Control::Follow => panel.lyrics.follow(),
             Control::Line(row) => {
                 if let Some(start) = panel.lyrics.target(row, &state) {
@@ -453,7 +455,24 @@ impl Bluefin {
     }
 
     pub(super) fn sing_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
-        if self.player.is_none() || !self.sing.open || self.sing.controls.is_empty() {
+        if self.player.is_none() {
+            return false;
+        }
+        if self.music.lyrics && !self.sing.open {
+            match key {
+                "escape" | "back" | "s" => self.music.lyrics = false,
+                "up" | "down" => self.sing.lyrics.select(if key == "up" { -1 } else { 1 }),
+                "enter" => {
+                    if let Some(row) = self.sing.lyrics.selected() {
+                        self.sing_command(Control::Line(row), cx);
+                    }
+                }
+                _ => return false,
+            }
+            cx.notify();
+            return true;
+        }
+        if !self.sing.open || self.sing.controls.is_empty() {
             return false;
         }
         let panel = &mut self.sing;
@@ -518,10 +537,71 @@ impl Bluefin {
         let compact = area.width < px(650.);
         let short = area.height < px(480.);
         let status = &state.status;
-        if self.sing.open && animate && !motion::reduced(cx) {
+        if (self.sing.open || self.music.lyrics) && animate && !motion::reduced(cx) {
             w.request_animation_frame();
         }
         if !self.sing.open || state.ended() {
+            let inline = if self.music.lyrics && !state.ended() {
+                let (tile, player) = (self.playing.as_ref()?, self.player.as_ref()?);
+                let panel = &mut self.sing;
+                panel.sync(player, &state, cx);
+                panel.sync_lyrics(tile, player, &self.music.credits, &state, cx);
+                let font = if compact { 24. } else { 30. };
+                let mut lyrics = div().size_full().flex().flex_col().gap_1();
+                if panel.lyrics.empty() {
+                    lyrics = lyrics.child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_center()
+                            .child(panel.lyric_status(&state).to_owned()),
+                    );
+                } else {
+                    lyrics = lyrics.child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(panel.lyrics.view(&state, font, cx)),
+                    );
+                }
+                let mut actions = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_none()
+                    .gap_2();
+                if panel.lyrics.browsing && panel.lyrics.timed() {
+                    actions = actions.child(
+                        div()
+                            .id("lyrics-follow")
+                            .min_h(px(36.))
+                            .px_2()
+                            .cursor_pointer()
+                            .text_sm()
+                            .child("Follow lyrics")
+                            .on_click(
+                                cx.listener(|ui, _, _, cx| ui.sing_command(Control::Follow, cx)),
+                            ),
+                    );
+                }
+                actions = actions.child(
+                    div()
+                        .id("lyrics-options")
+                        .min_h(px(36.))
+                        .px_2()
+                        .cursor_pointer()
+                        .text_sm()
+                        .child("Lyrics & Sing options")
+                        .on_click(
+                            cx.listener(|ui, _, _, cx| ui.sing_command(Control::Settings, cx)),
+                        ),
+                );
+                Some(lyrics.child(actions))
+            } else {
+                None
+            };
             if self.sing.open {
                 self.sing = Default::default();
             }
@@ -566,6 +646,7 @@ impl Bluefin {
                 self.television,
                 moving,
                 room,
+                inline,
                 cx,
             ));
         }
@@ -718,13 +799,10 @@ impl Bluefin {
             .flex()
             .flex_col()
             .relative()
-            .bg(rgb(NAVY))
             .text_color(rgb(material::PLAYER_INK))
-            .rounded_xl()
             .p_2()
             .gap_2()
             .overflow_hidden()
-            .child(self.music.light.background())
             .child(header)
             .child(body);
         if status.finished

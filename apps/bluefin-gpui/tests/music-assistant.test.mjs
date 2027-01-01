@@ -5,8 +5,8 @@ import {readFileSync} from 'node:fs'
 
 const source = readFileSync(new URL('../music-assistant.js', import.meta.url), 'utf8')
 // Exercise the private wire helpers without adding API surface to the wasm module.
-const internals = source + '\nexport {Connection, endpoint, players, libraryItem, playlistText}'
-const {Connection, endpoint, players, libraryItem, playlistText} =
+const internals = source + '\nexport {Connection, endpoint, players, libraryItem, playlistText, importCollections}'
+const {Connection, endpoint, players, libraryItem, playlistText, importCollections} =
   await import('data:text/javascript;base64,' + Buffer.from(internals).toString('base64'))
 const base = 'https://music.example.test/prefix/'
 const fixture = 'fixture-profile'
@@ -585,4 +585,29 @@ if (engine) test('dialog, library, remote playback, import and isolated server a
   assert.deepEqual(unexpected,[])
   assert.deepEqual(errors,[])
   for (const req of requests) assert.equal(req.headers.authorization,undefined)
+})
+
+
+test('automatic import verifies ordered snapshots and skips empty collections',async()=>{
+  let revision=1
+  const client={libraryRevision:revision,verify:async()=>{},has:k=>['playlist','favorites'].includes(k),
+    browse:async(kind,offset)=>offset?[]:[playlist],
+    importRows:async parent=>parent.kind==='favorites'?[]:[track,track]}
+  const result=JSON.parse(await importCollections(client))
+  assert.equal(result.imports.length,1)
+  const imported=JSON.parse(result.imports[0])
+  assert.equal(imported.name,playlist.name)
+  assert.equal(imported.tracks.length,2)
+  client.importRows=async()=>[]
+  await assert.rejects(importCollections(client),/No nonempty/)
+  client.importRows=async()=>{client.libraryRevision++;return [track]}
+  await assert.rejects(importCollections(client),/changed during/)
+})
+
+test('automatic import rejects changed playlist order before returning any batch',async()=>{
+  let reads=0
+  const client={libraryRevision:1,verify:async()=>{},has:k=>k==='playlist',
+    browse:async(kind,offset)=>offset?[]:[playlist],
+    importRows:async()=>++reads===1?[track,second]:[second,track]}
+  await assert.rejects(importCollections(client),/changed during/)
 })
