@@ -163,9 +163,7 @@ final class OwnerSlot {
     // Protect intentionally declines immediate publication. The owner must
     // export, re-open and decrypt their file in a separate authenticated step.
     func run(_ action: Action, installation: Data) throws -> (file: Data, code: String)? {
-        let pending = directory.appendingPathComponent("pending-bootstrap.sealed")
-        let ledger = directory.appendingPathComponent("membership.redb")
-        let path = Array(pending.path.utf8)
+        let path = try PersonalFile.owner.path(in: directory)
         let context = Unmanaged.passUnretained(self).toOpaque()
         var key = anchor.key
         defer { key.resetBytes(in: 0..<key.count) }
@@ -225,7 +223,7 @@ final class OwnerSlot {
                 } }
                 guard let handle else { throw PersonalRemoteError.invalidMembership }
                 defer { bf_native_personal_bootstrap_free(handle) }
-                let output = Array(ledger.path.utf8)
+                let output = try PersonalFile.ledger.path(in: directory)
                 var result = BFPersonalCheckpoint()
                 let complete = bf_native_personal_bootstrap_commit(handle, wrapping, output, output.count, context, {
                     raw, current, history, count in

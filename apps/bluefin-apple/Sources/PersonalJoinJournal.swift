@@ -290,11 +290,11 @@ private extension PersonalJoinJournal {
         }
     }
 
-    var ledgerPath: [UInt8] { Array(directory.appendingPathComponent("membership.redb").path.utf8) }
+    var ledgerPath: [UInt8] { get throws { try PersonalFile.ledger.path(in: directory) } }
 
     func viewerHandle(_ link: NativeRemoteLink) throws -> OpaquePointer {
         let file = directory.appendingPathComponent("pending-personal.sealed")
-        let path = Array(file.path.utf8)
+        let path = try PersonalFile.viewer.path(in: directory)
         var anchor = prior.native
         var pin = try PersonalRemoteAccount.pin(peer)
         let handle = try withSecrets(link) { installation, wrapping in
@@ -312,7 +312,7 @@ private extension PersonalJoinJournal {
         var old = prior.native
         var next = target.native
         var output = BFPersonalCheckpoint()
-        let file = ledgerPath
+        let file = try ledgerPath
         let ok = try withSecrets(link) { installation, wrapping in
             try withCallbacks { context, _, publish in
                 try data.withUnsafeBytes { evidence in
@@ -434,7 +434,7 @@ enum NativeJoinSession {
         defer { stop.detach(); bf_native_personal_join_enrollment_free(enrollment) }
         try stop.use(.enrollment(enrollment))
         var output = BFPersonalCheckpoint()
-        let path = journal.ledgerPath
+        let path = try journal.ledgerPath
         let ok = try journal.withSecrets(link) { _, key in
             journal.withCallbacks { context, stage, publish in
                 bf_native_personal_join_commit(enrollment, key, path, path.count, context, stage, publish, &output)
@@ -447,7 +447,7 @@ enum NativeJoinSession {
                              _ stop: JoinCancellation, _ present: Present, _ confirm: Confirm) async throws {
         var tip = journal.prior.native
         var pin = try PersonalRemoteAccount.pin(journal.peer)
-        let path = journal.ledgerPath, relays = Array(link.relays)
+        let path = try journal.ledgerPath, relays = Array(link.relays)
         let listener = try journal.withSecrets(link) { seed, key in
             bf_native_personal_join_host_listen(seed, key, path, path.count, &tip, &pin, relays, relays.count)
         }

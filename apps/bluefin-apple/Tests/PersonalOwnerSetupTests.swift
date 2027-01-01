@@ -58,6 +58,25 @@ final class PersonalOwnerSetupTests: XCTestCase {
         XCTAssertThrowsError(try OwnerAnchor(Data([4]) + Data(count: 32)))
     }
 
+    func testCanonicalNativePathsKeepFinalComponentsUnresolved() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        let directory = root.appendingPathComponent("private folder")
+        let redirect = root.appendingPathComponent("alias")
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        try manager.createSymbolicLink(at: redirect, withDestinationURL: directory)
+        let parent = try XCTUnwrap(realpath(directory.path, nil))
+        defer { free(parent) }
+        for name in PersonalFile.allCases {
+            let file = directory.appendingPathComponent(name.rawValue)
+            try manager.createSymbolicLink(at: file, withDestinationURL: root)
+            let expected = Array((String(cString: parent) + "/" + name.rawValue).utf8)
+            XCTAssertEqual(try name.path(in: directory), expected)
+            XCTAssertThrowsError(try name.path(in: redirect))
+        }
+    }
+
     func testBoundedRecoveryFile() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }

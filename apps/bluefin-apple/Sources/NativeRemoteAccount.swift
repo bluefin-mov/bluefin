@@ -37,6 +37,29 @@ struct PersonalAccountHead: Sendable, Equatable {
     }
 }
 
+// Foundation can drop the /private prefix on Apple systems even after
+// resolvingSymlinksInPath(). Keep the canonical directory as bytes through
+// the FFI. Never resolve the leaf, which Rust must check or create exclusively.
+enum PersonalFile: String, CaseIterable {
+    case ledger = "membership.redb"
+    case owner = "pending-bootstrap.sealed"
+    case viewer = "pending-personal.sealed"
+
+    func path(in directory: URL) throws -> [UInt8] {
+        guard directory.isFileURL, let resolved = realpath(directory.path, nil) else {
+            throw PersonalRemoteError.invalidMembership
+        }
+        defer { free(resolved) }
+        let canonical = String(cString: resolved)
+        let original = directory.path
+        let systemAlias = original.hasPrefix("/var/") || original.hasPrefix("/tmp/")
+        guard canonical == original || (systemAlias && canonical == "/private" + original) else {
+            throw PersonalRemoteError.invalidMembership
+        }
+        return Array((canonical + "/" + rawValue).utf8)
+    }
+}
+
 enum PersonalRemoteError: LocalizedError {
     case notEnrolled, invalidMembership, noShare, changed, locked, viewerOnly, noSound
     var errorDescription: String? {
@@ -177,7 +200,7 @@ enum PersonalRemoteAccount {
         var metadata = URLResourceValues()
         metadata.isExcludedFromBackup = true
         try folder.setResourceValues(metadata)
-        let file = Array(folder.appendingPathComponent("membership.redb").path.utf8)
+        let file = try PersonalFile.ledger.path(in: folder)
         var tip = trusted.native
         let ok = installation.withUnsafeBytes { local in member.withUnsafeBytes { participant in
             history.withUnsafeBytes { changes in
@@ -262,7 +285,7 @@ enum PersonalRemoteAccount {
         var nativePeer = try pin(peer)
         var tip = trusted.native
         let slot = try folder(for: key, create: false)
-        let file = Array(slot.appendingPathComponent("membership.redb").path.utf8)
+        let file = try PersonalFile.ledger.path(in: slot)
         let session = link.seed.withUnsafeBytes { installation in key.withUnsafeBytes { keyBytes in
             bf_native_personal_open(installation.bindMemory(to: UInt8.self).baseAddress,
                                     keyBytes.bindMemory(to: UInt8.self).baseAddress, file, file.count, &tip)
