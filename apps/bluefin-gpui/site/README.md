@@ -413,6 +413,20 @@ size while the usable control area follows viewport and safe-area changes.
 The Home artwork can extend behind the status area. The header and tabs
 stay inside it. Installed web apps use the standalone viewport.
 
+Starting 3D video with Play or Resume requests document fullscreen during
+the gesture, before the room loads. Reopening the mini player or selecting
+a room also requests it. Browsers decide whether to accept the request.
+On iPhone Safari, swipe up along the right edge of the room to shrink the
+toolbar. The rest of the picture keeps the camera gestures.
+
+On a phone, choose **View → Motion look** and allow motion access if asked.
+The first reading establishes your viewing direction. Turn to look around,
+drag to pan, pinch to zoom or twist two fingers to adjust the horizon.
+Center clears the adjustment and recenters on the TV. Gravity supplies the
+level in portrait and landscape. The room retains the last usable level
+when the phone lies flat. Motion stays on this device and ends when you
+switch it off or leave the room. This mode does not use the camera.
+
 Use **View → Full screen room** to keep the room interactive on browsers
 that support document fullscreen. Tap the TV to open the movie in the
 device player, or use **Full screen** beside PiP for Bluefin controls.

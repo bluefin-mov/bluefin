@@ -755,7 +755,7 @@ impl Player {
         #[cfg(feature = "static-site")]
         if needs_hls {
             start_stream(&video, src);
-            if native && item.screen_media() {
+            if item.screen_media() {
                 television::launch(&video);
             }
             return Ok(Self(video, checkpoint, return_focus, radio));

@@ -9,7 +9,7 @@ body:has(#bf-room[data-full-video]) > video[data-full-video]:not([data-native-pl
  border-radius:0!important;pointer-events:none!important;transition:none!important
 }
 #bf-room[data-full-video] canvas {opacity:0!important;transition:none;cursor:pointer}
-#bf-room[data-full-video] :is(.guide,[data-key=lighting],[data-key=picture],[data-key=remote],[data-key=zoom-tv],[data-key=room-screen]) {display:none!important}
+#bf-room[data-full-video] :is(.guide,[data-key=lighting],[data-key=picture],[data-key=remote],[data-key=zoom-tv],[data-key=room-screen],[data-key=gyro]) {display:none!important}
 /* The room normally extends under the browser bars. While the decoder
    is fullscreen the controls must follow the visible viewport, even
    when the browser declines document fullscreen or rotates mid-film. */
@@ -62,6 +62,7 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
 }
 #bf-room .bar {inset:var(--bf-controls,0)}
 #bf-room .dialog-frame {position:absolute;inset:var(--bf-controls,0);pointer-events:none}
+#bf-room .toolbar-pan {display:none}
 #bf-room .dialog-frame aside {pointer-events:auto}
 #bf-room canvas {display:block!important;width:100%!important;height:100%!important;position:absolute!important;inset:0!important;cursor:grab;touch-action:none;opacity:0;transition:opacity .26s}
 #bf-room:not([data-ready]) .deck {display:none!important}
@@ -264,7 +265,7 @@ video[data-room-warming]:not(:fullscreen):not([data-native-player]) {
 </svg>
 <button data-key="back-to-room">Return to room</button>
 <canvas aria-label="Drag to look around. Pinch or scroll to zoom."></canvas>
-<div class="dialog-frame"><aside aria-label="Watch together">
+<div class="dialog-frame"><div class="toolbar-pan" aria-hidden="true"></div><aside aria-label="Watch together">
 <strong>Bluefin Connect</strong>
 <span>Open the same title on each device. Share the private code with up to four guests. Everyone can move and adjust the room. Voice is off until you turn on your mic.</span>
 <input aria-label="Private room code" maxlength="150" placeholder="Paste a room code" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off">
@@ -315,7 +316,7 @@ video[data-room-warming]:not(:fullscreen):not([data-native-player]) {
       <span class="panel-label">3D Rooms</span>
       <div class="row room-mode" role="group" aria-label="3D Rooms"><button data-key="rooms-on" aria-pressed="false">On</button><button data-key="rooms-off" aria-pressed="false">Off</button><button data-key="rooms-auto" aria-pressed="false">Automatic</button></div>
       <div class="row quick-actions"><button data-key="home">Center view</button><button data-key="zoom-tv" hidden>Fill with TV</button></div>
-      <div class="row"><button data-key="room-screen" hidden>Full screen room</button></div>
+      <div class="row quick-actions"><button data-key="room-screen" hidden>Full screen room</button><button data-key="gyro" aria-pressed="false" aria-label="Motion look" title="Turn your phone to look around. Twist two fingers to level. Center resets." hidden>Motion look</button></div>
       <details class="room-advanced"><summary data-key="advanced-camera">Camera</summary><div class="advanced-body">
         <div class="row"><button data-key="far">Step back</button><button data-key="near">Closer</button><button data-key="spin">Rear</button><button data-key="skyline" hidden>City view</button></div>
         <div class="row"><button data-key="receiver">Listen</button><button data-key="walk">Watch</button><button data-key="explore">Explore</button><button data-key="vr" hidden>Enter VR</button><button data-key="ar" hidden>View in AR</button></div>

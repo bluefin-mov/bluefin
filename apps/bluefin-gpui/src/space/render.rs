@@ -1130,6 +1130,7 @@ impl Renderer {
         } else {
             camera.viewport(layout.extent, layout.picture);
         }
+        camera.roll(s.gravity.get() + s.trim.get());
         s.last_view.set(Some((camera.clone(), self.plane)));
         s.wick_visible.set(
             s.room_id() == 5 && {

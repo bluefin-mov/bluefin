@@ -220,10 +220,10 @@ pub(crate) struct ChannelLaunch(Option<wasm_bindgen_futures::JsFuture>);
 impl ChannelLaunch {
     pub(crate) fn request() -> Option<Self> {
         let d = web_sys::window()?.document()?;
-        if !touch_activation() || current(&d).is_some() {
+        if !launch_activation(&d, !super::room_mode().use_rooms(|| super::rooms_ready().unwrap_or(false))) {
             return None;
         }
-        let reply = request_page(&d, false)?
+        let reply = request_page(&d, true)?
             .dyn_into::<js_sys::Promise>()
             .ok()?;
         Some(Self(Some(reply.into())))
@@ -259,27 +259,30 @@ impl Drop for ChannelLaunch {
     }
 }
 
-// Spend a touch activation while the decoder is being started, before
-// metadata and the room assets arrive. Autoplay has no such activation.
+// Request the document during Play, before media authorization and the
+// asynchronous room load spend the gesture. Flat desktop playback keeps
+// its existing size. Never take over native presentation or PiP.
 pub(crate) fn launch(video: &HtmlVideoElement) {
-    if touch_activation() {
+    if !video.has_attribute("data-native-player")
+        && let Some(d) = video.owner_document()
+        && launch_activation(&d, super::direct(video))
+    {
         request_screen(video);
     }
 }
 
-fn touch_activation() -> bool {
-    let Some(w) = web_sys::window() else {
+fn launch_activation(d: &web_sys::Document, flat: bool) -> bool {
+    let Some(w) = d.default_view() else { return false };
+    if !matches!(room_screen(d), Some(RoomScreen::Enter)) {
         return false;
-    };
-    w.match_media("(any-pointer: coarse) and (display-mode: browser)")
-        .ok()
-        .flatten()
-        .is_some_and(|m| m.matches())
-        && js_sys::Reflect::get(&w.navigator(), &"userActivation".into())
-            .and_then(|u| js_sys::Reflect::get(&u, &"isActive".into()))
-            .ok()
-            .and_then(|v| v.as_bool())
-            == Some(true)
+    }
+    if flat && !w.match_media("(any-pointer: coarse)").ok().flatten().is_some_and(|m| m.matches()) {
+        return false;
+    }
+    // Older prefixed implementations enforce activation internally.
+    js_sys::Reflect::get(&w.navigator(), &"userActivation".into())
+        .and_then(|u| js_sys::Reflect::get(&u, &"isActive".into()))
+        .ok().and_then(|v| v.as_bool()).unwrap_or(true)
 }
 
 // Keep a fullscreen room fullscreen when the movie returns. A new

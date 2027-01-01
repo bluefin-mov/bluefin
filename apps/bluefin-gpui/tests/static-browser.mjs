@@ -277,14 +277,21 @@ try {
           await page.waitForSelector('#bf-room:not([data-idle])')
         }
         await expand.tap()
-        await page.waitForFunction(v => document.fullscreenElement === v,decoder)
+        // The movie button keeps Bluefin controls in the document. Only
+        // the TV tap above gives the browser the bare video element.
+        await page.waitForFunction(v => document.fullscreenElement === document.documentElement &&
+          v.hasAttribute('data-full-video') && !v.controls && !v.hasAttribute('data-native-player') &&
+          document.querySelector('#bf-room[data-full-video] [data-key=expand][aria-pressed=true]'),decoder)
         assert(!await page.locator('#bf-room-output').count())
         const second = await decoder.evaluate(v=>v.currentTime)
+        await page.waitForFunction(([v,t]) => !v.paused && v.currentTime > t + 1,[decoder,second])
         await page.evaluate(() => document.exitFullscreen())
-        await page.waitForFunction(([v,t]) => !v.hasAttribute('data-native-player')
-          && !v.paused && v.currentTime > t + 1, [decoder,second])
+        await page.waitForFunction(([v,t]) => !document.fullscreenElement &&
+          !v.hasAttribute('data-full-video') && !v.hasAttribute('data-native-player') &&
+          !v.paused && v.currentTime > t + 1, [decoder,second])
         assert(await scene.evaluate(e => e === document.getElementById('bf-room')))
-        console.log('Full screen beside PiP used the movie decoder and returned to the mounted room.')
+        assert(await decoder.evaluate((v,url) => v.isConnected && v.currentSrc === url,beforeNative.url))
+        console.log('Full screen beside PiP used Bluefin controls with the same playing decoder and room.')
         const counts = await decoder.evaluate(async video => {
           const canvas = document.querySelector('#bf-room canvas')
           const queue = GPUQueue.prototype
@@ -530,7 +537,7 @@ try {
       assert.deepEqual(handoff,Array(9).fill(true))
       // Simulate a host ignoring the opt-out on app switch, then an
       // intentional PiP request on the same, genuinely decoded video.
-      const pip = await decoder.evaluate(v => {
+      const pip = await decoder.evaluate(async v => {
         const disabled = () => v.hasAttribute('disablepictureinpicture')
         const result = [disabled()]
         let mode = 'picture-in-picture'
@@ -560,15 +567,19 @@ try {
         result.push(v.getAttribute('data-native-player'))
         mode = 'fullscreen'
         v.dispatchEvent(new Event('webkitpresentationmodechanged'))
-        result.push(mode, v.hasAttribute('data-native-player'))
+        // An intermediate fullscreen event may be followed by a hidden
+        // notification. Never tear down PiP in the same task. A confirmed
+        // foreground exit must eventually restore this same decoder.
+        result.push(mode, v.getAttribute('data-native-player'))
         v.dispatchEvent(new Event('leavepictureinpicture'))
-        result.push(disabled())
+        await new Promise(resolve => setTimeout(resolve, 350))
+        result.push(mode, v.hasAttribute('data-native-player'), disabled())
         delete v.webkitPresentationMode
         delete v.webkitSetPresentationMode
         delete v.requestPictureInPicture
         return result
       })
-      assert.deepEqual(pip,[true,'inline','inline',false,'picture-in-picture',false,'pip','inline',false,true])
+      assert.deepEqual(pip,[true,'inline','inline',false,'picture-in-picture',false,'pip','fullscreen','pip','inline',false,true])
       // Native presentation borrows the same decoder and returns to the
       // mounted scene. Entry and Done must not seek, load or replace it.
       const native = await decoder.evaluate(v => {
@@ -576,7 +587,7 @@ try {
         const src = v.currentSrc, time = v.currentTime, object = v.srcObject
         const original = v.webkitEnterFullscreen
         v.webkitEnterFullscreen = () => v.dispatchEvent(new Event('webkitbeginfullscreen'))
-        document.querySelector('#bf-room [data-key=expand]').click()
+        document.querySelector('#bf-room [data-key=native]').click()
         const entered = v.getAttribute('data-native-player') === 'fullscreen'
         v.dispatchEvent(new Event('webkitendfullscreen'))
         const returned = !v.hasAttribute('data-native-player') && document.getElementById('bf-room') === room

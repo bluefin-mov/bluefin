@@ -18,6 +18,8 @@ use controls::Remote;
 pub(crate) use controls::{START_HOME, panel_size, start_on_home};
 mod geometry;
 mod gpu;
+mod gyro;
+mod gyro_math;
 mod lens;
 mod lounge;
 mod party;
@@ -52,6 +54,8 @@ type Listener = Closure<dyn Fn(web_sys::Event)>;
 struct Pinch {
     fingers: [(i32, f32, f32); 2],
     start: f32,
+    angle: f32,
+    trim: f32,
     zoom: f32,
 }
 type Drag = (i32, f32, f32, [f32; 2]);
@@ -143,6 +147,9 @@ struct Scene {
     reduced: bool,
     renderer: RefCell<Option<render::Renderer>>,
     xr: RefCell<Option<xr::Session>>,
+    gyro: RefCell<gyro::Sensor>,
+    gravity: Cell<f32>,
+    trim: Cell<f32>,
     callback: RefCell<Option<Frame>>,
     frame: Cell<Option<i32>>,
     decoded: Cell<Option<u32>>,
@@ -1256,7 +1263,7 @@ impl Scene {
     fn mark_camera(&self) {
         let [yaw, pitch] = self.look.get();
         let displaced = self.eye.get() != geometry::seat(self.room_id());
-        let offset = displaced || yaw.abs() + pitch.abs() + (self.zoom.get() - 1.).abs() > 0.001;
+        let offset = displaced || self.trim.get().abs() > 0.001 || yaw.abs() + pitch.abs() + (self.zoom.get() - 1.).abs() > 0.001;
         flag(&self.root, "data-offset", offset);
         if offset {
             flag(&self.root, "data-explored", true);
@@ -1264,6 +1271,8 @@ impl Scene {
     }
     fn reset(&self) {
         self.knob.set(None);
+        gyro::rebase(self);
+        self.trim.set(0.);
         self.look.set([0., 0.]);
         self.eye.set(geometry::seat(self.room_id()));
         self.zoom.set(1.);
@@ -1321,6 +1330,10 @@ impl Scene {
         let kind = event.type_();
         if self.closed.get() {
             return;
+        }
+        if kind == "visibilitychange" || kind == "pagehide" {
+            gyro::rebase(self);
+            if kind == "visibilitychange" { return; }
         }
         if self.full_video() {
             if kind.ends_with("fullscreenchange") && !television::expanded(&self.video) {
@@ -1622,6 +1635,8 @@ impl Scene {
                     self.pinch.set(Some(Pinch {
                         fingers: [(first, ax, ay), (id, x, y)],
                         start: (ax - x).hypot(ay - y).max(4.),
+                        angle: (ay - y).atan2(ax - x),
+                        trim: self.trim.get(),
                         zoom: self.zoom.get(),
                     }));
                     self.drag.set(None);
@@ -1643,6 +1658,9 @@ impl Scene {
                         }
                         *point = (id, x, y);
                         let [(_, ax, ay), (_, bx, by)] = pinch.fingers;
+                        if matches!(*self.gyro.borrow(), gyro::Sensor::Active(_)) {
+                            self.trim.set(gyro_math::twist(pinch.trim, pinch.angle, ax - bx, ay - by));
+                        }
                         if self.seated() {
                             self.zoom.set(
                                 (pinch.zoom * (ax - bx).hypot(ay - by) / pinch.start)
@@ -1681,9 +1699,11 @@ impl Scene {
                     if self.tap.get() {
                         self.look_around();
                     }
+                    let (sn, cs) = (self.gravity.get() + self.trim.get()).sin_cos();
+                    let (dx, dy) = (x - ax, y - ay);
                     self.look.set([
-                        (yaw - (x - ax) * factor) % std::f32::consts::TAU,
-                        (pitch - (y - ay) * factor).clamp(-1.39, 1.39),
+                        (yaw - (cs * dx + sn * dy) * factor) % std::f32::consts::TAU,
+                        (pitch - (cs * dy - sn * dx) * factor).clamp(-1.39, 1.39),
                     ]);
                 }
                 if kind == "pointerup" || kind == "pointercancel" {
@@ -1910,7 +1930,11 @@ impl Scene {
                 }),
                 "near" => self.walk(0.19, 0.),
                 "far" => self.walk(-0.19, 0.),
-                "vr" | "ar" => xr::launch(self, k == "ar"),
+                "gyro" => gyro::toggle(self),
+                "vr" | "ar" => {
+                    gyro::stop(self);
+                    xr::launch(self, k == "ar");
+                }
                 "lines" => {
                     self.lines.set(!self.lines.get());
                     send(Command::Lines);
@@ -2078,6 +2102,9 @@ impl Gallery {
             reduced: motion::reduced(cx),
             renderer: Default::default(),
             xr: Default::default(),
+            gyro: Default::default(),
+            gravity: Cell::new(0.),
+            trim: Cell::new(0.),
             callback: Default::default(),
             frame: Cell::new(None),
             decoded: Default::default(),
@@ -2178,7 +2205,7 @@ impl Gallery {
                 viewport.add_event_listener_with_callback(kind, cb).ok()?;
             }
         }
-        for kind in ["fullscreenchange", "webkitfullscreenchange"] {
+        for kind in ["fullscreenchange", "webkitfullscreenchange", "visibilitychange"] {
             d.add_event_listener_with_callback(kind, cb).ok()?;
         }
         window
@@ -2311,6 +2338,7 @@ impl Gallery {
                 } else {
                     s.finish();
                 }
+                gyro::detect(&s);
                 xr::detect(&s);
             } else if s.screen && s.song.is_none() {
                 let _ = s.tx.unbounded_send(Command::Failed);
@@ -2325,6 +2353,7 @@ impl Drop for Gallery {
     fn drop(&mut self) {
         let s = &self.scene;
         s.closed.set(true);
+        gyro::stop(s);
         if s.full_video() {
             flag(&s.video, "data-full-video", false);
             television::full_video(&s.video, false);
@@ -2353,7 +2382,7 @@ impl Drop for Gallery {
                 }
             }
             if let Some(d) = w.document() {
-                for kind in ["fullscreenchange", "webkitfullscreenchange"] {
+                for kind in ["fullscreenchange", "webkitfullscreenchange", "visibilitychange"] {
                     let _ = d.remove_event_listener_with_callback(kind, cb);
                 }
             }
@@ -2416,6 +2445,7 @@ impl Bluefin {
             self.start_room(false, cx);
         }
         if let Some(g) = &self.room.gallery {
+            television::launch(&g.scene.video);
             g.scene.tray("picture");
             g.scene.wake();
         }

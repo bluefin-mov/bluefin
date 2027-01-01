@@ -484,6 +484,13 @@ impl Bluefin {
             crate::host::docked(false);
             self.player = Some(dock.player);
             self.playing = Some(dock.tile);
+            #[cfg(target_family = "wasm")]
+            if self.playing.as_ref().is_some_and(|item| item.screen_media())
+                && let Some(video) = self.video_element()
+                && !crate::host::direct(&video)
+            {
+                crate::host::television::launch(&video);
+            }
             self.shuffle = dock.shuffle;
         }
     }

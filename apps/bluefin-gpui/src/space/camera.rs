@@ -278,6 +278,18 @@ impl Camera {
         (t > 0.03 && a.abs() <= w * 0.5 && b.abs() <= h * 0.5).then_some([a, b])
     }
 
+    /// Roll around the optical axis. Use the same basis for drawing,
+    /// reflections, the separate decoder plane and inverse hit testing.
+    pub fn roll(&mut self, angle: f32) {
+        if angle == 0. { return; }
+        let (sn, cs) = angle.sin_cos();
+        for column in self.view.chunks_exact_mut(4) {
+            let (x, y) = (column[0], column[1]);
+            column[0] = cs * x + sn * y;
+            column[1] = cs * y - sn * x;
+        }
+    }
+
     // The decoder and the GPU see the same off-axis frustum. Expand the
     // scenery into the space under browser chrome without stretching the
     // picture or moving the optical centre into an obscured area.

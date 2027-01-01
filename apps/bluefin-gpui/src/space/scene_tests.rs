@@ -982,6 +982,8 @@ fn each_interior_has_independent_light_paths_and_room_materials() {
 
 #[path = "camera.rs"]
 mod camera;
+#[path = "gyro_math.rs"]
+mod gyro_math;
 
 #[test]
 fn room_rotation_is_rigid_and_seated_lens_keeps_the_screen_in_frame() {
@@ -1021,6 +1023,23 @@ fn room_rotation_is_rigid_and_seated_lens_keeps_the_screen_in_frame() {
                         offset.abs() < 0.5,
                         "screen pick for room {id}, kind {kind}, aspect {aspect}, offset {offset}"
                     );
+                }
+                // Project off-center points and pick them back through the
+                // rotated lens. Gravity must move the TV and its target together.
+                for roll in [0.43, -0.91, std::f32::consts::FRAC_PI_2] {
+                    let mut tilted = seated.clone();
+                    tilted.roll(roll);
+                    assert_eq!(tilted.eye, seated.eye);
+                    for offset in [0.4, 0.57] {
+                        let [a, b, depth] = tilted.project(
+                            [x + offset * w, 0.722 + y, z + geometry::cabinet_z(id)], 1., 1.,
+                        );
+                        assert_eq!(
+                            tilted.device(id, [a / depth, b / depth], mesh.plane, 0., false)
+                                == Some(camera::Target::Television),
+                            offset < 0.5,
+                        );
+                    }
                 }
                 // The expanded picture uses the available rectangle even
                 // with different amounts of scenery behind each toolbar.

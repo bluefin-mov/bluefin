@@ -36,7 +36,7 @@ canvas { display: block }
    Use a stable large viewport so toolbar motion doesn't resize GPU textures. */
 @supports (-webkit-touch-callout: none) and (height: 100lvh) {
   @media (display-mode: browser) and (pointer: coarse) {
-    html:not(:fullscreen) {
+    html:not(:is(:fullscreen, :-webkit-full-screen)) {
       --reach: clamp(64px, 8svh, 80px);
       /* The room and any separately composited video share document
          coordinates with the app canvas. Only the transport is inset. */
@@ -50,31 +50,39 @@ canvas { display: block }
        in either orientation. An opaque, clipped root leaves solid bands
        behind the browser controls. The room renderer places controls
        inside the visible region, independently of this extra artwork. */
-    html:not(:fullscreen):has(#bf-room[data-tv]) {
+    html:not(:is(:fullscreen, :-webkit-full-screen)):has(#bf-room[data-tv]) {
       --reach: max(96px, env(safe-area-inset-top), env(safe-area-inset-bottom));
       overflow-y: auto;
       background: transparent;
     }
     @media (orientation: landscape) {
-      html:not(:fullscreen):has(#bf-room[data-tv]) { --reach: max(144px, env(safe-area-inset-top)) }
+      html:not(:is(:fullscreen, :-webkit-full-screen)):has(#bf-room[data-tv]) { --reach: max(144px, env(safe-area-inset-top)) }
     }
     /* The camera and sliders keep their own drag gestures. Let a vertical
        swipe over the transport reach the page instead of a clipped layer. */
-    html:not(:fullscreen) #bf-room[data-tv] { overflow: clip; touch-action: pan-y }
-    html:not(:fullscreen) body:not([data-player-docked]):has(#bf-room[data-ready][data-tv]):not(:has(video[data-native-player]))
+    html:not(:is(:fullscreen, :-webkit-full-screen)) #bf-room[data-tv] { overflow: clip; touch-action: pan-y }
+    /* A touch on the WebGL canvas belongs to the camera. Keep a separate
+       edge for Safari's native upward swipe even with the transport hidden.
+       No fixed overlay, synthetic scrolling or capture of the video. */
+    html:not(:is(:fullscreen, :-webkit-full-screen)) #bf-room[data-tv][data-ready]:not([data-full-video],[data-party],[data-edit])
+      .dialog-frame .toolbar-pan {
+      display: block; position: absolute; right: 0; top: 24%; bottom: 24%;
+      width: max(30px, env(safe-area-inset-right)); touch-action: pan-y; pointer-events: auto;
+    }
+    html:not(:is(:fullscreen, :-webkit-full-screen)) body:not([data-player-docked]):has(#bf-room[data-ready][data-tv]):not(:has(video[data-native-player]))
       > :is(canvas, video, textarea[inputmode=none]) { pointer-events: none !important }
-    html:not(:fullscreen) body { height: auto; overflow: visible }
-    html:not(:fullscreen) body::before {
+    html:not(:is(:fullscreen, :-webkit-full-screen)) body { height: auto; overflow: visible }
+    html:not(:is(:fullscreen, :-webkit-full-screen)) body::before {
       content: ""; position: absolute; top: var(--reach); left: 0; right: 0; height: 1px;
       pointer-events: none; scroll-snap-align: start;
     }
-    html:not(:fullscreen) body > canvas { height: calc(100lvh + 2 * var(--reach)) !important }
+    html:not(:is(:fullscreen, :-webkit-full-screen)) body > canvas { height: calc(100lvh + 2 * var(--reach)) !important }
     /* Before the canvas exists keep one continuous surface across the
        dynamic viewport and the status bar. Inset only the controls. */
-    html:not(:fullscreen) body:not(:has(> canvas)) {
+    html:not(:is(:fullscreen, :-webkit-full-screen)) body:not(:has(> canvas)) {
       height: 100dvh; background: var(--paper); overflow: hidden;
     }
-    html:not(:fullscreen) body:not(:has(> canvas))::before { content:none }
+    html:not(:is(:fullscreen, :-webkit-full-screen)) body:not(:has(> canvas))::before { content:none }
   }
 }
 svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; width: 1.22em; height: 1.22em; flex: none }
