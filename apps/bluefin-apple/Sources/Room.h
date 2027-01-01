@@ -31,5 +31,6 @@ typedef struct { const uint8_t *bytes; size_t len; } BluefinRoomLabel;
 BluefinSeat bluefin_room_seat(uint32_t kind, float width, float height, bool enlarged);
 BluefinRoomLabel bluefin_room_label(uint32_t kind);
 BluefinRoomLabel bluefin_room_layout(void);
-bool bluefin_room_seat_hit(const void *player, float u, float v);
+// 0 controls, 1 switch seats, 2 present the original movie.
+uint8_t bluefin_room_tap(const void *player, float u, float v);
 BluefinRoomEye bluefin_room_step(uint32_t kind, BluefinRoomEye eye, float yaw, float forward, bool reset);

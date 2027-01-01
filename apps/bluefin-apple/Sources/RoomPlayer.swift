@@ -1349,7 +1349,16 @@ struct RoomPlayer: View {
                 explored = true
                 if visible { dismissControls() }
             }, menuOpen: television && visible, pinch: { options.camera.magnify($0); explored = true; if visible { dismissControls() } },
-                tap: { hit in if hit { run(options.receiver ? "walk" : "receiver") } else if visible { dismissControls() } else { open() } },
+                tap: { hit in
+                    switch hit {
+                    case .movie where !options.powerOff && player.currentItem != nil:
+                        run("expand")
+                    case .switchSeat:
+                        run(options.receiver ? "walk" : "receiver")
+                    default:
+                        if visible { dismissControls() } else { open() }
+                    }
+                },
                 press: press, capture: !native && !together && !editingLights,
                 seeking: { [weak playback] in playback?.seekTarget != nil },
                 reportRate: guide.stats ? { roomRate = $0 } : nil).id(extended).ignoresSafeArea()

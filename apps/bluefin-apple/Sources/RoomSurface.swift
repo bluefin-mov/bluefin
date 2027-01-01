@@ -214,9 +214,9 @@ private final class RoomRenderer: @unchecked Sendable {
         }
     }
 
-    func seatHit(_ u: Float, _ v: Float, done: @escaping @MainActor (Bool) -> Void) {
+    func seatHit(_ u: Float, _ v: Float, done: @escaping @MainActor (RoomTap) -> Void) {
         work.async { [self] in
-            let hit = renderer.map { bluefin_room_seat_hit($0, u, v) } ?? false
+            let hit = renderer.flatMap { RoomTap(rawValue: bluefin_room_tap($0, u, v)) } ?? .controls
             DispatchQueue.main.async { done(hit) }
         }
     }
@@ -283,6 +283,10 @@ private final class RoomRenderer: @unchecked Sendable {
     }
 }
 
+enum RoomTap: UInt8, Sendable {
+    case controls = 0, switchSeat = 1, movie = 2
+}
+
 struct RoomSurface: UIViewRepresentable {
     let player: AVPlayer
     let settings: RoomSettings
@@ -292,7 +296,7 @@ struct RoomSurface: UIViewRepresentable {
     let pan: (Float, Float, Float) -> Void
     let menuOpen: Bool
     let pinch: (Float) -> Void
-    let tap: (Bool) -> Void
+    let tap: (RoomTap) -> Void
     let press: (UIPress.PressType, Bool, Bool) -> Void
     let capture: Bool
     var seeking: () -> Bool = { false }
@@ -439,13 +443,18 @@ struct RoomSurface: UIViewRepresentable {
         #else
         @objc private func tapped(_ input: UITapGestureRecognizer) {
             guard bounds.width > 0, bounds.height > 0, !owner.settings.walking else {
-                owner.tap(false)
+                owner.tap(.controls)
                 return
             }
             let point = input.location(in: self)
             let kind = owner.settings.kind
+            let receiver = owner.settings.receiver
+            let item = owner.player.currentItem
             renderer.seatHit(Float(point.x / bounds.width), Float(point.y / bounds.height)) { [weak self] hit in
-                guard let self, self.owner.settings.kind == kind else { return }
+                guard let self, self.owner.capture, self.window != nil,
+                      !self.owner.settings.walking, self.owner.settings.kind == kind,
+                      self.owner.settings.receiver == receiver,
+                      self.owner.player.currentItem === item else { return }
                 self.owner.tap(hit)
             }
         }

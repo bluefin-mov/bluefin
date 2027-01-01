@@ -458,6 +458,28 @@ impl Player {
     }
 }
 
+// Return an action from the same projected plane that rendered this frame.
+// Keep the receiver seat shortcut distinct from opening the playing TV.
+#[cfg(any(target_vendor = "apple", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum RoomTap {
+    Controls = 0,
+    SwitchSeat = 1,
+    Movie = 2,
+}
+
+#[cfg(any(target_vendor = "apple", test))]
+fn room_tap(receiver: bool, hit: Option<camera::Target>) -> RoomTap {
+    match (receiver, hit) {
+        (false, Some(camera::Target::Television)) => RoomTap::Movie,
+        (false, Some(camera::Target::Receiver(_))) | (true, Some(camera::Target::Television)) => {
+            RoomTap::SwitchSeat
+        }
+        _ => RoomTap::Controls,
+    }
+}
+
 #[cfg(target_vendor = "apple")]
 mod metal {
     use super::*;
@@ -607,20 +629,17 @@ mod metal {
     /// # Safety
     /// Called on the serial render queue with a live player.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn bluefin_room_seat_hit(player: *const Player, u: f32, v: f32) -> bool {
+    pub unsafe extern "C" fn bluefin_room_tap(player: *const Player, u: f32, v: f32) -> u8 {
         let Some(player) = (unsafe { player.as_ref() }) else {
-            return false;
+            return RoomTap::Controls as u8;
         };
         let Some(camera) = player.last_camera.as_ref() else {
-            return false;
+            return RoomTap::Controls as u8;
         };
         let s = &player.scene;
         let close = s.frame.flags & 4096 != 0;
         let hit = camera.device(s.room_id(), [u, v], player.plane, s.spin.get(), close);
-        matches!(
-            (close, hit),
-            (false, Some(camera::Target::Receiver(_))) | (true, Some(camera::Target::Television))
-        )
+        room_tap(close, hit) as u8
     }
 
     /// # Safety
@@ -852,6 +871,17 @@ pub extern "C" fn bluefin_room_label(kind: u32) -> Label {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn seated_room_taps_separate_playback_from_switching_seats() {
+        use camera::Target::{Receiver, Television};
+        assert_eq!(room_tap(false, Some(Television)), RoomTap::Movie);
+        assert_eq!(room_tap(true, Some(Television)), RoomTap::SwitchSeat);
+        assert_eq!(room_tap(false, Some(Receiver([0., 0.]))), RoomTap::SwitchSeat);
+        assert_eq!(room_tap(true, Some(Receiver([0., 0.]))), RoomTap::Controls);
+        assert_eq!(room_tap(false, None), RoomTap::Controls);
+        assert_eq!(room_tap(true, None), RoomTap::Controls);
+    }
+
     #[test]
     fn sd_transfers_use_presentation_aspect_without_resizing_the_metal_texture() {
         use geometry::PictureFit::Original;
