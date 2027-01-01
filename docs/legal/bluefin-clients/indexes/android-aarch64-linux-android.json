@@ -5629,6 +5629,23 @@
         "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
       ],
       "reference": "https://crates.io/crates/x-wing/0.1.1"
+    },
+    {
+      "package": "zip",
+      "version": "9.9.0",
+      "texts": [
+        "../third-party/texts/58545fed1565e42d687aecec6897d35c6d37ccb71479a137c0deb2203e125c79.txt"
+      ],
+      "reference": "https://crates.io/crates/zip/9.9.0"
+    },
+    {
+      "package": "typed-path",
+      "version": "0.13.0",
+      "texts": [
+        "../third-party/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt",
+        "../third-party/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt"
+      ],
+      "reference": "https://crates.io/crates/typed-path/0.13.0"
     }
   ],
   "mesh_source_supplement": "../third-party/mesh-protocol-sources-20261201.json",
@@ -5646,5 +5663,6 @@
     "notice": "../GAME-RUNTIME-NOTICES.txt",
     "combined_notice": "../third-party/texts/fa3e1d232edd7124e4512acdba1abcb55d1ad55222e1c8e6b5a1e45eb59a904d.txt",
     "evidence": "../third-party/game-runtime-20261227.json"
-  }
+  },
+  "native_epub_source_supplement": "../third-party/native-epub-android-20270101.json"
 }

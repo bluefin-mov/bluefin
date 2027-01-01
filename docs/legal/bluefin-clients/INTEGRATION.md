@@ -202,3 +202,7 @@ archive bytes and text content before emitting the compact references.
 ## Native EPUB and personal Remote source supplement · 2027-01-01
 
 The existing eight Apple indexes retain earlier rows and add ZIP9.9.0 and typed-path0.13.0 with SHA-deduplicated original upstream text. The iOS index includes the first-party native Remote crate for its separately resolved native-remote feature. quick-xml0.42.0 was already indexed and escape-html adds no dependency. nix0.32.0 is in the lock but outside selected Apple runtime graphs. third-party/native-epub-20270101.json records checksums, selected package/features, source-lock hashes and coverage checks. These records establish source notice coverage only.
+
+## Android native EPUB source supplement · 2027-01-01
+
+All three Android ABI indexes retain their earlier Rust and Maven entries and add ZIP9.9.0 and typed-path0.13.0 using existing SHA-deduplicated original license text. quick-xml0.42.0 was already indexed; escape-html adds no dependency. nix0.32.0 is locked but outside the selected Android normal-runtime graphs. third-party/native-epub-android-20270101.json records source and lock hashes, archive checksums, target-specific package/features and coverage. This supplement changes no Apple notices or indexes and establishes source notice coverage only.
