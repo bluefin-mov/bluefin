@@ -18,15 +18,28 @@ import UIKit
         continueAfterFailure = false
         let app = XCUIApplication()
         application = app
-        app.launchArguments = ["--bluefin-ui-music-dock", "--bluefin-ui-open-music", "-bluefin.appearance", "2"]
+        app.launchArguments = ["--bluefin-ui-music-dock", "-bluefin.appearance", "2", "-bluefin.tabOrder", "0,5,1,2"]
         app.launch()
         let bar = app.tabBars.firstMatch, mini = app.buttons["expandMusicPlayer"]
         XCTAssertTrue(bar.waitForExistence(timeout: 20))
         XCTAssertTrue(mini.waitForExistence(timeout: 10))
+        let music = bar.buttons["Music"]
+        XCTAssertTrue(music.waitForExistence(timeout: 10))
+        music.tap()
+        let menu = app.buttons["musicSource"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 10))
+        XCTAssertEqual(menu.value as? String, "Library")
+        // Use the same catalog and section selector as a real launch. There
+        // should be a single tab bar with no second strip above the player.
         for name in ["Home", "New", "Radio", "Library", "Search"] {
-            let control = bar.buttons[name]
+            XCTAssertTrue(music.isSelected)
+            XCTAssertEqual(app.tabBars.count, 1)
+            menu.tap()
+            let control = app.buttons["musicTab_" + name]
             XCTAssertTrue(control.waitForExistence(timeout: 8), name)
-            if !control.isSelected { control.tap() }
+            control.tap()
+            let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", name), object: menu)
+            XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 5), .completed)
             XCTAssertTrue(mini.waitForExistence(timeout: 5))
             attach(app, phase: name, fullScreen: true)
             if name == "Library" {
@@ -54,11 +67,14 @@ import UIKit
         continueAfterFailure = false
         let app = XCUIApplication()
         application = app
-        app.launchArguments = ["--bluefin-ui-music-dock", "--bluefin-ui-open-music"]
+        app.launchArguments = ["--bluefin-ui-music-dock", "-bluefin.tabOrder", "0,5,1,2"]
         app.launch()
-        let library = app.tabBars.buttons["Library"]
-        XCTAssertTrue(library.waitForExistence(timeout: 20))
-        library.tap()
+        let music = app.tabBars.buttons["Music"]
+        XCTAssertTrue(music.waitForExistence(timeout: 20))
+        music.tap()
+        let menu = app.buttons["musicSource"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 10))
+        XCTAssertEqual(menu.value as? String, "Library")
         let songs = app.buttons["musicLibrary_Songs"]
         XCTAssertTrue(songs.waitForExistence(timeout: 20))
         songs.tap()
