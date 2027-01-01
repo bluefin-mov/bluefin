@@ -6,6 +6,8 @@ import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import org.json.JSONObject
 
+private val pendingSignal = Regex("checking\\s+for\\s+signal", RegexOption.IGNORE_CASE)
+
 /** A guide match belongs to the connected library. A public score alone never identifies a channel. */
 internal data class LibraryBroadcast(val title: String, val channel: LibraryItem, val start: Instant, val end: Instant,
     val playbackVerified: Boolean = false, val verifiedUntil: Long? = null,
@@ -16,7 +18,7 @@ internal data class LibraryBroadcast(val title: String, val channel: LibraryItem
         val until = verifiedUntil ?: return false
         return kind in setOf("LIVE", "ON_NOW") && airing(now) && playbackVerified && until > now.epochSecond &&
             until - now.epochSecond <= 180 && signalState !in setOf("pending", "unavailable") &&
-            !Regex("checking\\s+for\\s+signal", RegexOption.IGNORE_CASE).containsMatchIn(title + " " + channel.name)
+            !pendingSignal.containsMatchIn(title + " " + channel.name)
     }
     fun matches(term: String) = title.contains(term, true) || channel.name.contains(term, true)
     fun timeLabel() = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT)
@@ -45,7 +47,7 @@ internal fun libraryBroadcasts(feed: JSONObject, now: Instant): List<LibraryBroa
             (row.opt("verified_until") as? Number)?.takeIf { it.toDouble() == it.toLong().toDouble() }?.toLong(),
             row.text("kind") ?: "UNKNOWN",
             if (listOf(row.text("native_title"), row.text("title"), row.text("channel_name")).any {
-                it?.contains(Regex("checking\\s+for\\s+signal", RegexOption.IGNORE_CASE)) == true
+                it?.contains(pendingSignal) == true
             }) "pending" else row.text("signal_state")?.lowercase())
     }.distinctBy { it.key }.sortedBy { it.start }
 }
