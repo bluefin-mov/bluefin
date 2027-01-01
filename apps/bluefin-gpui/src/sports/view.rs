@@ -1,5 +1,205 @@
 use super::*;
 
+// Resolve guide identity once per source and page. Attached projections do
+// not have an Item in the ordinary library object store.
+#[derive(Clone, Copy)]
+struct BroadcastAiring<'a> {
+    start: i64,
+    end: i64,
+    station: Option<uuid::Uuid>,
+    channel: &'a str,
+}
+
+struct BroadcastGuide<'a> {
+    programmes: HashMap<uuid::Uuid, BroadcastAiring<'a>>,
+    channels: HashMap<uuid::Uuid, &'a str>,
+    objects: Option<&'a HashMap<uuid::Uuid, bluefin_universal::protocol::Item>>,
+}
+
+fn broadcast_bounds(start: &str, end: &str) -> Option<(i64, i64)> {
+    let start = DateTime::parse_from_rfc3339(start).ok()?.timestamp();
+    let end = DateTime::parse_from_rfc3339(end).ok()?.timestamp();
+    (start < end).then_some((start, end))
+}
+
+impl<'a> BroadcastGuide<'a> {
+    fn new(
+        schedule: &'a guide::Schedule,
+        rows: &'a [Tile],
+        objects: Option<&'a HashMap<uuid::Uuid, bluefin_universal::protocol::Item>>,
+    ) -> Self {
+        let channels: HashMap<_, _> = rows
+            .iter()
+            .filter(|t| matches!(t.category.as_str(), "TvChannel" | "LiveTvChannel"))
+            .filter_map(|t| Some((uuid::Uuid::parse_str(&t.id).ok()?, t.title.as_str())))
+            .collect();
+        let mut programmes = HashMap::new();
+        for p in schedule.programmes() {
+            let Some(id) = p.id else { continue };
+            let Some((start, end)) = broadcast_bounds(&p.start, &p.end) else {
+                continue;
+            };
+            let station = uuid::Uuid::parse_str(&p.channel_id)
+                .ok()
+                .filter(|id| !id.is_nil());
+            let channel = station
+                .and_then(|id| {
+                    channels.get(&id).copied().or_else(|| {
+                        objects
+                            .and_then(|items| items.get(&id))
+                            .filter(|i| matches!(i.kind.as_str(), "TvChannel" | "LiveTvChannel"))
+                            .map(|i| i.name.as_str())
+                    })
+                })
+                .unwrap_or("");
+            // Keep the guide's established first match for a programme ID.
+            programmes.entry(id).or_insert(BroadcastAiring {
+                start,
+                end,
+                station,
+                channel,
+            });
+        }
+        Self {
+            programmes,
+            channels,
+            objects,
+        }
+    }
+
+    fn airing(&self, id: &str) -> Option<BroadcastAiring<'a>> {
+        let id = uuid::Uuid::parse_str(id).ok()?;
+        if let Some(i) = self
+            .objects
+            .and_then(|objects| objects.get(&id))
+            .filter(|i| matches!(i.kind.as_str(), "Program" | "LiveTvProgram"))
+        {
+            // The ordinary library's direct Item takes precedence, matching
+            // guide activation. An invalid direct Item cannot inherit a row.
+            if i.name.trim().is_empty() {
+                return None;
+            }
+            let station = i.channel_id.filter(|id| !id.is_nil())?;
+            let (start, end) = broadcast_bounds(i.start_date.as_deref()?, i.end_date.as_deref()?)?;
+            let channel = i
+                .channel_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| self.channels.get(&station).copied())
+                .or_else(|| {
+                    self.objects
+                        .and_then(|items| items.get(&station))
+                        .filter(|i| matches!(i.kind.as_str(), "TvChannel" | "LiveTvChannel"))
+                        .map(|i| i.name.as_str())
+                })
+                .unwrap_or("");
+            return Some(BroadcastAiring {
+                start,
+                end,
+                station: Some(station),
+                channel,
+            });
+        }
+        self.programmes.get(&id).copied()
+    }
+}
+
+struct BroadcastRow<'a> {
+    tile: &'a Tile,
+    airing: BroadcastAiring<'a>,
+    live: bool,
+}
+
+fn broadcast_rows<'a>(
+    tiles: impl Iterator<Item = &'a Tile>,
+    guides: &HashMap<&str, BroadcastGuide<'a>>,
+    now: i64,
+) -> Vec<BroadcastRow<'a>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    for tile in tiles {
+        if tile.shelf != Shelf::Sports || watch::unavailable(tile).is_some() {
+            continue;
+        }
+        let Some(airing) = guides
+            .get(tile.source.as_str())
+            .and_then(|g| g.airing(&tile.id))
+        else {
+            continue;
+        };
+        let live = airing.start <= now && now < airing.end;
+        if !(live && watch::verified(tile, now)
+            || airing.start > now && matches!(tile.category.as_str(), "Program" | "LiveTvProgram"))
+        {
+            continue;
+        }
+        // A title is not an airing. Keep other stations, times and source
+        // libraries. Only collapse duplicate projections of the same airing.
+        let unknown_station = if airing.station.is_none() {
+            tile.id.as_str()
+        } else {
+            ""
+        };
+        if seen.insert((
+            tile.source.as_str(),
+            airing.station,
+            unknown_station,
+            airing.start,
+            airing.end,
+            tile.title.as_str(),
+        )) {
+            rows.push(BroadcastRow { tile, airing, live });
+        }
+    }
+    rows.sort_by(|a, b| {
+        (
+            !a.live,
+            a.airing.start,
+            a.airing.end,
+            a.airing.channel,
+            &a.tile.title,
+            &a.tile.source,
+            &a.tile.id,
+        )
+            .cmp(&(
+                !b.live,
+                b.airing.start,
+                b.airing.end,
+                b.airing.channel,
+                &b.tile.title,
+                &b.tile.source,
+                &b.tile.id,
+            ))
+    });
+    rows
+}
+
+impl BroadcastRow<'_> {
+    fn labels(&self) -> String {
+        let mut labels = Vec::new();
+        if self.live {
+            labels.push("Watch live".to_string());
+        }
+        if let Some(date) = chrono::DateTime::from_timestamp(self.airing.start, 0) {
+            labels.push(
+                date.with_timezone(&Local)
+                    .format("%a, %b %-d · %-I:%M %p")
+                    .to_string(),
+            );
+        }
+        if !self.airing.channel.trim().is_empty() {
+            labels.push(self.airing.channel.to_string());
+        }
+        if !self.tile.source_title.is_empty()
+            && self.tile.source_title != self.airing.channel
+            && self.tile.source_title != self.tile.title
+        {
+            labels.push(self.tile.source_title.clone());
+        }
+        labels.join("  ·  ")
+    }
+}
+
 impl View<'_, '_> {
     fn round_view(&mut self) {
         if self.app.preferences.source_enabled("open-scores") {
@@ -1051,41 +1251,17 @@ impl View<'_, '_> {
         }
     }
     fn broadcasts(&mut self) {
-        let mut rows = self
-            .app
-            .results()
-            .into_iter()
-            .filter(|t| {
-                t.shelf == Shelf::Sports && watch::unavailable(t).is_none()
-                    && (self.app.future_show(t) || (self.app.airing_now(t)
-                        && watch::verified(t, chrono::Utc::now().timestamp())))
-            })
-            .peekable();
-        if rows.peek().is_none() {
-            return;
-        }
+        let app = self.app;
+        let guides = HashMap::from([
+            (attached::SOURCE, BroadcastGuide::new(&app.attached.schedule, &app.attached.rows, None)),
+            (instance::LIBRARY, BroadcastGuide::new(&app.library.schedule, &app.library.rows, Some(&app.library.objects))),
+            (instance::DEVICE, BroadcastGuide::new(&app.on_device.schedule, &app.on_device.rows, Some(&app.on_device.objects))),
+        ]);
+        let rows = broadcast_rows(app.sports_programs(), &guides, chrono::Utc::now().timestamp());
+        if rows.is_empty() { return; }
         self.heading("Broadcasts in your library");
-        for t in rows {
-            let library = if t.source == instance::DEVICE {
-                &self.app.on_device
-            } else {
-                &self.app.library
-            };
-            let item = uuid::Uuid::parse_str(&t.id)
-                .ok()
-                .and_then(|id| library.objects.get(&id));
-            let mut labels = vec![];
-            if let Some(name) = item.and_then(|i| i.channel_name.clone()) {
-                labels.push(name);
-            }
-            if self.app.airing_now(t) {
-                labels.push("Watch live".into());
-            } else if let Some(date) = item
-                .and_then(|i| i.start_date.as_deref())
-                .and_then(|v| local_time(v, "%a, %b %-d · %-I:%M %p"))
-            {
-                labels.push(date);
-            }
+        for row in rows {
+            let t = row.tile;
             let card = self
                 .button(Command::Broadcast(t.source.clone(), t.id.clone()))
                 .flex_none()
@@ -1094,9 +1270,7 @@ impl View<'_, '_> {
                         .flex_1()
                         .min_w_0()
                         .child(t.title.clone())
-                        .when(!labels.is_empty(), |d| {
-                            d.child(div().text_sm().child(labels.join("  ·  ")))
-                        }),
+                        .child(div().text_sm().child(row.labels())),
                 )
                 .child("›");
             self.add(card);
@@ -1266,5 +1440,216 @@ impl Bluefin {
             .track_scroll(&s.page.scroll)
             .children(progress)
             .children(rows)
+    }
+}
+
+#[cfg(test)]
+mod broadcast_tests {
+    use super::*;
+    fn key(n: u128) -> uuid::Uuid {
+        uuid::Uuid::from_u128(n)
+    }
+    fn tile(n: u128, source: &str, title: &str, channel: bool) -> Tile {
+        let mut t = attached::decode(
+            &json!({"kind":if channel {"TvChannel"} else {"Program"},
+            "key":key(n).to_string(),"title":title}),
+            &None,
+        )
+        .unwrap();
+        t.source = source.to_string();
+        t
+    }
+    fn add(s: &mut guide::Schedule, n: u128, station: u128, start: i64, end: i64) {
+        s.add_program(&json!({"key":key(n).to_string(),"channel":key(station).to_string(),
+            "title":"Same show", "start":chrono::DateTime::from_timestamp(start,0).unwrap().to_rfc3339(),
+            "end":chrono::DateTime::from_timestamp(end,0).unwrap().to_rfc3339()}));
+    }
+    #[test]
+    fn attached_airings_have_time_and_channel_and_keep_other_times_and_sources() {
+        let now = 1767225600;
+        let mut schedule = guide::Schedule::default();
+        add(&mut schedule, 1, 10, now + 3600, now + 7200);
+        add(&mut schedule, 2, 10, now + 7200, now + 10800);
+        // Alias projection of the first airing, not a different start/station.
+        add(&mut schedule, 3, 10, now + 3600, now + 7200);
+        add(&mut schedule, 4, 11, now + 3600, now + 7200);
+        let rows = vec![
+            tile(10, attached::SOURCE, "Local Sport", true),
+            tile(11, attached::SOURCE, "Other Sport", true),
+            tile(1, attached::SOURCE, "Same show", false),
+            tile(2, attached::SOURCE, "Same show", false),
+            tile(3, attached::SOURCE, "Same show", false),
+            tile(4, attached::SOURCE, "Same show", false),
+            tile(1, instance::LIBRARY, "Same show", false),
+        ];
+        let guides = HashMap::from([
+            (
+                attached::SOURCE,
+                BroadcastGuide::new(&schedule, &rows, None),
+            ),
+            (
+                instance::LIBRARY,
+                BroadcastGuide::new(&schedule, &rows, None),
+            ),
+        ]);
+        let selected = broadcast_rows(rows.iter(), &guides, now);
+        assert_eq!(selected.len(), 4);
+        assert_eq!(
+            selected
+                .iter()
+                .filter(|r| r.tile.source == attached::SOURCE)
+                .count(),
+            3
+        );
+        assert_eq!(
+            selected
+                .iter()
+                .filter(|r| r.airing.station == Some(key(10)))
+                .count(),
+            3
+        );
+        assert!(selected.iter().all(|r| {
+            let date = chrono::DateTime::from_timestamp(r.airing.start, 0)
+                .unwrap()
+                .with_timezone(&Local)
+                .format("%b %-d")
+                .to_string();
+            r.labels().contains(&date) && r.labels().contains("Sport")
+        }));
+        assert!(
+            selected
+                .windows(2)
+                .all(|r| r[0].airing.start <= r[1].airing.start)
+        );
+    }
+    #[test]
+    fn only_fresh_verified_live_broadcasts_precede_future_airings() {
+        let now = 1767225600;
+        let mut s = guide::Schedule::default();
+        add(&mut s, 1, 10, now + 3600, now + 7200);
+        for n in 2..=6 {
+            add(&mut s, n, 10, now - 900, now + 900);
+        }
+        add(&mut s, 7, 10, now - 1800, now);
+        let mut rows: Vec<_> = (1..=7)
+            .map(|n| tile(n, attached::SOURCE, &format!("Show {n}"), false))
+            .collect();
+        rows[1].plan = json!({"verifiedUntil":now+60});
+        rows[2].plan = json!({"verifiedUntil":now});
+        rows[3].plan = json!({"verifiedUntil":now+181});
+        rows[4].plan = json!({"verifiedUntil":now+60,"signalState":"offline"});
+        let guides = HashMap::from([(attached::SOURCE, BroadcastGuide::new(&s, &rows, None))]);
+        let chosen = broadcast_rows(rows.iter(), &guides, now);
+        assert_eq!(chosen.len(), 2);
+        assert_eq!(chosen[0].tile.id, key(2).to_string());
+        assert!(chosen[0].labels().starts_with("Watch live"));
+        assert_eq!(chosen[1].tile.id, key(1).to_string());
+    }
+    #[test]
+    fn programme_ids_are_scoped_to_their_original_schedule() {
+        let now = 1767225600;
+        let mut attached = guide::Schedule::default();
+        let mut other = guide::Schedule::default();
+        add(&mut attached, 1, 10, now + 3600, now + 7200);
+        add(&mut other, 1, 11, now + 10800, now + 14400);
+        let rows = vec![
+            tile(1, attached::SOURCE, "Shared ID", false),
+            tile(1, instance::DEVICE, "Shared ID", false),
+            tile(10, attached::SOURCE, "A", true),
+            tile(11, instance::DEVICE, "B", true),
+        ];
+        let guides = HashMap::from([
+            (
+                attached::SOURCE,
+                BroadcastGuide::new(&attached, &rows, None),
+            ),
+            (instance::DEVICE, BroadcastGuide::new(&other, &rows, None)),
+        ]);
+        let selected = broadcast_rows(rows.iter(), &guides, now);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(
+            (selected[0].airing.start, selected[0].airing.channel),
+            (now + 3600, "A")
+        );
+        assert_eq!(
+            (selected[1].airing.start, selected[1].airing.channel),
+            (now + 10800, "B")
+        );
+    }
+    #[test]
+    fn a_large_schedule_is_indexed_once_for_all_broadcast_rows() {
+        let now = 1767225600;
+        let mut s = guide::Schedule::default();
+        let rows: Vec<_> = (1..=10000)
+            .map(|n| {
+                add(
+                    &mut s,
+                    n,
+                    20000,
+                    now + (n as i64) * 60,
+                    now + (n as i64) * 60 + 60,
+                );
+                tile(n, attached::SOURCE, "Repeated title", false)
+            })
+            .collect();
+        let index = BroadcastGuide::new(&s, &rows, None);
+        assert_eq!(index.programmes.len(), 10000);
+        let guides = HashMap::from([(attached::SOURCE, index)]);
+        let selected = broadcast_rows(rows.iter(), &guides, now);
+        assert_eq!(selected.len(), 10000);
+        assert_eq!(selected.first().unwrap().tile.id, key(1).to_string());
+        assert_eq!(selected.last().unwrap().tile.id, key(10000).to_string());
+    }
+    #[test]
+    fn native_item_metadata_overrides_schedule_and_uses_its_channel_object() {
+        use bluefin_universal::protocol::Item;
+        let now = 1767225600;
+        let mut s = guide::Schedule::default();
+        add(&mut s, 1, 10, now + 3600, now + 7200);
+        let rows = vec![tile(1, instance::LIBRARY, "Airing", false)];
+        let objects = HashMap::from([
+            (
+                key(10),
+                Item {
+                    id: key(10),
+                    name: "Native channel".into(),
+                    kind: "TvChannel".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                key(1),
+                Item {
+                    id: key(1),
+                    name: "Airing".into(),
+                    kind: "Program".into(),
+                    channel_id: Some(key(10)),
+                    start_date: Some(
+                        chrono::DateTime::from_timestamp(now + 10800, 0)
+                            .unwrap()
+                            .to_rfc3339(),
+                    ),
+                    end_date: Some(
+                        chrono::DateTime::from_timestamp(now + 14400, 0)
+                            .unwrap()
+                            .to_rfc3339(),
+                    ),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let index = BroadcastGuide::new(&s, &rows, Some(&objects));
+        let airing = index.airing(&key(1).to_string()).unwrap();
+        assert_eq!(
+            (airing.start, airing.channel),
+            (now + 10800, "Native channel")
+        );
+        let mut broken = objects.clone();
+        broken.get_mut(&key(1)).unwrap().end_date = None;
+        assert!(
+            BroadcastGuide::new(&s, &rows, Some(&broken))
+                .airing(&key(1).to_string())
+                .is_none()
+        );
     }
 }

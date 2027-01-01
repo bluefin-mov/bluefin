@@ -72,6 +72,12 @@ fn projected_program(v: &Value) -> Option<Programme> {
 }
 
 impl Schedule {
+    // Consumers that join many tiles to the guide must index this iterator
+    // once, instead of searching every channel's schedule for every tile.
+    pub(super) fn programmes(&self) -> impl Iterator<Item = &Programme> {
+        self.rows.values().flatten()
+    }
+
     /// Channel pages already carry the current broadcast. A wider window
     /// replaces this preview as soon as that channel's listings arrive.
     pub(super) fn seed_channel(&mut self, channel: &mut Item) {
