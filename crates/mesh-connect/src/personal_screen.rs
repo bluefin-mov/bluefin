@@ -92,6 +92,10 @@ impl Lease {
         })
     }
 
+    pub(super) fn native_rights(&self) -> u8 {
+        u8::from(self.input) | (u8::from(self.audio) << 1)
+    }
+
     pub(super) fn permits(&self, frame: &[u8]) -> bool {
         if !matches!(self.policy.has_changed(), Ok(false))
             || std::time::Instant::now() >= self.until
@@ -108,8 +112,8 @@ impl Lease {
                 self.view && (flags & 1 == 0 || self.input) && (flags & 2 == 0 || self.audio)
             }
             [4, ..] => self.input,
-            [3, ..] => self.audio,
-            [2, ..] => self.view,
+            [3, ..] | [12, ..] => self.audio,
+            [2, ..] | [11, ..] => self.view,
             [9, ..] => self.preview,
             [6..=8, ..] => self.control,
             [] | [0] | [5, _] => true,

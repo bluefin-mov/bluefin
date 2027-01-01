@@ -108,6 +108,17 @@ impl ProtectedScreen {
         if self.2.load(Ordering::Acquire) {
             return None;
         }
+        #[cfg(all(feature = "native-account", not(target_arch = "wasm32")))]
+        let local = if let Some(lease) = &self.3.lease {
+            if !lease.permits(&DISPLAY) {
+                return None;
+            }
+            // A host must not advertise or start an optional local service
+            // outside the independently approved resource grant.
+            Permissions(local.bits() & lease.native_rights())
+        } else {
+            local
+        };
         let io = self.0.stream.io();
         let step = async {
             let mut reply = [0; 2];
@@ -127,6 +138,10 @@ impl ProtectedScreen {
             Some(agreed)
         };
         let agreed = timeout(Duration::from_secs(4), step).await.ok()??;
+        #[cfg(all(feature = "native-account", not(target_arch = "wasm32")))]
+        if self.3.lease.as_ref().is_some_and(|lease| !lease.permits(&DISPLAY)) {
+            return None;
+        }
         (!self.2.load(Ordering::Acquire)).then_some(NativeView(self, agreed))
     }
 }

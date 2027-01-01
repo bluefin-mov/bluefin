@@ -28,6 +28,41 @@ peer label can substitute for this proof. The personal Remote key stays out of
 the Connect journal. Each viewer opening and initial host enrollment
 requires a verified personal assertion.
 
+## Native account channel
+
+With the Rust `apple-core` feature, a platform adapter can construct
+`Owner::personal(device, ledger, policy)` using its reopened protected ledger
+and the resource owner's current policy receiver. The constructor checks that
+the installation belongs to a live Personal or Administrator member and that
+the policy has the same independently confirmed checkpoint. A changed or dropped
+publisher ends the call, including if the old value is restored immediately.
+The existing native stream still negotiates input and audio separately.
+Native video requires RemoteView and native PCM also requires RemoteAudio.
+
+The `personal_review::PersonalReview::reopen` adapter uses the same existing
+`Ledger::open` storage verifier. It requires the platform's released vault key
+and an independently protected checkpoint, plus the exact linked peer, role
+and requested services. It never creates a missing ledger, retrieves a key,
+chooses an account history or issues a resource grant. Its one-use review
+exposes the details for native UI confirmation. Confirmation compares every
+detail and rechecks policy freshness after the UI wait. The returned Owner
+retains the selected peer certificate, role and rights. Native Call refuses a
+different peer or role and any broader service offer before listening or dialing.
+The stream checks the binding again before authentication. Cancelling drops it.
+The platform must not derive the trusted checkpoint from the ledger it opens.
+
+The adapter must perform local user verification, protect the wrapping key,
+confirm the trusted checkpoint, and obtain the owner's exact host grants before
+calling this API. It must publish changes when membership or resource authority
+changes. Opening a ledger or linking a device grants no screen permission.
+This API does not issue accounts, import passkey material or create recovery
+credentials. Saved passkey verifiers are unavailable for this owner type.
+
+The current Swift bridge and web profile still select their existing passkey
+or browser approval mode. They need an account custody and consent adapter
+before they can select this constructor. Compilation and local loopback tests
+cannot qualify those UI flows or platform credential isolation.
+
 ## Start and stop a share
 
 Choose a confirmed personal device with a usable route in Remote. On the

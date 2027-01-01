@@ -37,15 +37,51 @@ pub use services::Services;
 
 pub struct Owner {
     device: DeviceIdentity,
-    // A single-purpose HMAC key derived by the personal passkey provider.
-    // This is never a device seed, pairing secret or a library credential.
+    // Membership authority or a single-purpose passkey proof.
+    // A pairing secret or a library credential cannot authorize a screen.
     authority: Authority,
 }
+#[cfg(feature = "apple-core")]
+use mesh_connect::account::authority::{ledger::Ledger, Role};
+#[cfg(feature = "apple-core")]
+use mesh_connect::native::rooms::personal::Policy;
+
 enum Authority {
     Native(Zeroizing<[u8; 32]>),
+    #[cfg(feature = "apple-core")]
+    Personal {
+        ledger: Arc<Ledger>,
+        policy: tokio::sync::watch::Receiver<Policy>,
+        review: Option<personal_review::Details>,
+    },
     Browser([u8; 32]),
 }
 impl Owner {
+    /// Use an enrolled first-party member after the platform has reopened its
+    /// protected ledger and independently confirmed the current account head.
+    /// The resource owner supplies a live, explicitly approved screen policy.
+    /// Membership alone never enables capture or input. Retiring the policy
+    /// ends the stream. This constructor does not enroll or recover an account.
+    #[cfg(feature = "apple-core")]
+    pub fn personal(
+        device: DeviceIdentity,
+        ledger: Arc<Ledger>,
+        policy: tokio::sync::watch::Receiver<Policy>,
+    ) -> Result<Self> {
+        let member = ledger.device_id()?;
+        if !matches!(ledger.account().active_role(&member), Some(Role::Personal | Role::Administrator))
+            || ledger.account().active_installation(&member) != Some(device.public_key().as_slice())
+            || ledger.checkpoint() != policy.borrow().current
+            || !matches!(policy.has_changed(), Ok(false))
+        {
+            return Err(Error::Authentication);
+        }
+        Ok(Self {
+            device,
+            authority: Authority::Personal { ledger, policy, review: None },
+        })
+    }
+
     /// Public pin chosen by the owner at build time. It can never be used
     /// as a symmetric proof key or to enroll unattended sharing.
     pub fn browser(device: DeviceIdentity, pin: [u8; 32]) -> Result<Self> {
@@ -61,6 +97,8 @@ impl Owner {
         match &self.authority {
             Authority::Native(key) => Some(key.as_slice()),
             Authority::Browser(_) => None,
+            #[cfg(feature = "apple-core")]
+            Authority::Personal { .. } => None,
         }
     }
     pub fn new(device: DeviceIdentity, remote: Zeroizing<[u8; 32]>) -> Result<Self> {
@@ -117,6 +155,15 @@ impl Owner {
         }
         let key = hmac::Key::new(hmac::HMAC_SHA256, self.root()?);
         hmac::sign(&key, context).as_ref().try_into().ok()
+    }
+    fn matches_review(&self, peer: Peer, role: ScreenRole, requested: Permissions) -> bool {
+        #[cfg(feature = "apple-core")]
+        if let Authority::Personal { review: Some(details), .. } = &self.authority {
+            return details.peer == peer && details.role == role
+                && requested.bits() & !details.requested.bits() == 0;
+        }
+        let _ = (peer, role, requested);
+        true
     }
     pub fn pin(&self) -> Result<Peer> {
         Ok(Peer {
@@ -387,9 +434,16 @@ impl Call {
         mut decode: impl FnMut(Sample<'_>, &dyn Fn() -> Option<bool>) -> bool,
         mut services: Services<impl FnMut(i64, &[u8]) -> bool>,
     ) -> Result<()> {
+        if !owner.matches_review(peer, role, services.allowed) {
+            return Err(Error::Authentication);
+        }
         let start = Instant::now();
         // Keep the large Connect handshake off the capture and UI worker stacks.
         let channel = match &owner.authority {
+            #[cfg(feature = "apple-core")]
+            Authority::Personal { ledger, policy, .. } => {
+                Box::pin(link.personal_channel(ledger, policy.clone())).await?
+            }
             Authority::Native(_) => {
                 Box::pin(link.channel(|ctx| {
                     std::future::ready(if self.ended() {
@@ -497,6 +551,7 @@ impl Call {
             || peer.endpoint_id == [0; 32]
             || peer.certificate_sha256 == [0; 32]
             || peer.endpoint_id == owner.pin()?.endpoint_id
+            || !owner.matches_review(peer, ScreenRole::Share, services.allowed)
         {
             return Err(Error::InvalidFields);
         }
@@ -567,6 +622,9 @@ impl Call {
         if self.ended() {
             return Err(Error::Closed);
         }
+        if !owner.matches_review(route.peer, ScreenRole::View, services.allowed) {
+            return Err(Error::Authentication);
+        }
         let peer = route.peer;
         let link = self
             .until_stopped(Box::pin(LinkedScreen::open(
@@ -608,7 +666,7 @@ mod tests {
         .unwrap()
     }
 
-    fn keyframe() -> Vec<u8> {
+    pub(super) fn keyframe() -> Vec<u8> {
         let mut idr = vec![11, 1, 0, 0, 0, 0, 0, 0, 0, 1];
         idr.extend([
             0, 0, 0, 2, 0x67, 1, 0, 0, 0, 2, 0x68, 1, 0, 0, 0, 2, 0x65, 1,
@@ -1135,3 +1193,9 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "apple-core"))]
+mod personal_tests;
+
+#[cfg(feature = "apple-core")]
+pub mod personal_review;
