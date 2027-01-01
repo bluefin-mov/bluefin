@@ -195,9 +195,25 @@ try {
         assert(!await flatControls.evaluate(e => e.hasAttribute('data-away')))
         await page.locator('#bf-tv[data-flat] [data-action=rooms]').click()
         assert(await page.locator('#bf-rooms [data-action=rooms-auto]').isVisible())
+        // Observe the first presentation in the page. With a slow software
+        // renderer a round trip to the test driver can exceed the idle delay.
+        await page.evaluate(() => {
+          const first = new MutationObserver(() => {
+            const room = document.querySelector('#bf-room[data-ready]')
+            if (!room) return
+            window.initialRoomControls = !room.hasAttribute('data-idle')
+            first.disconnect()
+          })
+          first.observe(document.body, {subtree:true, childList:true, attributeFilter:['data-ready']})
+        })
         await page.locator('#bf-rooms .room-mode [data-action=rooms-on]').click()
         await page.waitForSelector('#bf-room[data-ready]', {timeout:45000})
         assert(await original.evaluate(v => v.isConnected && !v.hasAttribute('data-bluefin-direct')))
+        assert.equal(await page.evaluate(() => window.initialRoomControls),true)
+        if (await page.locator('#bf-room').evaluate(r => r.hasAttribute('data-idle'))) {
+          await page.touchscreen.tap(22,190)
+          await page.waitForSelector('#bf-room:not([data-idle])')
+        }
         await page.locator('#bf-room [data-key=view]').click()
         await page.locator('#room-view [data-key=rooms-off]').click()
         await page.waitForSelector('#bf-tv[data-flat]:not([hidden])')
@@ -205,8 +221,20 @@ try {
         assert(await original.evaluate((v,b) => v.isConnected && v.currentSrc===b.src && v.currentTime>=b.time && !v.paused,before))
         assert.equal(await clip.evaluate(v => v.controls), false)
         assert(await clip.evaluate(v => document.elementFromPoint(36,32) !== v), 'Video intercepted Back')
-        if (await directTransport.evaluate(el => el.hasAttribute('data-away'))) await directTransport.locator('.target').tap()
-        await directTransport.locator('[data-action=exit]').tap()
+        if (await directTransport.evaluate(el => el.hasAttribute('data-away'))) {
+          await page.touchscreen.tap(22,190)
+          await page.waitForSelector('#bf-tv[data-flat]:not([data-away])')
+        }
+        // Use the rendered hit target, as for tapping the TV below. Waiting
+        // for two stable animation frames can outlast the 4s idle timer on
+        // SwiftShader when the previous room's work is still draining.
+        const exit = await directTransport.locator('[data-action=exit]').evaluate(button => {
+          const box = button.getBoundingClientRect()
+          const x = box.left + box.width / 2, y = box.top + box.height / 2
+          if (!button.contains(document.elementFromPoint(x,y))) throw Error('Back is covered')
+          return {x,y}
+        })
+        await page.touchscreen.tap(exit.x, exit.y)
         await page.waitForFunction(() => !document.querySelector('video[src^="blob:"]'))
         await page.waitForTimeout(450)
         return

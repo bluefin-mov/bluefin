@@ -78,8 +78,9 @@ internal class DeviceLinkUi(private val coordinator: DeviceLinkCoordinator) {
     suspend fun resume() = change { coordinator.resume() }
     suspend fun closeCode() = change { coordinator.closeCode() }
     suspend fun receive(code: String) = change { coordinator.receive(code) }
-    suspend fun receiveManualCode(code: String, review: suspend (String) -> Boolean = { false }, stillCurrent: () -> Boolean) = change {
-        coordinator.receiveManualCode(code, review) { attached && stillCurrent() }
+    suspend fun receiveManualCode(code: String, review: suspend (String) -> Boolean = { false },
+        legacyPeer: Boolean = false, stillCurrent: () -> Boolean) = change {
+        coordinator.receiveManualCode(code, review, legacyPeer) { attached && stillCurrent() }
     }
     suspend fun forget(peer: DeviceLinkPeer) = change { coordinator.forget(peer) }
     suspend fun clearExpiredClaim() = change { coordinator.clearExpiredClaim() }
@@ -240,14 +241,14 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
         }
     }
 
-    suspend fun receive(raw: String) {
+    suspend fun receive(raw: String, legacyPeer: Boolean = false) {
         val draft = memory.draft
         state.clearMessage()
         try {
-            if (normalizeDeviceLocator(raw) != null || normalizeDeviceLinkManualCode(raw) != null) {
+            if (legacyPeer || normalizeDeviceLocator(raw) != null || normalizeDeviceLinkManualCode(raw) != null) {
                 val owner = core.account
                 memory.clearNotice()
-                state.receiveManualCode(raw, ::review) { memory.draft.revision == draft.revision && core.account == owner }
+                state.receiveManualCode(raw, ::review, legacyPeer) { memory.draft.revision == draft.revision && core.account == owner }
                 if (state.isAttached && state.problem == null) memory.clearDraft(draft.revision)
                 return
             }
@@ -394,7 +395,7 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
     var locator by remember(invite?.handle) { mutableStateOf<String?>(null) }
     LaunchedEffect(invite?.handle) {
         if (invite != null) {
-            try { coordinator.offerLocator(invite.handle, { locator = it.chunked(3).joinToString("-") }, ::review) }
+            try { coordinator.offerLocator(invite.handle, { locator = displayDeviceLocator(it) }, ::review) }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { state.message("Code unavailable. Use the QR or private link.") }
             finally { locator = null }
@@ -452,7 +453,7 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
                     (context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager)
                         .setPrimaryClip(clip)
                 }) { Text("Copy private invitation") }
-                Text("Paste in Bluefin to connect. If you type the code, compare both screens.")
+                Text("Enter this code on the other device. Compare all eight characters on both screens before confirming.")
             } else {
                 Text("Scan this QR code on the device you want to link.")
             }
@@ -497,10 +498,23 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
         }
         HorizontalDivider()
         Text("Code or invitation link", style = MaterialTheme.typography.titleMedium)
-        TextEntry(memory.draft.code, { state.clearMessage(); memory.editCode(deviceCodeEntry(it, memory.draft.code)) }, "XXX-XXX", television,
-            Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri)
-        Button(onClick = { scope.launch { receive(memory.draft.code) } },
-            enabled = !state.busy && !importing && memory.draft.code.isNotBlank()) { Text("Connect") }
+        TextEntry(memory.draft.code, { state.clearMessage(); memory.editCode(deviceCodeEntry(it, memory.draft.code)) },
+            "Three digits, older code or invitation link", television, Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri)
+        val entered = memory.draft
+        val libraryCode = normalizeLibraryShortCode(entered.code) != null
+        fun submit(legacyPeer: Boolean) {
+            scope.launch {
+                if (memory.draft.revision == entered.revision) receive(entered.code, legacyPeer)
+            }
+        }
+        Button(onClick = { submit(false) }, enabled = !state.busy && !importing && entered.code.isNotBlank()) {
+            Text(if (libraryCode) "Approve library code" else "Connect")
+        }
+        if (libraryCode) {
+            OutlinedButton(onClick = { submit(true) }, enabled = !state.busy && !importing) {
+                Text("Connect to an older device")
+            }
+        }
         if (memory.draft.code.isNotEmpty()) TextButton(onClick = { state.clearMessage(); memory.clearDraft() },
             enabled = !state.busy && !importing) { Text("Use another code") }
         if (canCapture) OutlinedButton(onClick = cameraClick@{

@@ -244,16 +244,20 @@ private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your
                 store: LibraryStore? = nil) -> Task<Void, Never>? {
         let context = store?.accountContext
         return start(owner: owner) {
-            if libraryCode, let short = BluefinShortCode.normalized(text), let store {
+            if libraryCode {
+                guard let short = BluefinShortCode.normalized(text), let store else {
+                    throw BluefinError.message("Enter the eight-character library approval code.")
+                }
                 guard self.ownsPresentation(owner), store.accountContext == context else { throw CancellationError() }
                 try await self.io.approveShortCode(short, store)
                 return
             }
             let value: MeshInvitePreview
-            if let code = BluefinShortCode.peer(text) ?? BluefinShortCode.locator(text), let store {
+            let locator = BluefinShortCode.locator(text)
+            if let code = locator ?? BluefinShortCode.peer(text), let store {
                 guard self.ownsPresentation(owner), store.accountContext == context else { throw CancellationError() }
                 let selection = try BluefinLibraryIssuerScope.selected(in: store)
-                if code.count == 6 || code.count == 8 {
+                if locator != nil {
                     value = try await self.io.findShortCode(code)
                 } else if linkAutomatically && selection.isEmpty {
                     guard self.pending == nil, self.deliveryJournal == nil, self.returnJournal == nil,
@@ -1689,13 +1693,11 @@ struct MeshPairingView: View {
                         #endif
                     }
                     Section("Enter code") {
-                        TextField("XXX-XXX", text: $code).bluefinAddressInput()
-                            .onSubmit {
-                                model.decode(code, owner: presentationID, linkAutomatically: true, store: store)
-                            }
+                        TextField("3 digits or invitation code", text: $code).bluefinAddressInput()
+                            .onSubmit { submitUnambiguousCode(code) }
                             .accessibilityIdentifier("meshConnectionCode")
                             .disabled(model.busy || inputOwner != nil)
-                        Button("Connect") {
+                        Button(BluefinShortCode.normalized(code) == nil ? "Connect" : "Compare devices") {
                             model.decode(code, owner: presentationID, linkAutomatically: true, store: store)
                         }
                         .disabled(model.busy || inputOwner != nil || code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -1715,7 +1717,7 @@ struct MeshPairingView: View {
                             #endif
                             BluefinPasteCode { value in
                                 code = value
-                                model.decode(value, owner: presentationID, linkAutomatically: true, store: store)
+                                submitUnambiguousCode(value)
                             }.disabled(model.busy || inputOwner != nil)
                             Button("Open QR image") { if beginImageSelection() { importing = true } }
                                 .disabled(model.busy || inputOwner != nil)
@@ -1806,10 +1808,17 @@ struct MeshPairingView: View {
         switch selected {
         case .code(let value):
             code = value
-            model.decode(value, owner: presentationID, linkAutomatically: true, store: store)
+            submitUnambiguousCode(value)
         case .image(let bytes):
             model.decodeImage(bytes, owner: presentationID, store: store)
         }
+    }
+
+    // Eight symbols can refer to a legacy public device locator or a private
+    // library approval. Require an explicit choice before contacting either.
+    private func submitUnambiguousCode(_ code: String) {
+        guard BluefinShortCode.normalized(code) == nil else { return }
+        model.decode(code, owner: presentationID, linkAutomatically: true, store: store)
     }
 
     private func claimPresentation() {
@@ -1821,7 +1830,7 @@ struct MeshPairingView: View {
         else if model.pending != nil { model.resume(owner: presentationID) }
         else if let initialCode {
             code = initialCode
-            model.decode(initialCode, owner: presentationID, linkAutomatically: true, store: store)
+            submitUnambiguousCode(initialCode)
         } else if !peerOnly {
             model.resumeApprovalFlow(store: store, owner: presentationID,
                 prepareIfMissing: automaticallyRequestApproval)

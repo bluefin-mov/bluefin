@@ -273,7 +273,7 @@ struct MeshConnectionsView: View {
         VStack(alignment: .leading, spacing: 20) {
             Text("Code or invitation link").font(.headline)
             HStack {
-                TextField("XXX-XXX", text: Binding(
+                TextField("3 digits or invitation link", text: Binding(
                     get: { incoming },
                     set: { incoming = BluefinShortCode.entry($0, previous: incoming) }))
                     .textInputAutocapitalization(.characters)
@@ -288,7 +288,7 @@ struct MeshConnectionsView: View {
                 #if !os(tvOS)
                 BluefinPasteCode { raw in
                     incoming = BluefinShortCode.entry(raw, pasted: true)
-                    problem = incoming.isEmpty ? "Paste a six-character code or a Bluefin invitation link." : nil
+                    problem = incoming.isEmpty ? "Paste a three-digit code or a complete Bluefin invitation." : nil
                     enteringCode = false
                 }
                 .accessibilityIdentifier("bluefinConnectPaste")
@@ -711,9 +711,10 @@ struct MeshConnectionsView: View {
                     if connectionCode == nil {
                         Text("Scan the QR code or share the invitation link.")
                             .font(.footnote).foregroundStyle(.secondary)
+                    } else {
+                        Text("Enter these three digits on the other device. Confirm only if the longer code matches on both screens.")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
-                    Text("Paste the copied invitation in Bluefin and tap Connect. If you type the six characters instead, compare both screens.")
-                        .font(.footnote).foregroundStyle(.secondary)
                     Button("Cancel one-time code") { changeSharing { try await deviceLinks.closeCode() } }
                         .disabled(updatingShare || deviceLinks.busy)
                         .bluefinActionStyle()
@@ -1019,7 +1020,7 @@ private struct BluefinPeerStorageView: View {
 
 extension View {
     @MainActor func screenComparison(_ review: BluefinDeviceLinks.Comparison?) -> some View {
-        alert("Do both screens show the same code?", isPresented: Binding(
+        alert("Do all eight characters match?", isPresented: Binding(
             get: { review != nil }, set: { _ in }), presenting: review) { item in
                 Button("Codes match") { BluefinDeviceLinks.shared.answer(item, confirmed: true) }
                 Button("Cancel", role: .cancel) { BluefinDeviceLinks.shared.answer(item, confirmed: false) }

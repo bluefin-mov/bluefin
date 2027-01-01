@@ -328,7 +328,7 @@ import CoreBluetooth
     #endif
 
     static func locator(_ data: Data) -> String? {
-        guard [6, 8].contains(data.count), let value = String(data: data, encoding: .ascii),
+        guard [3, 6, 8].contains(data.count), let value = String(data: data, encoding: .ascii),
               BluefinShortCode.locator(value) == value else { return nil }
         return value
     }
@@ -435,7 +435,7 @@ import CoreBluetooth
 // tvOS can discover services but cannot advertise a peripheral.
 extension BluefinNearbyCode: @preconcurrency CBPeripheralManagerDelegate {
     func share(_ locator: String) {
-        guard Self.locator(Data(locator.utf8)) != nil else { return }
+        guard BluefinShortCode.publicLocator(locator) == locator else { return }
         start()
         code = locator
         advertiser = CBPeripheralManager(delegate: self, queue: .main)

@@ -427,21 +427,63 @@ import XCTest
         XCTAssertTrue(try XCTUnwrap(saved.approvals.first).approved)
         XCTAssertEqual(saved.approvals.first?.issuerSessionId, "issuer-session")
     }
+    func testDecimalLocatorIsPublicAndPreservesLeadingZeroes() {
+        for number in 0...999 {
+            let code = String(format: "%03d", number)
+            var typed = ""
+            for digit in code { typed = BluefinShortCode.entry(typed + String(digit), previous: typed) }
+            XCTAssertEqual(typed, code)
+            XCTAssertEqual(BluefinShortCode.entry(" " + code + " ", pasted: true), code)
+            XCTAssertEqual(BluefinShortCode.locator(code), code)
+            XCTAssertEqual(BluefinNearbyCode.locator(Data(code.utf8)), code)
+            XCTAssertNil(BluefinShortCode.normalized(code))
+            XCTAssertNil(BluefinShortCode.peer(code))
+        }
+        for bad in ["12", "1234", "1-23", "1 23", "01!", "O12", "１２３", "١٢٣"] {
+            XCTAssertNil(BluefinShortCode.locator(bad))
+            XCTAssertNil(BluefinNearbyCode.locator(Data(bad.utf8)))
+            XCTAssertEqual(BluefinShortCode.entry(bad, pasted: true), "")
+        }
+        XCTAssertNil(BluefinShortCode.publicLocator("ABCD-0123"))
+        XCTAssertEqual(BluefinShortCode.locator("ABCD-0123"), "ABCD0123")
+        XCTAssertEqual(BluefinShortCode.normalized("ABCD-0123"), "ABCD0123")
+        let local = "bluefin://connect/MC1-SYNTHETIC"
+        XCTAssertEqual(BluefinQrCode.copyInvitation(local, code: "007"),
+                       "https://bluefin.mov/#bluefin-connect=MC1-SYNTHETIC")
+        for link in [local, "MC1-SYNTHETIC", "mesh-connect://invite/MC1-SYNTHETIC"] {
+            XCTAssertNil(BluefinShortCode.publicLocator(link))
+            XCTAssertEqual(BluefinShortCode.entry(link, pasted: true), link)
+        }
+        XCTAssertEqual(BluefinShortCode.entry("MC1-" + String(repeating: "0", count: 8192), pasted: true), "")
+    }
+
     func testConnectEntryFormatsSixSymbolsWithoutChangingPrivateLinks() {
         var typed = ""
         for character in "aB1--!c2D" {
             typed = BluefinShortCode.entry(typed + String(character), previous: typed)
         }
         XCTAssertEqual(typed, "AB1-C2D")
-        XCTAssertEqual(BluefinShortCode.entry(typed + "9", previous: typed), typed)
+        // A seventh symbol is an incomplete longer code, never a six-symbol lookup.
+        let partial = BluefinShortCode.entry(typed + "9", previous: typed)
+        XCTAssertNil(BluefinShortCode.locator(partial))
+        XCTAssertEqual(BluefinShortCode.entry(partial + "0", previous: partial), "AB1C-2D90")
+        var manual = ""
+        let privateKey = "0123456789ABCDEFGHJKMNPQRS"
+        for digit in privateKey {
+            manual = BluefinShortCode.entry(manual + String(digit), previous: manual)
+        }
+        XCTAssertEqual(BluefinShortCode.peer(manual), privateKey)
+        XCTAssertNil(BluefinShortCode.locator(manual))
         XCTAssertEqual(BluefinShortCode.entry("ab1c2d", pasted: true), typed)
         XCTAssertEqual(BluefinShortCode.entry(" ab1-c2d ", pasted: true), typed)
         XCTAssertEqual(BluefinShortCode.entry("ABC-1234", pasted: true), "")
         XCTAssertEqual(BluefinShortCode.entry("12!3-456", pasted: true), "")
+        XCTAssertEqual(BluefinShortCode.entry("001-", previous: "001"), "001")
         XCTAssertEqual(BluefinShortCode.entry("001-002", pasted: true), "001-002")
         XCTAssertNil(BluefinShortCode.normalized("001-002"))
         let url = "https://bluefin.mov/#bluefin-connect=MC1-SYNTHETIC"
         XCTAssertEqual(BluefinShortCode.entry(url, pasted: true), url)
+        XCTAssertEqual(BluefinShortCode.entry(url, previous: url + "LONGER"), url)
         let local = "bluefin://connect/MC1-TEST"
         let copy = BluefinQrCode.copyInvitation(local, code: "AB1-C2D")
         XCTAssertEqual(copy, "https://bluefin.mov/#bluefin-connect=MC1-TEST")
@@ -484,6 +526,76 @@ import XCTest
         let task = model.decode("abc-ol3", owner: owner, linkAutomatically: true, store: store)
         try await XCTUnwrap(task).value
         XCTAssertEqual(received, 1)
+        model.releasePresentation(owner)
+    }
+
+    func testNumericLocatorRequiresReviewAndUsesOnlyTheReturnedInvitation() async throws {
+        for signedIn in [false, true] {
+            let store = LibraryStore(loadSession: { nil })
+            if signedIn { store.session = selectedAccount }
+            let scopes = try BluefinLibraryIssuerScope.selected(in: store)
+            var io = MeshPairingIO()
+            var calls: [String] = []
+            io.approveShortCode = { _, _ in XCTFail("A public locator cannot approve a library") }
+            io.resolveManualCode = { _ in
+                XCTFail("A public locator is not a private manual key")
+                throw CancellationError()
+            }
+            io.findShortCode = { code in
+                calls.append(code)
+                return MeshInvitePreview(code: "MC1-SYNTHETIC", link: "bluefin://connect/MC1-SYNTHETIC",
+                    expiresAtUnixMs: 4102444800000, intent: "login", accountLinked: false, singleUse: true,
+                    service: "bluefin/device-link/2")
+            }
+            io.receiveDevice = { code, consent in
+                calls.append(code)
+                XCTAssertEqual(consent, scopes)
+            }
+            let model = MeshPairingModel(io: io) { _ in
+                XCTFail("Never decode the locator as an invitation")
+                throw CancellationError()
+            }
+            let owner = UUID()
+            XCTAssertTrue(model.claimPresentation(owner))
+            XCTAssertTrue(model.restore(owner: owner, reconnectTarget: nil, reconnectContext: nil, peerOnly: true))
+            try await XCTUnwrap(model.decode("007", owner: owner, linkAutomatically: true, store: store)).value
+            if signedIn {
+                XCTAssertEqual(calls, ["007"])
+                XCTAssertEqual(model.preview?.code, "MC1-SYNTHETIC")
+                try await XCTUnwrap(model.begin(store: store, owner: owner)).value
+            }
+            XCTAssertEqual(calls, ["007", "MC1-SYNTHETIC"])
+            XCTAssertTrue(model.deviceLinked)
+            model.releasePresentation(owner)
+        }
+    }
+
+    func testNumericLocatorCannotFallBackToManualOrLibraryAfterDenial() async throws {
+        let store = LibraryStore(loadSession: { nil })
+        var io = MeshPairingIO()
+        var lookups = 0
+        io.findShortCode = { _ in
+            lookups += 1
+            throw BluefinError.message("Comparison declined")
+        }
+        io.approveShortCode = { _, _ in XCTFail("Unexpected library request") }
+        io.receiveDevice = { _, _ in XCTFail("No invitation was approved") }
+        io.resolveManualCode = { _ in
+            XCTFail("Unexpected private lookup")
+            throw CancellationError()
+        }
+        let model = MeshPairingModel(io: io) { _ in
+            XCTFail("Unexpected capsule lookup")
+            throw CancellationError()
+        }
+        let owner = UUID()
+        XCTAssertTrue(model.claimPresentation(owner))
+        try await XCTUnwrap(model.decode("000", owner: owner, libraryCode: true, store: store)).value
+        XCTAssertEqual(lookups, 0)
+        try await XCTUnwrap(model.decode("000", owner: owner, linkAutomatically: true, store: store)).value
+        XCTAssertEqual(lookups, 1)
+        XCTAssertNil(model.preview)
+        XCTAssertFalse(model.deviceLinked)
         model.releasePresentation(owner)
     }
 

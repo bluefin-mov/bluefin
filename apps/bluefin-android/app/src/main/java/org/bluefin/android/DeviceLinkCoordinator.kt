@@ -391,16 +391,21 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
             var reply = withContext(Dispatchers.IO) {
                 port.match("meshDeviceLinkMatchStart", fields().put("handle", handle).put("code", locator))
             }
-            if (handle != null) publish(requireNotNull(normalizeDeviceLocator(reply.getString("locator"))))
+            if (handle != null) {
+                val code = reply.get("locator") as String
+                publish(requireNotNull(normalizeDeviceLocator(code) ?: normalizeDeviceLocator(code, legacyPeer = true)))
+            }
+            var approved = false
             while (reply.getString("state") == "waiting") {
                 val poll = fields()
                 if (!reply.isNull("comparison")) {
                     val digits = reply.getString("comparison")
-                    poll.put("comparison", digits).put("confirmed", review(digits))
+                    approved = review(digits)
+                    poll.put("comparison", digits).put("confirmed", approved)
                 } else delay(300)
                 reply = withContext(Dispatchers.IO) { port.match("meshDeviceLinkMatchPoll", poll) }
             }
-            check(reply.getString("state") == "matched")
+            check(approved && reply.getString("state") == "matched")
             return if (handle == null) reply.getString("code") else null
         } finally {
             withContext(NonCancellable + Dispatchers.IO) {
@@ -418,9 +423,12 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
     }
 
     suspend fun receiveManualCode(raw: String, review: suspend (String) -> Boolean = { false },
-        stillCurrent: () -> Boolean = { true }): DeviceLinkView {
-        val locator = normalizeDeviceLocator(raw)
-        val code = requireNotNull(locator ?: normalizeDeviceLinkManualCode(raw)) { "Check the connection code and try again." }
+        legacyPeer: Boolean = false, stillCurrent: () -> Boolean = { true }): DeviceLinkView {
+        val locator = normalizeDeviceLocator(raw, legacyPeer)
+        val manual = if (legacyPeer) null else normalizeDeviceLinkManualCode(raw)
+        val code = requireNotNull(locator ?: manual) {
+            "Check the connection code and try again."
+        }
         val consent = libraryConsentScope()
         val scopes = libraryConsentScopes?.invoke()
         val seed = owned(restore = false) {

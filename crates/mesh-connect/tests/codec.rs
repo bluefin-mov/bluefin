@@ -75,6 +75,60 @@ fn numeric_locator_requires_a_live_device_invitation_and_cannot_replace_it() {
 }
 
 #[test]
+fn account_requests_and_enrollment_recovery_require_the_account_service() {
+    let (mut invitation, _) = fixture();
+    invitation.service = "bluefin/device-link/2".into();
+    invitation.authority_id = invitation.endpoint_id;
+    let code = invitation.to_code().unwrap();
+    let peer = mesh_connect::connect_directory::device_invitation(&code, 1).unwrap();
+    let begin = protocol::Request::Begin {
+        request_id: [1; 32],
+        invitation: peer.clone(),
+        device_public_key: vec![1; protocol::ML_DSA_65_PUBLIC_KEY_BYTES],
+        device_label: "TV".into(),
+        account_name: None,
+    };
+    assert!(matches!(begin.validate(), Err(Error::ServiceMismatch)));
+
+    for intent in [InviteIntent::DeviceApproval, InviteIntent::DeviceConnect] {
+        let enroll = protocol::Request::DeviceEnroll {
+            request_id: [2; 32],
+            invitation: ConnectInvite {
+                intent,
+                account_hint: Some([3; 32]),
+                ..peer.clone()
+            },
+            device_label: "TV".into(),
+        };
+        assert!(matches!(enroll.validate(), Err(Error::ServiceMismatch)));
+        assert!(protocol::DeviceEnrollResolutionRequest::new(enroll).is_err());
+    }
+}
+
+#[cfg(any(feature = "native", feature = "browser"))]
+#[test]
+fn pairing_retries_keep_the_original_device_intent() {
+    use mesh_connect::device_link::{ClaimAction, SERVICE, validate_claim_window};
+
+    let (mut invitation, _) = fixture();
+    invitation.service = SERVICE.into();
+    invitation.authority_id = invitation.endpoint_id;
+    for action in [
+        ClaimAction::Prepare,
+        ClaimAction::Confirm,
+        ClaimAction::Acknowledge,
+    ] {
+        validate_claim_window(&invitation, action, 1).unwrap();
+        let mut signup = invitation.clone();
+        signup.intent = InviteIntent::Signup;
+        assert!(matches!(
+            validate_claim_window(&signup, action, 1),
+            Err(Error::InvalidFields)
+        ));
+    }
+}
+
+#[test]
 fn approved_device_capsule_and_enroll_cannot_enter_the_passkey_begin_path() {
     let (mut invite, _) = fixture();
     invite.intent = InviteIntent::DeviceApproval;

@@ -413,6 +413,7 @@ impl Request {
                 ..
             } => {
                 invitation.validate()?;
+                invitation.require_service(crate::discovery::BLUEFIN_ALPN)?;
                 if !matches!(
                     invitation.intent,
                     crate::InviteIntent::DeviceApproval | crate::InviteIntent::DeviceConnect
@@ -429,6 +430,7 @@ impl Request {
                 ..
             } => {
                 invitation.validate()?;
+                invitation.require_service(crate::discovery::BLUEFIN_ALPN)?;
                 if matches!(
                     invitation.intent,
                     crate::InviteIntent::DeviceApproval | crate::InviteIntent::DeviceConnect

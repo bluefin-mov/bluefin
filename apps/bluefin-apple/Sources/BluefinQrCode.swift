@@ -66,7 +66,7 @@ struct BluefinQrCode: View {
     static func copyInvitation(_ text: String?, code: String?, compact: Bool = false) -> String? {
         guard let text else { return nil }
         if let code {
-            guard BluefinShortCode.locator(code)?.count == 6 else { return nil }
+            guard BluefinShortCode.publicLocator(code) != nil else { return nil }
         } else if !compact { return nil }
         // A library can own the invitation while this screen is asleep.
         // Its private link does not depend on a phone's public locator.
@@ -148,7 +148,7 @@ struct BluefinQrCode: View {
                     Menu {
                         shareInvitation(text)
                         if let code = displayCode, Self.copyInvitation(text, code: code) != nil {
-                            Button("Copy six characters only") { copyText(code, message: "Code copied. Compare both screens.") }
+                            Button("Copy code only") { copyText(code, message: "Code copied. Compare both screens.") }
                         }
                         Button("Enlarge QR code") { enlarged = true }
                         Button("Share QR image") { share = .image }
@@ -284,7 +284,7 @@ struct BluefinQrCode: View {
     #if !os(tvOS)
     @MainActor private func copyText(_ value: String, message: String) {
         // Only the public locator may travel via Universal Clipboard.
-        let local = BluefinShortCode.locator(value)?.count != 6
+        let local = BluefinShortCode.publicLocator(value) == nil
         var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: local]
         if let expiresAt { options[.expirationDate] = expiresAt }
         UIPasteboard.general.setItems([["public.utf8-plain-text": value]], options: options)

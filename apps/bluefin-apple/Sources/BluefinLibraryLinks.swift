@@ -70,32 +70,48 @@ struct BluefinLibraryManualApproval: Codable {
 }
 
 enum BluefinShortCode {
-    // Public device rendezvous and library approval are different protocols.
+    // A public locator is never a library approval or a private manual key.
+    // Match web_match::normalize_locator before applying any Crockford aliases.
+    static func publicLocator(_ input: String) -> String? {
+        guard input.utf8.count <= 32, input.utf8.allSatisfy({ $0 < 128 }) else { return nil }
+        let digits = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if digits.utf8.count == 3, digits.utf8.allSatisfy({ (48...57).contains($0) }) {
+            return digits
+        }
+        return normalize(input, symbols: 6, limit: 32)
+    }
+
+    // Older eight-symbol offers overlap library approval codes. Receive them
+    // only on the device path. Never treat them as public for clipboard use.
     static func locator(_ input: String) -> String? {
-        normalize(input, symbols: 6, limit: 32) ?? normalized(input)
+        publicLocator(input) ?? normalized(input)
     }
 
     static func display(_ value: String) -> String {
-        let width = value.count == 8 ? 4 : 3
-        guard value.count > width else { return value }
-        return String(value.prefix(width)) + "-" + String(value.dropFirst(width))
+        let width = value.count <= 6 ? 3 : (value.count <= 8 ? 4 : 5)
+        return stride(from: 0, to: value.count, by: width).map {
+            String(value.dropFirst($0).prefix(width))
+        }.joined(separator: "-")
     }
 
     // Never truncate a pasted credential into a different, valid device code.
     static func entry(_ value: String, previous: String = "", pasted: Bool = false) -> String {
+        guard value.utf8.count <= 8192 else { return "" }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        let whole = pasted || value.utf8.count > previous.utf8.count + 1
-        if whole && trimmed.utf8.count <= 8192 {
-            if trimmed.hasPrefix("https://bluefin.mov/#bluefin-connect=") ||
-                trimmed.hasPrefix("bluefin://connect/") || trimmed.hasPrefix("MC1-") ||
-                peer(trimmed) != nil { return trimmed }
-            if let code = locator(trimmed) { return display(code) }
+        // A paste can replace a longer draft. Preserve complete credentials
+        // before using the edit length to distinguish typing from pasting.
+        if trimmed.hasPrefix("https://bluefin.mov/#bluefin-connect=") ||
+            trimmed.hasPrefix("bluefin://connect/") || trimmed.hasPrefix("mesh-connect://invite/") ||
+            trimmed.prefix(4).uppercased() == "MC1-" || peer(trimmed) != nil { return trimmed }
+        if pasted || value.utf8.count > previous.utf8.count + 1 {
+            // Never filter a malformed paste such as 1-23 into a valid locator.
+            return locator(value).map(display) ?? ""
         }
         let symbols = trimmed.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.uppercased()
-        if whole && (symbols.count > 6 || trimmed.contains(where: {
-            !$0.isASCII || (!$0.isLetter && !$0.isNumber && !$0.isWhitespace && $0 != "-")
-        })) { return "" }
-        guard symbols.count <= 6 else { return previous }
+        if symbols.count == 3, symbols.allSatisfy({ $0.isNumber }), publicLocator(value) == nil {
+            return previous == symbols ? previous : ""
+        }
+        guard symbols.count <= 26 else { return "" }
         return display(symbols)
     }
 

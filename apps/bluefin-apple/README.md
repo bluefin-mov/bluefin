@@ -75,27 +75,24 @@ click handling, and bounds.
 ### Native Connect
 
 Open **Bluefin Connect** from the library menu or More in the native app.
-Choose **Invite a device**. Enter the six letters
-and numbers on the other device. The dash appears automatically. Choose
-**Connect**, then confirm the comparison on both devices when the
-characters match. **QR options → Copy six characters only** copies the
-public locator for this flow.
+Choose **My device** or **Another person**, then **Link my device** or
+**Link their device**. Enter the three digits on the other screen, including
+any leading zeros. Choose **Connect**. Confirm only when all eight comparison
+characters match on both screens. **QR options → Copy code only** copies the
+public locator. A three-digit code alone cannot authorize a link.
 
-To connect a browser on the same phone, choose **Copy for Bluefin** in
-the app, then **Paste** and **Connect** in the browser. Copy puts the
-private invitation on the local clipboard until expiry. The browser
-derives the device’s six-character label locally. Keep the invitation
-private. A QR or private link also skips the live comparison. The request
-is saved locally and resumes when both devices are reachable.
+For a browser on the same phone, choose **Copy for Bluefin**, then **Paste**
+and **Connect** in the browser. Copy keeps the private invitation on the
+local clipboard until expiry. The browser can display its three-digit label
+while retaining the full invitation. Keep the link and QR image private.
+The full invitation skips the public locator comparison.
 
-For library access while this app is closed, choose **Invite through
-selected library** from a connected account. This gives the recipient
-access to the selected library account. The library handles the
-single-use invitation and must stay reachable. Use **Copy for Bluefin**
-or scan the QR code. To pair with this device and offer its library
-instead, enable **Share selected library** before inviting. For a NAS approval
-code choose **More ways to connect**, enter it and choose **Use as a
-library approval code**.
+Older six-symbol locators and private device codes still work. For eight
+symbols, choose **Compare devices** to use a legacy device code or **Use
+as a library approval code** to contact the library. Linking does not share
+your library. To grant access, select the library and use **Devices &
+sharing** to choose the linked device. Reserve **Enroll my device** for
+a device you own.
 
 For Bluetooth discovery, choose **Share nearby** on an inviting iPhone or
 iPad, then **Find nearby** on the receiving device. The one-minute session

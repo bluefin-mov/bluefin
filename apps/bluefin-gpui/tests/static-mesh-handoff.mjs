@@ -594,6 +594,39 @@ async function playFromHome(viewer) {
   }, start, {timeout:12000})
 }
 
+// Wait for a matching, independent host decision. A click alone must never
+// stand in for an acknowledged withdrawal, including on a delegated share.
+async function withdrawFromOwner(a, recipients) {
+  await a.setViewportSize({width:390,height:844})
+  await restore(a, 'A with a linked device', 1)
+  if (!useShortCode) await a.touchscreen.tap(307,29)
+  const list = a.locator('#pair-devices')
+  const stop = list.getByRole('button',{name:'Stop sharing'})
+  await stop.waitFor({timeout:15000})
+  await stop.tap()
+  await list.getByRole('button',{name:'Confirm withdrawal'}).tap()
+  stage = 'Check the separate host review for withdrawal'
+  await until(async () => {
+    const pending = await owner({action:'pendingApprovals'})
+    if (!pending.length) return false
+    assert.equal(pending.length,1)
+    const [{action,id}] = pending
+    assert(action.startsWith('Withdraw library access'))
+    if (!(await a.locator('#pair-message').innerText()).includes(id)) return false
+    assert.equal(db.prepare('SELECT count(*) n FROM BluefinMeshSessions WHERE Revoked=1').get().n,0)
+    assert.equal((await owner({action:'approveRequest',id})).approved,true)
+    console.log('Verified and confirmed the matching withdrawal on the original library host.')
+    return true
+  },90000)
+  stage = 'Host applies the signed withdrawal'
+  await until(() => db.prepare('SELECT count(*) n FROM BluefinMeshSessions WHERE Revoked=1').get().n === recipients,60000)
+  await until(async () => (await list.innerText()).includes('You share · No libraries'))
+  checkGrants(1+recipients,recipients)
+  await restore(a, 'A after withdrawal', 1,true)
+  const count = await a.evaluate(async () => JSON.parse(await client.webDeviceLinks('{"operation":"status"}',true)).peers.length)
+  assert.equal(count,1)
+}
+
 async function verifyMedia(page, name, play = false, lan = false) {
   stage = name + ' account, catalog and media'
   // Keep handles and descriptors inside the page. Drive the real worker's
@@ -1267,10 +1300,16 @@ try {
     await friendStorageTest(b,c)
     const grants = db.prepare("SELECT a.FriendAccess,v.CanRequest,v.CanStore FROM BluefinDeviceAccess a JOIN BluefinSessionViewers v ON a.SessionId=v.SessionId ORDER BY a.FriendAccess DESC").all()
     assert.deepEqual(grants.map(row => Object.values(row)),[[1,1,1],[0,0,0]])
-    await a.context().close()
-    await b.context().close()
-    await restore(c,'C after both issuers closed',1,true)
-    checkGrants(3)
+    if (env.BLUEFIN_TEST_WITHDRAW === '1') {
+      await restore(c,'C before withdrawal',1,true)
+      await withdrawFromOwner(a,2)
+      console.log('Withdrew B and the delegated C session. A retained playback and its device link.')
+    } else {
+      await a.context().close()
+      await b.context().close()
+      await restore(c,'C after both issuers closed',1,true)
+      checkGrants(3)
+    }
     assert.deepEqual(failures, [])
     clearTimeout(timer)
     console.log('A shared one library with B. B invited a read-only guest with no request or storage rights.')
@@ -1353,20 +1392,7 @@ try {
   } else if (env.BLUEFIN_TEST_WITHDRAW === '1') {
     stage = 'Withdraw B from A after reload'
     await b.context().close()
-    await a.setViewportSize({width:390,height:844})
-    await restore(a, 'A with a linked device', 1)
-    if (!useShortCode) await a.touchscreen.tap(307,29)
-    const list = a.locator('#pair-devices')
-    const stop = list.getByRole('button',{name:'Stop sharing'})
-    await stop.waitFor({timeout:15000})
-    await stop.tap()
-    await list.getByRole('button',{name:'Confirm withdrawal'}).tap()
-    await until(() => db.prepare('SELECT count(*) n FROM BluefinMeshSessions WHERE Revoked=1').get().n === 1,60000)
-    await until(async () => (await list.innerText()).includes('You share · No libraries'))
-    checkGrants(2,1)
-    await restore(a, 'A after withdrawal', 1)
-    const count = await a.evaluate(async () => JSON.parse(await client.webDeviceLinks('{"operation":"status"}',true)).peers.length)
-    assert.equal(count,1)
+    await withdrawFromOwner(a,1)
     assert.deepEqual(failures, [])
     clearTimeout(timer)
     console.log('Withdrew only B’s library grant while B was closed. A retained media access and the device link.')

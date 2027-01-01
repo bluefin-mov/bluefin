@@ -15,6 +15,9 @@ pub fn validate_claim_window(
 ) -> Result<()> {
     invitation.validate()?;
     invitation.require_service(SERVICE)?;
+    if invitation.intent != crate::InviteIntent::Login {
+        return Err(Error::InvalidFields);
+    }
     let deadline = match action {
         ClaimAction::Prepare => invitation.expires_at_unix_ms,
         ClaimAction::Confirm | ClaimAction::Acknowledge => invitation

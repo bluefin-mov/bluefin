@@ -17,18 +17,41 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal fun normalizeLibraryShortCode(raw: String): String? = normalizeConnectCode(raw, 8, 32)
-internal fun normalizeDeviceLocator(raw: String): String? = normalizeConnectCode(raw, 6, 32)
+
+internal fun normalizeDeviceLocator(raw: String, legacyPeer: Boolean = false): String? {
+    // Eight symbols also identify a library request. Only an explicit device action
+    // may send them to the legacy peer listener.
+    if (legacyPeer) return normalizeConnectCode(raw, 8, 32)
+    if (raw.length > 32 || raw.any { it.code > 127 }) return null
+    val value = raw.trim()
+    if (value.length == 3 && value.all { it in '0'..'9' }) return value
+    return normalizeConnectCode(raw, 6, 32)
+}
+
+internal fun displayDeviceLocator(locator: String): String =
+    locator.chunked(if (locator.length == 8) 4 else 3).joinToString("-")
 
 internal fun deviceCodeEntry(raw: String, previous: String): String {
+    if (!meshTextFits(raw)) return ""
     val value = raw.trim()
+    // Keep a whole invitation intact even when pasting over a longer draft.
+    if (value.startsWith("MC1-", ignoreCase = true) || value.startsWith("bluefin://connect/") ||
+        value.startsWith("mesh-connect://invite/") || value.startsWith("https://bluefin.mov/#bluefin-connect=") ||
+        normalizeDeviceLinkManualCode(value) != null) return value
     val pasted = raw.length > previous.length + 1
-    if (pasted && (value.startsWith("MC1-") || value.startsWith("bluefin://connect/") ||
-            value.startsWith("https://bluefin.mov/#bluefin-connect=") || normalizeDeviceLinkManualCode(value) != null ||
-            normalizeLibraryShortCode(value) != null)) return value
     val symbols = value.filter { it.code < 128 && it.isLetterOrDigit() }.uppercase()
-    if (symbols.length > 6) return if (pasted) "" else previous
+    if (symbols.length == 3 && symbols.all { it in '0'..'9' }) {
+        // Never strip punctuation or non-ASCII input to create a public locator.
+        return normalizeDeviceLocator(raw).orEmpty()
+    }
+    if (symbols.length > 26 || (pasted && symbols.length > 6 && normalizeLibraryShortCode(raw) == null)) return ""
     if (pasted && value.any { it.code >= 128 || (!it.isLetterOrDigit() && it != '-' && !it.isWhitespace()) }) return ""
-    return symbols.chunked(3).joinToString("-")
+    val width = when (symbols.length) {
+        in 0..6 -> 3
+        in 7..8 -> 4
+        else -> 5
+    }
+    return symbols.chunked(width).joinToString("-")
 }
 
 internal fun normalizeDeviceLinkManualCode(raw: String): String? = normalizeConnectCode(raw, 26, 64)

@@ -881,7 +881,10 @@ impl Scene {
             self.dirty.set(true);
         }
         let delay = if self.root.has_attribute("data-edit") || self.root.has_attribute("data-guide-open") { 12_000. } else { 4_000. };
-        let idle = motion::now() - self.activity.get() > delay
+        // A cold shader or room load may outlast the entire idle delay.
+        // Start the interval from the first presented room frame.
+        let idle = self.root.has_attribute("data-ready")
+            && motion::now() - self.activity.get() > delay
             && self.drag.get().is_none()
             && self.pinch.get().is_none()
             && self.pull.get().is_none();

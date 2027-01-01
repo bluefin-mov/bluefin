@@ -15,14 +15,52 @@ import java.util.ArrayDeque
 class DeviceLinkCoordinatorTest {
     @Test fun sixCharacterLocatorIsSeparateFromApprovalAndPrivateCodes() {
         var entry = ""
-        for (key in "ab!c--1234") entry = deviceCodeEntry(entry + key, entry)
+        for (key in "ab!c--123") entry = deviceCodeEntry(entry + key, entry)
         assertEquals("ABC-123", entry)
+        assertEquals("ABC1-234", deviceCodeEntry(entry + "4", entry))
         assertEquals(entry, deviceCodeEntry("abc123", ""))
         assertEquals("ABC123", normalizeDeviceLocator(entry))
         assertNull(normalizeLibraryShortCode(entry))
         assertNull(normalizeDeviceLinkManualCode(entry))
         assertNull(normalizeDeviceLocator("ABCD-1234"))
         assertTrue(deviceLinkUsesRelays("meshDeviceLinkMatchStart"))
+    }
+
+    @Test fun threeDigitsStayTextAndNeverBecomeLibraryOrPrivateCodes() {
+        for (n in 0..999) {
+            val locator = n.toString().padStart(3, '0')
+            val typed = locator.fold("") { previous, key -> deviceCodeEntry(previous + key, previous) }
+            assertEquals(locator, typed)
+            assertEquals(locator, deviceCodeEntry(" $locator ", ""))
+            assertEquals(locator, normalizeDeviceLocator(typed))
+            assertEquals(locator, displayDeviceLocator(locator))
+            assertNull(normalizeLibraryShortCode(locator))
+            assertNull(normalizeDeviceLinkManualCode(locator))
+        }
+        assertEquals("007-123", deviceCodeEntry("007123", ""))
+        assertEquals("007123", normalizeDeviceLocator("007-123"))
+        assertEquals("ABCD-1234", deviceCodeEntry("abcd1234", ""))
+        assertEquals("ABCD1234", normalizeLibraryShortCode("ABCD-1234"))
+        assertEquals("ABCD1234", normalizeDeviceLocator("ABCD-1234", legacyPeer = true))
+        assertNull(normalizeDeviceLocator("007", legacyPeer = true))
+    }
+
+    @Test fun replacingAnInvitationNeverExtractsALocatorFromMalformedInput() {
+        for (raw in listOf("0-07", "0 07", "007!", "００７", "00７", "007x", "0070", "007-",
+            "O07", "0I7", "0L7", "007".padStart(33), "007" + "!".repeat(meshTextLimit))) {
+            assertNull(normalizeDeviceLocator(raw))
+            for (previous in listOf("", invite.link)) {
+                assertNull(normalizeDeviceLocator(deviceCodeEntry(raw, previous)))
+            }
+        }
+        for (input in listOf(invite.code, invite.link, invite.browserLink(1)!!,
+            "mesh-connect://invite/" + invite.code, manual)) {
+            assertEquals(input, deviceCodeEntry(input, "x".repeat(input.length + 1)))
+            assertNull(normalizeDeviceLocator(input))
+        }
+        assertEquals("007", deviceCodeEntry("007", invite.link))
+        val typed = manual.replace("-", "").fold("") { previous, key -> deviceCodeEntry(previous + key, previous) }
+        assertEquals(normalizeDeviceLinkManualCode(manual), normalizeDeviceLinkManualCode(typed))
     }
 
     private val seed = "01".repeat(32)
@@ -46,6 +84,9 @@ class DeviceLinkCoordinatorTest {
     private inner class Port : DeviceLinkPort {
         var identityCalls = 0
         var manualLookups = 0
+        var onMatch: (String, JSONObject) -> JSONObject = { _, _ -> error("Unexpected locator lookup") }
+        override fun match(operation: String, fields: JSONObject): JSONObject =
+            onMatch(operation, deviceLinkRequestFields(operation, fields))
         var onResolve: () -> Unit = {}
         var issueCalls = 0
         val issuedLifetimes = mutableListOf<DeviceLinkCodeLifetime>()
@@ -211,6 +252,98 @@ class DeviceLinkCoordinatorTest {
             assertEquals(request, store.profile()!!.outgoing!!.requestId)
             assertEquals(1, port.issueCalls)
         } finally { scope.cancel() }
+    }
+
+    @Test fun locatorOfferAndLookupPreserveFullComparisonAndClaimOnlyThePrivateInvitation() = runBlocking {
+        for (locator in listOf("000", "007", "ABC123", "ABCD1234")) {
+            for (offering in listOf(true, false)) {
+                val store = Store()
+                val port = Port()
+                val state = coordinator(store, port)
+                val events = mutableListOf<String>()
+                var request = ""
+                port.onMatch = { operation, fields ->
+                    assertEquals(seed, fields.getString("deviceSeed"))
+                    when (operation) {
+                        "meshDeviceLinkMatchStart" -> {
+                            events += "start"
+                            request = fields.getString("requestId")
+                            if (offering) {
+                                assertEquals(invite.handle, fields.getString("handle"))
+                                assertFalse(fields.has("code"))
+                            } else {
+                                assertEquals(locator, fields.get("code"))
+                                assertFalse(fields.has("handle"))
+                            }
+                            JSONObject().put("state", "waiting").put("comparison", "0ABC 1234")
+                                .put("locator", if (offering) locator else null)
+                        }
+                        "meshDeviceLinkMatchPoll" -> {
+                            events += "poll"
+                            assertEquals(request, fields.getString("requestId"))
+                            assertEquals("0ABC 1234", fields.getString("comparison"))
+                            assertTrue(fields.getBoolean("confirmed"))
+                            assertTrue(port.claims.isEmpty())
+                            JSONObject().put("state", "matched").put("code", if (offering) null else invite.code)
+                        }
+                        "meshDeviceLinkMatchStop" -> {
+                            events += "stop"
+                            assertEquals(request, fields.getString("requestId"))
+                            JSONObject()
+                        }
+                        else -> error("Unexpected operation")
+                    }
+                }
+                val review: suspend (String) -> Boolean = {
+                    assertEquals("0ABC 1234", it)
+                    events += "review"
+                    true
+                }
+                if (offering) {
+                    state.showCode()
+                    var published = ""
+                    state.offerLocator(invite.handle, { published = it }, review)
+                    assertEquals(locator, published)
+                    assertTrue(port.claims.isEmpty())
+                } else {
+                    val view = state.receiveManualCode(displayDeviceLocator(locator), review, legacyPeer = locator.length == 8)
+                    assertEquals(listOf(peer), view.peers)
+                    assertEquals(3, port.claims.size)
+                    assertTrue(port.claims.all { it.second.code == invite.code })
+                }
+                assertEquals(listOf("start", "review", "poll", "stop"), events)
+                assertEquals(0, port.manualLookups)
+            }
+        }
+    }
+
+    @Test fun matchedReplyCannotReplaceConsentOrOutliveTheSelectedDraft() = runBlocking {
+        for (case in listOf("decline", "missing comparison", "changed draft", "account invitation")) {
+            val store = Store()
+            val port = Port()
+            if (case == "account invitation") port.inspectionService = "bluefin/connect/1"
+            var stopped = false
+            port.onMatch = { operation, fields ->
+                when (operation) {
+                    "meshDeviceLinkMatchStart" -> if (case == "missing comparison") {
+                        JSONObject().put("state", "matched").put("code", invite.code)
+                    } else JSONObject().put("state", "waiting").put("comparison", "0ABC 1234")
+                    "meshDeviceLinkMatchPoll" -> {
+                        assertEquals(case != "decline", fields.getBoolean("confirmed"))
+                        JSONObject().put("state", "matched").put("code", invite.code)
+                    }
+                    "meshDeviceLinkMatchStop" -> { stopped = true; JSONObject() }
+                    else -> error("Unexpected operation")
+                }
+            }
+            val state = coordinator(store, port)
+            assertTrue(runCatching {
+                state.receiveManualCode("007", { case != "decline" }) { case != "changed draft" }
+            }.isFailure)
+            assertTrue(stopped)
+            assertTrue(port.claims.isEmpty())
+            assertNull(store.profile()!!.incoming)
+        }
     }
 
     @Test fun manualCodeSurvivesRefreshAndUpgradesOldJournalWithoutChangingQr() = runBlocking {

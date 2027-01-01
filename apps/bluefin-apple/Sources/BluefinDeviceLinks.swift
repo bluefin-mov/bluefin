@@ -569,15 +569,29 @@ struct BluefinStorageBackup: Codable, Sendable {
         var fields: [String: Any] = credentials
         fields["handle"] = handle
         fields["code"] = code
+        var approved = false
         var reply: MatchStatus = try await RustBridge.call("meshDeviceLinkMatchStart", fields: fields)
         while true {
             try Task.checkCancellation()
             guard matchRequest == request, profile?.seed == current.seed else { throw CancellationError() }
             if let handle {
                 guard invitation?.handle == handle else { throw CancellationError() }
-                if let value = reply.locator { locator = (handle, value) }
+                if let value = reply.locator {
+                    guard BluefinShortCode.publicLocator(value) == value else {
+                        throw BluefinError.message("Invalid device code.")
+                    }
+                    locator = (handle, value)
+                }
             }
-            if reply.state == "matched" { return reply.code }
+            if reply.state == "matched" {
+                guard approved, reply.comparison == nil else {
+                    throw BluefinError.message("Compare both screens before linking.")
+                }
+                return reply.code
+            }
+            guard reply.state == "waiting" else { throw CancellationError() }
+            // The host may see another comparison after a previous attempt ends.
+            if reply.comparison != nil { approved = false }
             if decision == nil && comparison?.digits != reply.comparison {
                 comparison = reply.comparison.map { Comparison(request: request, digits: $0) }
             }
@@ -585,6 +599,7 @@ struct BluefinStorageBackup: Codable, Sendable {
             guard matchRequest == request else { throw CancellationError() }
             fields = credentials
             if let (review, yes) = decision, review.request == request {
+                approved = yes
                 fields["comparison"] = review.digits
                 fields["confirmed"] = yes
                 decision = nil
