@@ -446,7 +446,21 @@ fn browse_live_shows_and_episodes() {
                     assert!(!rows.is_empty(), "{}", ui.podcasts.status);
                     assert!(ui.artwork(rows[0]).is_some());
                     if step == "shows" {
-                        assert_eq!(rows.len(), SHOWS.len());
+                        // Explore can finish while publisher artwork is loading.
+                        // Validate the full directory independently of discovery.
+                        let mut identities = HashSet::new();
+                        let mut directory: Vec<_> = Vec::new();
+                        for tile in &rows {
+                            assert!(identities.insert((&tile.source, &tile.id)));
+                            if tile.source == SOURCE {
+                                assert_eq!(tile.action, Action::Browse);
+                                directory.push(tile.id.clone());
+                            }
+                        }
+                        let mut expected: Vec<_> = SHOWS.iter().map(Show::key).collect();
+                        directory.sort_unstable();
+                        expected.sort_unstable();
+                        assert_eq!(directory, expected);
                         ui.category = show.topic.into();
                         ui.query = show.title.into();
                         ui.sort = catalog::Sort::Title;
