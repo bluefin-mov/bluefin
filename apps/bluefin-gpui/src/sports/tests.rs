@@ -530,7 +530,20 @@ fn connected_guide_replay() {
                                     .iter()
                                     .any(|l| l.url == "https://www.nfl.com/ways-to-watch")
                             );
-                            if !list(&root.sports.page.base["coverage"], "offers").is_empty() {
+                            let offers = list(&root.sports.page.base["coverage"], "offers");
+                            if let Some(url) = offers.iter().find_map(|offer| {
+                                bluefin_catalog::sports::provider_event_page(
+                                    "nfl",
+                                    id,
+                                    text(offer, "broadcaster"),
+                                    offer["reportedCountry"].as_str(),
+                                )
+                            }) {
+                                // A provider home page alone no longer suffices for a mapped game.
+                                assert!(providers.iter().any(|l| {
+                                    l.action == "Open game on Prime Video" && l.url == url
+                                }), "missing direct provider page for {id} at {width}");
+                            } else if !offers.is_empty() {
                                 assert!(providers.iter().any(|l| l.action == "Open provider"));
                             }
                         }
