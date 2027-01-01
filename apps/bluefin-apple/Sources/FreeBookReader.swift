@@ -9,7 +9,8 @@ import CoreGraphics
     @Published private(set) var pageCount = 0
     @Published private(set) var loading = false
     @Published private(set) var failure: String?
-    private var pdf: CGPDFDocument?
+    private var pdf: NativeBookDocument?
+    private var turn: Task<Void, Never>?
     private var generation = UUID()
     private var resource: FreeLibraryResourceRequest?
     private let maximumBytes = 8 * 1024 * 1024
@@ -18,7 +19,6 @@ import CoreGraphics
               preferences: UserDefaults = .standard) async {
         cancel()
         let token = generation
-        text = nil; pdf = nil; pageImage = nil; pageCount = 0; pageNumber = 0
         failure = nil; loading = true
         defer { if generation == token { loading = false } }
         do {
@@ -40,22 +40,10 @@ import CoreGraphics
                                                  maximumBytes: maximumBytes)
             try Task.checkCancellation()
             guard generation == token, configuration == FreeLibraryPreferences.current(in: preferences) else { throw CancellationError() }
-            if mime == "text/plain" {
-                guard let content = String(data: data, encoding: .utf8), content.count <= 2_000_000,
-                      !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    throw BluefinError.message("This text needs the publisher's reader.")
-                }
-                let sections = try await layout(content)
-                guard generation == token, configuration == FreeLibraryPreferences.current(in: preferences) else { throw CancellationError() }
-                text = sections
-            } else {
-                guard let provider = CGDataProvider(data: data as CFData), let document = CGPDFDocument(provider),
-                      !document.isEncrypted, (1...2000).contains(document.numberOfPages) else {
-                    throw BluefinError.message("This PDF needs the publisher's reader.")
-                }
-                pdf = document; pageCount = document.numberOfPages
-                let key = NativeBookProgress.key(scope: item.sourceId, item: item.id, kind: "pdf")
-                showPage(NativeBookProgress.position(key: key, count: pageCount) + 1)
+            let key = NativeBookProgress.key(scope: item.sourceId, item: item.id, kind: "pdf")
+            try await prepare(mime == "text/plain" ? .publicText(data) : .publicPDF(data),
+                              key: key, token: token) {
+                configuration == FreeLibraryPreferences.current(in: preferences)
             }
         } catch {
             if generation == token && !Task.isCancelled {
@@ -63,14 +51,6 @@ import CoreGraphics
             }
         }
     }
-    private func layout(_ content: String) async throws -> [NativeBookSection] {
-        let work = Task.detached(priority: .userInitiated) { NativeBookSection.split(content) }
-        let sections = await withTaskCancellationHandler(operation: { await work.value },
-                                                        onCancel: { work.cancel() })
-        try Task.checkCancellation()
-        return sections
-    }
-
     /// Read the selected account-authorized file directly, never through AVPlayer.
     func loadPersonal(_ item: MediaItem, store: LibraryStore) async {
         cancel()
@@ -87,47 +67,164 @@ import CoreGraphics
             let file: PersonalBookFile = try await store.authenticated("readPersonalBook", fields: ["itemId": item.Id])
             try Task.checkCancellation()
             guard generation == token, store.accountContext == account else { throw CancellationError() }
-            let data = try file.content(for: item)
-            if file.mimeType == "text/plain" {
-                guard let content = String(data: data, encoding: .utf8) else {
-                    throw BluefinError.message("The book is not UTF-8 text.")
-                }
-                let sections = try await layout(content)
-                guard generation == token, store.accountContext == account else { throw CancellationError() }
-                text = sections
-            } else {
-                guard let provider = CGDataProvider(data: data as CFData), let document = CGPDFDocument(provider),
-                      !document.isEncrypted, (1...2000).contains(document.numberOfPages) else {
-                    throw BluefinError.message("This PDF needs an external reader.")
-                }
-                pdf = document; pageCount = document.numberOfPages
-                let key = NativeBookProgress.key(scope: scope, item: item.Id, kind: "pdf")
-                showPage(NativeBookProgress.position(key: key, count: pageCount) + 1)
+            let key = NativeBookProgress.key(scope: scope, item: item.Id, kind: "pdf")
+            try await prepare(.personal(file, selected: item), key: key, token: token) {
+                store.accountContext == account
             }
         } catch {
             if generation == token && !Task.isCancelled { failure = error.localizedDescription }
         }
     }
+    private func prepare(_ file: NativeBookDocument.Source, key: String, token: UUID,
+                         authorized: () -> Bool) async throws {
+        let document = NativeBookDocument()
+        let first = try await document.open(file, saved: UserDefaults.standard.integer(forKey: key))
+        try Task.checkCancellation()
+        guard generation == token, authorized() else { throw CancellationError() }
+        switch first {
+        case .text(let blocks):
+            text = blocks
+        case let .pdf(image, number, count):
+            pdf = document
+            pageCount = count
+            pageImage = image
+            pageNumber = number
+        }
+    }
+
     func showPage(_ number: Int) {
-        guard let document = pdf, (1...document.numberOfPages).contains(number),
-              let page = document.page(at: number) else { return }
+        guard let pdf, !loading, (1...pageCount).contains(number), number != pageNumber else { return }
+        let token = generation
+        loading = true
+        failure = nil
+        turn = Task {
+            defer {
+                if generation == token { loading = false; turn = nil }
+            }
+            do {
+                let image = try await pdf.render(number)
+                guard !Task.isCancelled, generation == token else { return }
+                pageImage = image
+                pageNumber = number
+            } catch {
+                if generation == token && !Task.isCancelled { failure = error.localizedDescription }
+            }
+        }
+    }
+    func cancel() {
+        turn?.cancel(); turn = nil
+        generation = UUID(); resource?.cancel(); resource = nil; loading = false
+        text = nil; pdf = nil; pageImage = nil; pageNumber = 0; pageCount = 0
+    }
+}
+
+/// One owner for a book's Core Graphics handles. The main actor only
+/// receives immutable pages or finite text blocks, never the mutable PDF.
+actor NativeBookDocument {
+    enum Source: Sendable {
+        case publicText(Data), publicPDF(Data)
+        case personal(PersonalBookFile, selected: MediaItem)
+    }
+
+    enum FirstPage: Sendable {
+        case text([NativeBookSection])
+        case pdf(CGImage, number: Int, count: Int)
+    }
+
+    private var pdf: CGPDFDocument?
+
+    func open(_ source: Source, saved: Int) throws -> FirstPage {
+        try Task.checkCancellation()
+        let bytes: Data
+        switch source {
+        case .publicText(let data):
+            return try text(data)
+        case .publicPDF(let data):
+            bytes = data
+        case .personal(let file, let item):
+            let content = try file.content(for: item)
+            switch content {
+            case .text(let string):
+                return try split(string)
+            case .pdf(let data):
+                bytes = data
+            }
+        }
+        guard let provider = CGDataProvider(data: bytes as CFData), let document = CGPDFDocument(provider),
+              !document.isEncrypted, (1...2000).contains(document.numberOfPages) else {
+            throw BluefinError.message("This PDF cannot be opened in Bluefin.")
+        }
+        pdf = document
+        let page = min(max(saved, 0), document.numberOfPages - 1) + 1
+        return try .pdf(render(page), number: page, count: document.numberOfPages)
+    }
+
+    private func text(_ bytes: Data) throws -> FirstPage {
+        guard let content = String(data: bytes, encoding: .utf8), content.count <= 2_000_000,
+              !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw BluefinError.message("This text needs the publisher's reader.")
+        }
+        return try split(content)
+    }
+
+    private func split(_ content: String) throws -> FirstPage {
+        try Task.checkCancellation()
+        let sections = NativeBookSection.split(content)
+        try Task.checkCancellation()
+        return .text(sections)
+    }
+
+    func render(_ number: Int) throws -> CGImage {
+        try Task.checkCancellation()
+        guard let pdf, (1...pdf.numberOfPages).contains(number), let page = pdf.page(at: number) else {
+            throw BluefinError.message("This page is unavailable.")
+        }
         let box = page.getBoxRect(.cropBox)
-        guard box.width.isFinite, box.height.isFinite, box.width > 0, box.height > 0 else { return }
-        let scale = min(1600 / box.width, 2200 / box.height)
-        let width = max(1, Int(box.width * scale)), height = max(1, Int(box.height * scale))
+        let rotated = page.rotationAngle % 180 != 0
+        let w = rotated ? box.height : box.width
+        let h = rotated ? box.width : box.height
+        let scale = min(1600 / w, 2200 / h)
+        guard w.isFinite, h.isFinite, w > 0, h > 0, scale.isFinite, scale > 0,
+              box.origin.x.isFinite, box.origin.y.isFinite else {
+            throw BluefinError.message("This page has an invalid size.")
+        }
+        let width = max(1, Int(w * scale)), height = max(1, Int(h * scale))
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
-            failure = "This PDF page could not be drawn."; return
+            throw BluefinError.message("This PDF page could not be drawn.")
         }
         context.setFillColor(CGColor(red: 204.0 / 255, green: 208.0 / 255, blue: 211.0 / 255, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         context.concatenate(page.getDrawingTransform(.cropBox, rect: CGRect(x: 0, y: 0, width: width, height: height), rotate: 0, preserveAspectRatio: true))
         context.drawPDFPage(page)
-        pageImage = context.makeImage(); pageNumber = number
+        try Task.checkCancellation()
+        guard let image = context.makeImage() else { throw BluefinError.message("This page could not be drawn.") }
+        return image
     }
-    func cancel() {
-        generation = UUID(); resource?.cancel(); resource = nil; loading = false
-        text = nil; pdf = nil; pageImage = nil; pageNumber = 0; pageCount = 0
+}
+
+struct NativeBookPage: View {
+    @ObservedObject var model: FreeBookReaderModel
+    let image: CGImage
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(decorative: image, scale: 1).resizable().scaledToFit()
+                .accessibilityLabel("Book page " + String(model.pageNumber))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let failure = model.failure { Text(failure).font(.footnote) }
+            HStack(spacing: 12) {
+                Button { model.showPage(model.pageNumber - 1) } label: {
+                    Label("Previous", systemImage: "chevron.left").frame(minWidth: 44, minHeight: 44)
+                }.disabled(model.loading || model.pageNumber <= 1)
+                Text("\(model.pageNumber) of \(model.pageCount)").monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+                Button { model.showPage(model.pageNumber + 1) } label: {
+                    Label("Next", systemImage: "chevron.right").frame(minWidth: 44, minHeight: 44)
+                }.disabled(model.loading || model.pageNumber >= model.pageCount)
+            }
+            .labelStyle(.iconOnly)
+            .padding(.horizontal, 8)
+            .modifier(BluefinGlassSurface())
+        }
     }
 }
 
@@ -153,17 +250,7 @@ struct FreeBookReader: View {
                     progressKey: NativeBookProgress.key(scope: item.sourceId, item: item.id, kind: "text"))
                     .accessibilityIdentifier("publicBookText")
             } else if let page = model.pageImage {
-                VStack(spacing: 16) {
-                    Image(decorative: page, scale: 1).resizable().scaledToFit()
-                        .accessibilityLabel("Book page " + String(model.pageNumber))
-                    HStack(spacing: 24) {
-                        Button { model.showPage(model.pageNumber - 1) } label: { Label("Previous", systemImage: "chevron.left") }
-                            .disabled(model.pageNumber <= 1)
-                        Text("\(model.pageNumber) of \(model.pageCount)").monospacedDigit()
-                        Button { model.showPage(model.pageNumber + 1) } label: { Label("Next", systemImage: "chevron.right") }
-                            .disabled(model.pageNumber >= model.pageCount)
-                    }
-                }.padding(20).accessibilityIdentifier("publicBookPDF")
+                NativeBookPage(model: model, image: page).accessibilityIdentifier("publicBookPDF")
             } else if model.loading {
                 ProgressView("Opening " + item.title)
             } else {

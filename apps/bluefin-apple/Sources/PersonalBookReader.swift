@@ -1,12 +1,14 @@
 import Foundation
 import SwiftUI
 
-struct PersonalBookFile: Decodable {
+struct PersonalBookFile: Decodable, Sendable {
     let itemId: String
     let mimeType: String
     let bytes: String
 
-    func content(for item: MediaItem) throws -> Data {
+    enum Contents: Equatable, Sendable { case pdf(Data), text(String) }
+
+    func content(for item: MediaItem) throws -> Contents {
         guard item.Type == "Book", !item.isContainer,
               MediaItem.matchesID(itemId, item.Id),
               ["text/plain", "application/pdf"].contains(mimeType),
@@ -19,14 +21,15 @@ struct PersonalBookFile: Decodable {
             guard data.starts(with: Data("%PDF-".utf8)) else {
                 throw BluefinError.message("The library returned an invalid PDF.")
             }
+            return .pdf(data)
         } else {
             guard let text = String(data: data, encoding: .utf8), text.count <= 2_000_000,
                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !data.starts(with: Data("%PDF-".utf8)) else {
                 throw BluefinError.message("The library returned an invalid text book.")
             }
+            return .text(text)
         }
-        return data
     }
 }
 
@@ -44,17 +47,7 @@ struct PersonalBookReader: View {
                 NativeBookText(sections: sections, title: item.title, creator: "", attribution: "",
                     progressKey: textKey).accessibilityIdentifier("personalBookText")
             } else if let page = model.pageImage {
-                VStack(spacing: 16) {
-                    Image(decorative: page, scale: 1).resizable().scaledToFit()
-                        .accessibilityLabel("Book page \(model.pageNumber)")
-                    HStack(spacing: 24) {
-                        Button { model.showPage(model.pageNumber - 1) } label: { Label("Previous", systemImage: "chevron.left") }
-                            .disabled(model.pageNumber <= 1)
-                        Text("\(model.pageNumber) of \(model.pageCount)").monospacedDigit()
-                        Button { model.showPage(model.pageNumber + 1) } label: { Label("Next", systemImage: "chevron.right") }
-                            .disabled(model.pageNumber >= model.pageCount)
-                    }
-                }.padding(20).accessibilityIdentifier("personalBookPDF")
+                NativeBookPage(model: model, image: page).accessibilityIdentifier("personalBookPDF")
             } else if model.loading {
                 ProgressView("Opening " + item.title)
             } else {
