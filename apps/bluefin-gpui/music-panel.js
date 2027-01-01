@@ -27,6 +27,9 @@ export function pickMusicPlaylist(parse) {
     #bf-music-picker label{font-size:14px;font-weight:650}
     #bf-music-picker :is(input,select,button){font:inherit;background:#ffffff10;color:inherit;box-sizing:border-box;padding:12px;border:1px solid #bdccff33;border-radius:14px;min-height:46px}
     #bf-music-picker :is(input,select){display:block;width:100%;margin:6px 0 14px}
+    #bf-music-picker textarea{width:100%;box-sizing:border-box;display:block;font:inherit}
+    #bf-music-picker details{margin:12px 0} #bf-music-picker summary{cursor:pointer}
+    #bf-music-picker input[type=checkbox]{width:21px;height:21px;min-height:0;display:inline-block;vertical-align:middle;margin:0 6px 0 0}
     #bf-music-picker footer{display:flex;flex-wrap:wrap;gap:10px}
     #bf-music-picker button{flex:auto;cursor:pointer;font-weight:650}
     #bf-music-picker button[type=submit]{background:#b0bafb;color:#10172c}
@@ -34,18 +37,37 @@ export function pickMusicPlaylist(parse) {
     #bf-music-picker :focus-visible{outline:3px solid #c4cdff;outline-offset:2px}
     #bf-music-picker [hidden]{display:none!important}
   </style><form>
-    <h2 id="bf-import-title">Import a playlist</h2>
-    <p>Choose a playlist export with song titles and artists. Supports Spotify JSON, Apple Music XML or text, CSV, TSV, XSPF, PLS and extended M3U. Links or IDs alone cannot be matched.</p>
-    <label>Playlist file<input type="file" accept=".csv,.tsv,.txt,.json,.xml,.xspf,.m3u,.m3u8,.pls" required></label>
+    <h2 id="bf-import-title">Import music</h2>
+    <details><summary>How to get your music list</summary>
+      <p>Spotify · In your account privacy settings, request Account data. Unzip it and choose only Playlist*.json and YourLibrary.json together.</p>
+      <p>Apple Music · On Mac choose File → Library → Export Library. Select the XML here. For other services use CSV, TSV, text, JSON, XSPF, PLS or extended M3U with titles and artists.</p>
+    </details>
+    <label>Playlist or library files<input type="file" accept=".csv,.tsv,.txt,.json,.xml,.xspf,.m3u,.m3u8,.pls" multiple></label>
+    <details><summary>Paste a list instead</summary>
+      <label>One artist - title per line, or a table with column headings<textarea rows="4" maxlength="1000000" spellcheck="false" autocomplete="off" autocorrect="off"></textarea></label>
+      <button type="button" data-read>Read list</button>
+    </details>
+    <label hidden><input type="checkbox" data-all> Save matches for every collection</label>
     <label hidden>Playlist<select></select></label>
     <label hidden>Save as<input type="text" maxlength="200" required></label>
     <p role="status">Your file stays on this device. Bluefin searches your connected library by song title. Review matches before saving.</p>
     <footer><button type="button">Cancel</button><button type="submit" disabled>Match songs</button></footer>
   </form>`
-  const [file,name]=box.querySelectorAll('input'), select=box.querySelector('select')
+  const file=box.querySelector('[type=file]'), name=box.querySelector('[type=text]'), select=box.querySelector('select')
+  const all=box.querySelector('[data-all]'), pasted=box.querySelector('textarea')
   const status=box.querySelector('[role=status]'), submit=box.querySelector('[type=submit]')
   let lists = [], generation = 0
   name.oninput = () => {
+    const batch=all.checked && lists.length>1
+    submit.textContent=batch ? 'Import all' : 'Match songs'
+    select.parentElement.hidden=batch || lists.length<=1
+    name.parentElement.hidden=batch || !lists.length
+    if (batch) {
+      submit.disabled=lists.some(l=>!l.count || l.count>3000 || !l.name.trim() || [...l.name].length>200 || new TextEncoder().encode(l.name).length>256)
+      status.textContent=submit.disabled ? 'Choose collections with valid names and 1–3,000 songs each.'
+        : lists.length+' collections · '+lists.reduce((n,l)=>n+l.count,0)+' songs · '+lists.reduce((n,l)=>n+l.skipped,0)+' entries skipped. Save matching songs in private playlists. Review missing songs afterward.'
+      return
+    }
     const list = lists[select.selectedIndex]
     const title = name.value.trim()
     submit.disabled = true
@@ -69,25 +91,43 @@ export function pickMusicPlaylist(parse) {
     name.parentElement.hidden = false
     name.oninput()
   }
-  file.onchange = async () => {
-    const epoch = ++generation, chosen = file.files[0]
+  all.onchange=name.oninput
+  async function read(files) {
+    const epoch = ++generation
     const current = () => epoch === generation && box.open
     lists = []
+    all.checked=false
     select.replaceChildren()
-    submit.disabled = select.parentElement.hidden = name.parentElement.hidden = true
-    status.textContent = chosen ? 'Reading playlist on this device…' : 'Choose a playlist file.'
-    if (!chosen) return
+    submit.disabled = all.parentElement.hidden = select.parentElement.hidden = name.parentElement.hidden = true
+    status.textContent = files.length ? 'Reading music lists on this device…' : 'Choose a playlist file.'
+    parse(new Uint8Array(),'__bluefin_reset__')
+    if (!files.length) return
     try {
-      const result = await readPlaylistFile(chosen, parse, current)
-      if (!current() || !result) return
-      lists = result
+      if(files.length>200 || files.reduce((n,f)=>n+f.size,0)>maxBytes)
+        throw Error('Choose up to 200 files and 8 MiB at a time.')
+      const staged=[]
+      for (const chosen of files) {
+        const result = await readPlaylistFile(chosen, parse, current)
+        if (!current() || !result) return
+        staged.push(...result)
+      }
+      lists=staged
       lists.forEach((list, i) => select.add(new Option(list.name + ' · ' + list.count, String(i))))
-      select.parentElement.hidden = lists.length === 1
+      all.parentElement.hidden=lists.length<2
       select.onchange()
     } catch (error) {
-      if (current()) status.textContent = error.message
+      if (current()) {
+        parse(new Uint8Array(),'__bluefin_reset__')
+        status.textContent = error.message
+      }
     }
   }
+  file.onchange = () => {
+    pasted.value=''
+    return read(Array.from(file.files))
+  }
+  pasted.oninput=()=>{file.value='';read([])}
+  box.querySelector('[data-read]').onclick=()=>read([new File([pasted.value], 'Pasted songs.txt')])
   for (const type of ['keydown','keyup','pointerdown','pointerup','click','wheel']) box.addEventListener(type,e=>e.stopPropagation())
   return new Promise(resolve => {
     let result = null
@@ -96,12 +136,14 @@ export function pickMusicPlaylist(parse) {
       box.remove()
       resolve(result)
     }
-    box.querySelector('[type=button]').onclick = () => box.close()
+    box.querySelector('footer button').onclick = () => box.close()
     box.querySelector('form').onsubmit = event => {
       event.preventDefault()
       name.oninput()
       if (submit.disabled || !box.open) return
-      result = JSON.stringify([select.selectedIndex, name.value.trim()])
+      result = JSON.stringify(all.checked && lists.length>1
+        ? {imports:lists.map((list,index)=>[index,list.name])}
+        : [select.selectedIndex, name.value.trim()])
       box.close()
     }
     document.body.append(box)
@@ -298,12 +340,12 @@ export function pickMusicServicePlaylist(provider, parse) {
   let token='', lists=[], generation=0, result=null, useFile=false, busy=false
   $('#bf-source-title').textContent=provider === 'spotify' ? 'Import from Spotify' : 'Apple Music import'
   $('[data-intro]').textContent=provider === 'spotify'
-    ? 'Read your own playlists or Liked Songs, then match them to your Bluefin library. Spotify is never modified. Song metadata is used to match tracks you already have. Unmatched tracks are skipped. Sign-in tokens stay in memory until this dialog closes.'
+    ? 'Read your own playlists or Liked Songs, then match them to your Bluefin library. Spotify is never modified. Song metadata is used to match tracks you already have. Review unmatched songs after import. Sign-in tokens stay in memory until this dialog closes.'
     : 'Direct Apple Music sign-in is unavailable in this browser. You can use Apple Music in the native app or your own Music Assistant connection. To import an exported playlist, use Music on a Mac or PC to export XML or text, then choose Use a file.'
   const configured=/^[A-Za-z0-9]{16,128}$/.test(client.value)
   if (configured) for (const el of setup.querySelectorAll('p,label:not(.batch)')) el.hidden=true
   if (provider === 'apple') { setup.hidden=true; submit.hidden=true }
-  status.textContent=provider === 'spotify' && configured ? '' : provider === 'spotify' ? 'A registered Spotify app is required. Bluefin has no shared Spotify credentials.' : 'Apple Music XML and text exports are supported.'
+  status.textContent=provider === 'spotify' && configured ? '' : provider === 'spotify' ? 'Use a file for Spotify Account data without an app ID. Direct sign-in requires a registered app.' : 'Apple Music XML and text exports are supported.'
   const validTitle=() => title.value.trim() && [...title.value.trim()].length <= 200 && new TextEncoder().encode(title.value.trim()).length <= 256
   title.oninput=() => { submit.disabled=busy || !lists[select.selectedIndex] || !validTitle() }
   select.onchange=() => {
@@ -378,7 +420,7 @@ export function pickMusicServicePlaylist(provider, parse) {
     box.onclose=() => {
       ++generation; controller.abort(); token=''; lists=[]; client.value=''; box.remove()
       if (useFile) {
-        resolve(pickMusicPlaylist((bytes,name)=>{ reset(); return parse(bytes,name) }))
+        resolve(pickMusicPlaylist(parse))
       } else resolve(result)
     }
     $('[data-cancel]').onclick=() => box.close()

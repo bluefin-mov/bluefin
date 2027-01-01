@@ -38,16 +38,18 @@ function picker(t, callback) {
   const select = {parentElement:{}, options:[], selectedIndex:-1,
     replaceChildren() { this.options=[]; this.selectedIndex=-1 },
     add(option) { this.options.push(option); if (this.selectedIndex<0) this.selectedIndex=0 }}
+  const all={parentElement:{}}, pasted={}, read={}
   const box = {
     setAttribute() {}, addEventListener() {}, querySelectorAll:() => [file,name],
-    querySelector:key => ({select,'[role=status]':status,'[type=submit]':submit,'[type=button]':cancel,form})[key],
+    querySelector:key => ({select,'[role=status]':status,'[type=submit]':submit,'footer button':cancel,form,
+      '[type=file]':file,'[type=text]':name,'[data-all]':all,'[data-read]':read,textarea:pasted})[key],
     showModal() { this.open=true }, close() { this.open=false; this.onclose() }, remove() {}
   }
   globalThis.document = {createElement:() => box, getElementById:() => box.open && box, body:{append() {}}}
   globalThis.Option = class { constructor(text) { this.text=text } }
   t.after(() => { delete globalThis.document; delete globalThis.Option })
   const result = pickMusicPlaylist(callback)
-  return {select, submit, name, status, result, cancel,
+  return {select, submit, name, status, result, cancel, all, read, pasted, file,
     choose(entry) { file.files=[entry]; return file.onchange() },
     confirm() { form.onsubmit({preventDefault(){}}) }}
 }
@@ -81,10 +83,36 @@ test('cancel and replacement fence delayed file reads and do not expose stale er
   const last = p.choose(new File(['X'], 'canceled.csv'))
   p.cancel.onclick()
   await last
-  assert.deepEqual(parsed, ['current'])
+  assert.deepEqual(parsed.filter(n=>n!=='__bluefin_reset__'), ['current'])
   assert.equal(await p.result, null)
 })
 
 test('the portable picker has no network, credentials or durable storage surface', () => {
   assert.doesNotMatch(source.toString().split('// Official, read-only Spotify API integration.')[0], /\b(fetch|XMLHttpRequest|sendBeacon|localStorage|sessionStorage|indexedDB|credentials)\b/)
+})
+
+test('choosing multiple exports is atomic and returns the selected collection indices', async t=>{
+  const p=picker(t,(_,name)=>JSON.stringify(name==='bad'?{error:'bad data'}:{lists:[{name,count:2,skipped:0}]}))
+  p.file.files=['one','bad'].map(n=>new File(['x'],n+'.json'))
+  await p.file.onchange()
+  assert.equal(p.submit.disabled,true)
+  assert.equal(p.select.options.length,0)
+  p.file.files=['one','two'].map(n=>new File(['x'],n+'.json'))
+  await p.file.onchange()
+  p.all.checked=true
+  p.all.onchange()
+  assert.equal(p.submit.textContent,'Import all')
+  p.confirm()
+  assert.deepEqual(JSON.parse(await p.result),{imports:[[0,'one'],[1,'two']]})
+})
+
+test('pasted lists use the same parser and cannot submit stale text',async t=>{
+  const p=picker(t,(bytes,name)=>JSON.stringify({lists:[{name,count:1,skipped:0}]}))
+  p.pasted.value='Artist - Title'
+  await p.read.onclick()
+  assert.equal(p.submit.disabled,false)
+  p.pasted.oninput()
+  assert.equal(p.submit.disabled,true)
+  p.cancel.onclick()
+  assert.equal(await p.result,null)
 })

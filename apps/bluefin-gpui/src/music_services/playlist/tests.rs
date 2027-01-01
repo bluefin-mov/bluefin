@@ -82,3 +82,39 @@ fn invalid_encoding_dtd_and_oversized_exports_fail() {
         assert!(read(&bytes, "").is_err());
     }
 }
+
+#[test]
+fn spotify_saved_songs_use_titles_and_artists_only() {
+    let text=br#"{"tracks":[{"artist":"One","track":"Blue","album":"Sky","uri":"spotify:track:private"}],"episodes":[{"name":"Podcast"}],"albums":[{"artist":"Two","album":"Amber"}]}"#;
+    let lists = read(text, "YourLibrary").unwrap();
+    assert_eq!(lists[0].name, "Spotify saved songs");
+    assert_eq!(lists[0].tracks.len(), 1);
+    assert_eq!(lists[0].tracks[0].title, "Blue");
+    assert!(!encode(&lists[0]).unwrap().contains("private"));
+}
+#[test]
+fn full_apple_library_includes_favorites_and_unlisted_tracks_without_non_music() {
+    let xml=br#"<plist><dict><key>Tracks</key><dict>
+    <key>8</key><dict><key>Name</key><string>Unlisted</string><key>Artist</key><string>Artist</string><key>Loved</key><true/></dict>
+    <key>3</key><dict><key>Name</key><string>Film</string><key>Artist</key><string>Director</string><key>Movie</key><true/></dict>
+    <key>4</key><dict><key>Name</key><string>Ordered</string><key>Artist</key><string>Artist</string><key>Favorite</key><false/></dict>
+    </dict><key>Playlists</key><array><dict><key>Master</key><true/></dict>
+    <dict><key>Name</key><string>Morning</string><key>Playlist Items</key><array><dict><key>Track ID</key><integer>4</integer></dict></array></dict>
+    </array></dict></plist>"#;
+    let lists = read(xml, "Library").unwrap();
+    assert_eq!(lists.len(), 3);
+    assert_eq!(lists[0].name, "Morning");
+    assert_eq!(
+        lists[1]
+            .tracks
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Unlisted", "Ordered"]
+    );
+    assert_eq!(lists[2].tracks.len(), 1);
+    assert_eq!(lists[2].tracks[0].title, "Unlisted");
+    for list in lists {
+        assert!(!encode(&list).unwrap().contains("Director"));
+    }
+}

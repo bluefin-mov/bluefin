@@ -49,12 +49,7 @@ async fn web_playlist(source: Source) -> Result<Option<Selection>, String> {
                 staged.set(0);
                 return serde_json::json!({"offset":0,"lists":[]}).to_string();
             }
-            // File choices replace a preview. A connected service appends bounded
-            // pages and returns an explicit index for each playlist.
-            if matches!(source, Source::File) {
-                pending.clear();
-                staged.set(0);
-            }
+            // A new selection explicitly resets the batch before appending files.
             let offset = pending.len();
             match playlist::read(&bytes, &name) {
                 Ok(lists) => {
@@ -176,6 +171,35 @@ fn export_file(file: std::path::PathBuf) -> Result<Vec<(String, String)>, String
     Ok(choices)
 }
 
+#[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+fn export_files(paths: Vec<std::path::PathBuf>) -> Result<Vec<(String, String)>, String> {
+    let mut choices = Vec::new();
+    let mut remaining = bluefin_contract::music_services::MAX_EXPORT_BYTES;
+    let mut input_remaining = remaining as u64;
+    if paths.len() > 200 {
+        return Err("Choose up to 200 files.".into());
+    }
+    for path in paths {
+        let size = path
+            .symlink_metadata()
+            .map_err(|_| "Could not read playlist.")?
+            .len();
+        input_remaining = input_remaining
+            .checked_sub(size)
+            .ok_or("Choose up to 8 MiB of files.")?;
+        for (name, list) in export_file(path)? {
+            remaining = remaining
+                .checked_sub(list.len())
+                .ok_or("Choose up to 8 MiB of song metadata.")?;
+            if choices.len() >= 200 {
+                return Err("Choose up to 200 playlists.".into());
+            }
+            choices.push((name, list));
+        }
+    }
+    Ok(choices)
+}
+
 impl Bluefin {
     pub(super) fn open_music_services(&mut self, _source: Source, cx: &mut Context<Self>) {
         if attached::available() {
@@ -206,8 +230,8 @@ impl Bluefin {
             let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
                 files: true,
                 directories: false,
-                multiple: false,
-                prompt: Some("Import a playlist export".into()),
+                multiple: true,
+                prompt: Some("Import playlists and saved songs".into()),
             });
             cx.spawn(async move |this, cx| {
                 #[cfg(target_family = "wasm")]
@@ -221,11 +245,11 @@ impl Bluefin {
                     let Ok(Ok(Some(paths))) = dialog.await else {
                         return;
                     };
-                    let Some(file) = paths.into_iter().next() else {
+                    if paths.is_empty() {
                         return;
-                    };
+                    }
                     cx.background_executor()
-                        .spawn(async move { export_file(file) })
+                        .spawn(async move { export_files(paths) })
                         .await
                 };
                 let _ = this.update(cx, |app, cx| {

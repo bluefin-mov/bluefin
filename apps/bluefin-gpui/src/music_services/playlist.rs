@@ -41,7 +41,12 @@ pub(super) fn read(bytes: &[u8], fallback: &str) -> Result<Vec<ImportResult>, &'
         return Err(TOO_MANY);
     }
     if !text.trim_start().starts_with('<') {
-        return read_playlist_export(text, fallback);
+        let label = if fallback.eq_ignore_ascii_case("YourLibrary") {
+            "Spotify saved songs"
+        } else {
+            fallback
+        };
+        return read_playlist_export(text, label);
     }
     xml(text.trim_start(), fallback)
 }
@@ -178,22 +183,61 @@ fn apple(root: Node<'_, '_>, fallback: &str) -> Result<Vec<ImportResult>, &'stat
         return Err(TOO_MANY);
     }
     let mut tracks = HashMap::new();
-    for (id, node) in library {
+    // A library export can contain songs that do not belong to any playlist.
+    // Use the original XML order, independent of the dictionary's hash seed.
+    let mut entries: Vec<_> = library.into_iter().collect();
+    entries.sort_unstable_by_key(|(_, node)| node.range().start);
+    let mut saved = Vec::new();
+    let mut favorites = Vec::new();
+    for (id, node) in entries {
         let row = dict(node)?;
         let get = |key: &str| row.get(key)?.text();
+        let enabled = |key: &str| row.get(key).is_some_and(|v| v.has_tag_name("true"));
+        if [
+            "Podcast",
+            "Movie",
+            "TV Show",
+            "Music Video",
+            "Audiobook",
+            "Has Video",
+        ]
+        .into_iter()
+        .any(enabled)
+        {
+            continue;
+        }
         let track = get("Name").zip(get("Artist")).and_then(|(title, artist)| {
             song(title, artist, get("Album"), get("Total Time"), get("ISRC"))
         });
+        if track.is_some() {
+            saved.push(id);
+            if enabled("Loved") || enabled("Favorite") || enabled("Favorited") {
+                favorites.push(id);
+            }
+        }
         tracks.insert(id, track);
     }
-    let playlists = fields.get("Playlists").ok_or(INVALID_XML)?;
+    let playlists = fields.get("Playlists");
+    if playlists.is_some_and(|v| !v.has_tag_name("array")) {
+        return Err(INVALID_XML);
+    }
+    let mut master = false;
     let mut lists = Vec::new();
     let mut total = 0;
-    for (index, node) in playlists.children().filter(Node::is_element).enumerate() {
+    for (index, node) in playlists
+        .into_iter()
+        .flat_map(|node| node.children())
+        .filter(Node::is_element)
+        .enumerate()
+    {
         if index >= MAX_EXPORT_LISTS {
             return Err(TOO_MANY);
         }
         let list = dict(node)?;
+        if list.get("Master").is_some_and(|v| v.has_tag_name("true")) {
+            master = true;
+            continue;
+        }
         let Some(items) = list.get("Playlist Items") else {
             continue;
         };
@@ -214,6 +258,26 @@ fn apple(root: Node<'_, '_>, fallback: &str) -> Result<Vec<ImportResult>, &'stat
             );
         }
         lists.push(export_playlist(title, rows)?);
+    }
+    // Do not turn a single exported playlist into an extra library.
+    if master || lists.is_empty() || fields.contains_key("Library Persistent ID") && lists.len() > 1
+    {
+        for (name, keys) in [
+            ("Apple Music library", saved),
+            ("Apple Music favorites", favorites),
+        ] {
+            if keys.is_empty() {
+                continue;
+            }
+            if lists.len() >= MAX_EXPORT_LISTS || total + keys.len() > MAX_EXPORT_ROWS {
+                return Err(TOO_MANY);
+            }
+            total += keys.len();
+            lists.push(export_playlist(
+                name,
+                keys.into_iter().map(|id| tracks[id].clone()),
+            )?);
+        }
     }
     Ok(lists)
 }

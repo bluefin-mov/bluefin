@@ -256,6 +256,56 @@ fn match_candidates(
     }
     Ok(library_match(track, rows))
 }
+#[derive(Debug)]
+pub(super) struct Unresolved {
+    pub(super) title: String,
+    pub(super) artist: String,
+    pub(super) album: Option<String>,
+    pub(super) ambiguous: bool,
+}
+
+// Only keep decisions for this import, never whole library search responses.
+// Position within a playlist is not part of recording identity.
+#[derive(Default)]
+struct Lookup {
+    decisions: std::collections::HashMap<[u8; 32], LibraryMatch>,
+    review: Vec<Unresolved>,
+}
+impl Lookup {
+    fn key(track: &bluefin_contract::music_services::Track) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(&(
+            &track.title,
+            &track.artists,
+            &track.album,
+            &track.version,
+            &track.isrc,
+            track.duration_ms,
+            track.explicit,
+            track.playable,
+        ))
+        .expect("serializable track fields");
+        Sha256::digest(bytes).into()
+    }
+    fn remember(
+        &mut self,
+        key: [u8; 32],
+        track: &bluefin_contract::music_services::Track,
+        decision: LibraryMatch,
+    ) {
+        if self.decisions.insert(key, decision).is_none()
+            && !matches!(decision, LibraryMatch::Matched(_))
+        {
+            self.review.push(Unresolved {
+                title: track.title.clone(),
+                artist: track.artists.join(", "),
+                album: track.album.clone(),
+                ambiguous: decision == LibraryMatch::Ambiguous,
+            });
+        }
+    }
+}
+
 struct Preview {
     name: String,
     ids: Vec<Uuid>,
@@ -265,6 +315,7 @@ struct Preview {
 async fn match_playlist(
     session: bluefin_universal::protocol::Session,
     raw: String,
+    lookup: &mut Lookup,
 ) -> Result<Preview, String> {
     use bluefin_universal::protocol::request as api;
     use futures_util::{StreamExt, TryStreamExt, stream};
@@ -281,15 +332,20 @@ async fn match_playlist(
     let mut ambiguous = 0;
     // Search each title once. Repeated tracks and songs shared between editions
     // still retain their original positions and receive independent matching.
-    let mut titles = std::collections::BTreeMap::new();
-    for track in &input.tracks {
-        titles
-            .entry(normalized(&track.title))
-            .or_insert_with(|| track.title.clone());
+    let keys: Vec<_> = input.tracks.iter().map(Lookup::key).collect();
+    let mut titles = std::collections::BTreeMap::<String, Vec<usize>>::new();
+    for (index, (track, key)) in input.tracks.iter().zip(&keys).enumerate() {
+        if !lookup.decisions.contains_key(key) {
+            titles
+                .entry(normalized(&track.title))
+                .or_default()
+                .push(index);
+        }
     }
-    let pages: std::collections::HashMap<_, _> = stream::iter(titles)
-        .map(|(key, title)| {
+    let mut pages = stream::iter(titles.into_values())
+        .map(|indices| {
             let session = &session;
+            let title = input.tracks[indices[0]].title.clone();
             async move {
                 let query = vec![
                     ("UserId", session.user.to_string()),
@@ -300,18 +356,19 @@ async fn match_playlist(
                     ("Limit", "60".into()),
                 ];
                 let page = api(&session.base, &session.token, "GET", "Items", &query, None).await?;
-                Ok::<_, String>((key, page))
+                Ok::<_, String>((indices, page))
             }
         })
-        .buffered(4)
-        .try_collect()
-        .await?;
-    let matches = input
-        .tracks
-        .iter()
-        .map(|track| match_candidates(track, &pages[&normalized(&track.title)]));
-    for result in matches {
-        match result? {
+        .buffered(4);
+    while let Some((indices, page)) = pages.try_next().await? {
+        for index in indices {
+            let track = &input.tracks[index];
+            let decision = match_candidates(track, &page)?;
+            lookup.remember(keys[index], track, decision);
+        }
+    }
+    for key in keys {
+        match lookup.decisions[&key] {
             LibraryMatch::Matched(id) => ids.push(id),
             LibraryMatch::Missing => missing += 1,
             LibraryMatch::Ambiguous => ambiguous += 1,
@@ -454,8 +511,10 @@ async fn commit_playlist(
 pub(super) struct ImportState {
     #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
     choices: Vec<(String, String)>,
-    matching: Option<instance::Job<Preview>>,
-    saving: Option<instance::Job<String>>,
+    matching: Option<instance::Job<(Preview, Vec<Unresolved>)>>,
+    saving: Option<instance::Job<(String, Vec<Unresolved>)>>,
+    pub(super) review: Vec<Unresolved>,
+    pub(super) review_offset: usize,
     preview: Option<Preview>,
     pub(super) notice: String,
     session: Option<bluefin_universal::protocol::Session>,
@@ -483,7 +542,7 @@ impl ImportState {
     }
 }
 impl Bluefin {
-    #[cfg(target_family = "wasm")]
+    #[cfg(not(target_os = "tvos"))]
     pub(super) fn import_music_batch(&mut self, lists: Vec<String>, cx: &mut Context<Self>) {
         if self.music_import.busy() {
             return;
@@ -509,6 +568,8 @@ impl Bluefin {
             return;
         };
         self.music_import.preview = None;
+        self.music_import.review.clear();
+        self.music_import.review_offset = 0;
         self.music_import.session = Some(session.clone());
         self.music_import.notice = format!("Importing {} playlists…", lists.len());
         // The Job cancels on an account/library change. Every request uses the
@@ -516,8 +577,9 @@ impl Bluefin {
         let mut job = instance::run(async move {
             let (mut saved, mut unavailable, mut failed) = (0usize, 0usize, 0usize);
             let mut seen = std::collections::HashSet::new();
+            let mut lookup = Lookup::default();
             for raw in lists {
-                match match_playlist(session.clone(), raw).await {
+                match match_playlist(session.clone(), raw, &mut lookup).await {
                     Ok(preview) => {
                         unavailable += preview.missing + preview.ambiguous;
                         if preview.ids.is_empty() {
@@ -535,9 +597,12 @@ impl Bluefin {
                     Err(_) => failed += 1,
                 }
             }
-            Ok(format!(
-                "{} playlists available · {} unavailable songs · {} playlists need attention. Existing playlists preserved.",
-                saved, unavailable, failed
+            Ok((
+                format!(
+                    "{} playlists available · {} unavailable songs · {} playlists need attention. Existing playlists preserved.",
+                    saved, unavailable, failed
+                ),
+                lookup.review,
             ))
         });
         job.notify_on_completion(cx);
@@ -567,9 +632,15 @@ impl Bluefin {
             return;
         };
         self.music_import.preview = None;
+        self.music_import.review.clear();
+        self.music_import.review_offset = 0;
         self.music_import.session = Some(session.clone());
         self.music_import.notice = "Matching songs in your library…".into();
-        let mut job = instance::run(match_playlist(session, raw));
+        let mut job = instance::run(async move {
+            let mut lookup = Lookup::default();
+            let preview = match_playlist(session, raw, &mut lookup).await?;
+            Ok((preview, lookup.review))
+        });
         job.notify_on_completion(cx);
         self.music_import.matching = Some(job);
         self.changed(cx);
@@ -585,7 +656,10 @@ impl Bluefin {
         if preview.ids.is_empty() {
             return;
         }
-        let mut job = instance::run(commit_playlist(session, preview));
+        let mut job =
+            instance::run(
+                async move { Ok((commit_playlist(session, preview).await?, Vec::new())) },
+            );
         job.notify_on_completion(cx);
         self.music_import.saving = Some(job);
         self.music_import.notice = "Creating private playlist…".into();
@@ -611,7 +685,8 @@ impl Bluefin {
         {
             self.music_import.matching = None;
             match result {
-                Ok(p) => {
+                Ok((p, review)) => {
+                    self.music_import.review = review;
                     self.music_import.notice = format!(
                         "{} · {} matched · {} unavailable · {} ambiguous. Save matched songs in playlist order.",
                         p.name,
@@ -631,7 +706,18 @@ impl Bluefin {
             .and_then(instance::Job::poll)
         {
             self.music_import.saving = None;
-            if result.is_ok() && self.shelf == Shelf::Music && self.parent.is_none() {
+            let result = result.map(|(message, review)| {
+                if !review.is_empty() {
+                    self.music_import.review = review;
+                }
+                message
+            });
+            if result.is_ok()
+                && self.music_import.review.is_empty()
+                && self.shelf == Shelf::Music
+                && self.parent.is_none()
+                && self.music_page == Page::Transfer
+            {
                 self.music_page = Page::Collection;
                 self.music_lane = Lane::Playlists;
                 self.all_titles = true;
@@ -651,6 +737,26 @@ impl Bluefin {
 }
 #[cfg(test)]
 mod import_tests {
+    #[test]
+    fn one_decision_per_recording_retains_missing_editions() {
+        let mut track: bluefin_contract::music_services::Track = serde_json::from_value(
+            serde_json::json!({"id":"one","title":"Fixture","artists":["Performer"]}),
+        )
+        .unwrap();
+        let mut lookup = super::Lookup::default();
+        let key = super::Lookup::key(&track);
+        lookup.remember(key, &track, super::LibraryMatch::Missing);
+        track.id = "two".into();
+        assert_eq!(key, super::Lookup::key(&track));
+        lookup.remember(key, &track, super::LibraryMatch::Missing);
+        track.album = Some("Concert".into());
+        let other = super::Lookup::key(&track);
+        assert_ne!(key, other);
+        lookup.remember(other, &track, super::LibraryMatch::Ambiguous);
+        assert_eq!(lookup.review.len(), 2);
+        assert!(lookup.review[1].ambiguous);
+    }
+
     use super::*;
     use bluefin_contract::music_services::Track as ImportTrack;
     #[test]

@@ -993,7 +993,34 @@ BLUEFIN_TEST_AUTOMATIC_STORAGE=1 node tests/static-mesh-handoff.mjs /tmp/bluefin
 
 ## Personal music imports
 
-The browser importer reads Spotify's official Web API with Authorization Code
+Open **Music → + → Import music lists** with a connected library. This route
+does not use a streaming service login, application ID or developer key.
+
+- For [Spotify account data](https://support.spotify.com/us/article/understanding-your-data/),
+  unzip the export and select the playlist JSON files and YourLibrary.json
+  together. Leave account details, activity and payment files out.
+- For [Apple Music on Mac](https://support.apple.com/guide/music/mus27cd5060f/mac),
+  use File → Library → Export Library. A library XML file can include saved
+  songs that are absent from playlists and tracks marked as loved or favorite.
+- For other services, choose CSV or TSV with title and artist columns, or
+  paste a table with headers or one artist - title pair per line. A share
+  URL or an opaque ID cannot supply the track list.
+
+Choose one collection for review or **Save matches for every collection**.
+The importer accepts up to 200 lists, 8 MiB per batch and 3,000 tracks
+per list. Choose smaller exports if the source exceeds those limits.
+For a connected Music Assistant profile, the playlists and favorites option
+and the saved songs option can also be selected independently. Saved songs
+and favorites become private playlists, without changing account ratings.
+
+Bluefin searches the connected library by title, checks recording evidence,
+and preserves intentional repeats. The review list holds unresolved recordings
+in memory for this import. Select **Search** to check a title and artist in
+Music search. Request actions depend on the matched result and permissions.
+No request is submitted automatically. Switching accounts or clearing the
+list discards the review data. There is no continuous background sync.
+
+The separate online importer reads Spotify's official Web API with Authorization Code
 and PKCE. It requests only `playlist-read-private` and `user-library-read`.
 The selection contains the signed-in user's own playlists and Liked Songs;
 followed and editorial playlists are excluded. Collections exceeding 3,000

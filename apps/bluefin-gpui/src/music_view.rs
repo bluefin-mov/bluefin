@@ -240,8 +240,12 @@ impl Bluefin {
                     link(
                         "music-file",
                         glyph("M5 2h9l5 5v15H5ZM14 2v6h5M9 13h6M9 17h6", false),
-                        "Playlist file",
-                        "Choose a saved playlist or library export",
+                        "Import music lists",
+                        if cfg!(target_family = "wasm") {
+                            "Choose files or paste songs · no service sign-in"
+                        } else {
+                            "Choose saved playlists or library exports"
+                        },
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_music_services(music_services::Source::File, cx)
@@ -344,12 +348,118 @@ impl Bluefin {
                         })),
                 );
             }
+            panel = panel.child(
+                self.button("music-import-all", "Import all matches", ink)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.poll_music_import();
+                        let choices = std::mem::take(&mut this.music_import.choices);
+                        if !choices.is_empty() {
+                            this.import_music_batch(
+                                choices.into_iter().map(|(_, list)| list).collect(),
+                                cx,
+                            );
+                        }
+                    })),
+            );
             panel = panel.child(choices).child(
                 self.button("music-dismiss-choices", "Cancel import", ink)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.music_import = Default::default();
                         this.changed(cx);
                     })),
+            );
+        }
+        if self.music_page == Page::Transfer && !self.music_import.review.is_empty() {
+            const STEP: usize = 5;
+            let offset = self.music_import.review_offset;
+            let total = self.music_import.review.len();
+            panel=panel.child(div().text_lg().mt_2().child(format!("Review songs · {}–{} of {}",offset+1,(offset+STEP).min(total),total)))
+                .child(div().text_sm().child("Search to check other sources and request a match where available. This list stays in this session."));
+            for (index, item) in self
+                .music_import
+                .review
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(STEP)
+            {
+                let title = format!("{} · {}", item.title, item.artist);
+                let state = if item.ambiguous {
+                    "Multiple matches"
+                } else {
+                    "Not found"
+                };
+                let subtitle = item
+                    .album
+                    .as_ref()
+                    .map_or_else(|| state.to_owned(), |a| format!("{state} · {a}"));
+                panel = panel.child(
+                    div()
+                        .id(("music-review", index))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .py_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().truncate().child(title))
+                                .child(div().text_sm().truncate().child(subtitle)),
+                        )
+                        .child(
+                            self.button("music-find", "Search", ink)
+                                .id(("music-find", index))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.poll_music_import();
+                                    let Some(item) = this.music_import.review.get(index) else {
+                                        return;
+                                    };
+                                    let query = format!("{} {}", item.title, item.artist);
+                                    this.browse(Shelf::Search);
+                                    this.searching = false;
+                                    this.finder.scope = search::Scope::Media(Shelf::Music);
+                                    this.query = query;
+                                    let end = this.query.encode_utf16().count();
+                                    this.text_selection = end..end;
+                                    this.changed(cx);
+                                })),
+                        ),
+                );
+            }
+            let mut nav = div().flex().gap_2();
+            if offset > 0 {
+                nav = nav.child(
+                    self.button("review-prev", "Previous", ink)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.music_import.review_offset =
+                                this.music_import.review_offset.saturating_sub(STEP);
+                            this.changed(cx);
+                        })),
+                );
+            }
+            if offset + STEP < total {
+                nav = nav.child(
+                    self.button("review-next", "Next", ink)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.music_import.review_offset + STEP
+                                < this.music_import.review.len()
+                            {
+                                this.music_import.review_offset += STEP;
+                            }
+                            this.changed(cx);
+                        })),
+                );
+            }
+            panel = panel.child(
+                nav.child(
+                    self.button("review-clear", "Clear list", ink)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.music_import.review.clear();
+                            this.music_import.review_offset = 0;
+                            this.changed(cx);
+                        })),
+                ),
             );
         }
         panel
@@ -532,11 +642,13 @@ impl Bluefin {
                 if let Some(image) = self.artwork(item) {
                     cover = cover.child(cinema::fitted(image, side, side, 11.));
                 } else {
-                    cover = cover.when_some(self.previews.visible(item, cx), |d, v| d.child(v)).child(
-                        icon(Lane::Songs)
-                            .size(px(side * 0.36))
-                            .text_color(rgb(PERIWINKLE)),
-                    );
+                    cover = cover
+                        .when_some(self.previews.visible(item, cx), |d, v| d.child(v))
+                        .child(
+                            icon(Lane::Songs)
+                                .size(px(side * 0.36))
+                                .text_color(rgb(PERIWINKLE)),
+                        );
                 }
                 let labels = div()
                     .flex()
@@ -698,19 +810,21 @@ impl Bluefin {
                 cover = if let Some(art) = self.artwork(item) {
                     cover.child(cinema::fitted(art, side, side, radius))
                 } else {
-                    cover.when_some(self.previews.visible(item, cx), |d, v| d.child(v)).child(
-                        icon(if circle {
-                            Lane::Artists
-                        } else if item.category == "Playlist" {
-                            Lane::Playlists
-                        } else if item.category == "MusicAlbum" {
-                            Lane::Albums
-                        } else {
-                            Lane::Songs
-                        })
-                        .size(px(side * 0.38))
-                        .text_color(rgb(PERIWINKLE)),
-                    )
+                    cover
+                        .when_some(self.previews.visible(item, cx), |d, v| d.child(v))
+                        .child(
+                            icon(if circle {
+                                Lane::Artists
+                            } else if item.category == "Playlist" {
+                                Lane::Playlists
+                            } else if item.category == "MusicAlbum" {
+                                Lane::Albums
+                            } else {
+                                Lane::Songs
+                            })
+                            .size(px(side * 0.38))
+                            .text_color(rgb(PERIWINKLE)),
+                        )
                 };
                 let secondary = item.plan["artist"]
                     .as_str()

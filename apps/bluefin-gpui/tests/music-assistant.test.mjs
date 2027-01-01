@@ -599,7 +599,7 @@ test('automatic import verifies ordered snapshots and skips empty collections',a
   assert.equal(imported.name,playlist.name)
   assert.equal(imported.tracks.length,2)
   client.importRows=async()=>[]
-  await assert.rejects(importCollections(client),/No nonempty/)
+  await assert.rejects(importCollections(client),/No songs were found/)
   client.importRows=async()=>{client.libraryRevision++;return [track]}
   await assert.rejects(importCollections(client),/changed during/)
 })
@@ -610,4 +610,30 @@ test('automatic import rejects changed playlist order before returning any batch
     browse:async(kind,offset)=>offset?[]:[playlist],
     importRows:async()=>++reads===1?[track,second]:[second,track]}
   await assert.rejects(importCollections(client),/changed during/)
+})
+
+test('saved songs are a separate opt-in and never require queue or player access',async()=>{
+  const client={libraryRevision:0,verify:async()=>{},has:key=>key==='track',
+    importRows:async p=>{assert.equal(p.kind,'saved');return [track]}}
+  await assert.rejects(importCollections(client),/No songs/)
+  const opts={saved:true,playlists:false}
+  const result=JSON.parse(await importCollections(client,opts))
+  assert.deepEqual(result.imports,[playlistText('Saved songs',[track])])
+  client.has=()=>false
+  await assert.rejects(importCollections(client,opts),/denied/)
+})
+
+for (const server of [info,modern]) test('saved song metadata uses profile-bound pages on schema '+server.schema_version,async t=>{
+  const rows=[track,{...track,item_id:'99',uri:'library://track/99'}]
+  const {client}=socketFixture(t,{info:server, respond({command,args},socket,reply){
+    if(command!=='music/tracks/library_items')return
+    assert.deepEqual(Object.keys(args).sort(),['limit','offset'])
+    reply(rows.slice(args.offset,args.offset+1))
+    return true
+  }})
+  await client.connect()
+  assert.deepEqual(await client.importRows({kind:'saved'}),rows)
+  rows[1]=track
+  await assert.rejects(client.importRows({kind:'saved'}),/changed/)
+  client.close()
 })
