@@ -272,6 +272,7 @@ import Network
     private var statusObserver: NSKeyValueObservation?
     private var rateObserver: NSKeyValueObservation?
     private var controlObserver: NSKeyValueObservation?
+    private var resumeBufferObserver: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
     private var audioObservers: [NSObjectProtocol] = []
     private var artworkTask: Task<Void, Never>?
@@ -412,6 +413,8 @@ import Network
                 self.isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
                 if self.item.Type != "Audio" {
                     self.isPlaying = player.timeControlStatus == .playing
+                    if player.timeControlStatus == .paused { self.resumeBufferObserver = nil }
+                    if self.isBuffering { self.startBufferedResumeIfWaiting() }
                     self.reportVideoStartIfPlaying()
                 }
                 self.observeWatchedPlayback()
@@ -973,11 +976,27 @@ import Network
         reportVideoStartIfPlaying()
     }
 
+    // A saved seek can finish before AVPlayer publishes its loaded range.
+    // Recheck the same one-second lead as resume() as soon as it arrives.
+    // The stall monitor is deliberately slower and expects a larger buffer.
+    private func startBufferedResumeIfWaiting() {
+        guard resumeBufferObserver != nil, !started, !stopped, !recoveringVideo, failure == nil,
+              initialSeekDone, videoPresentationReady, roomControlID == nil, seekTarget == nil,
+              let native = currentNativeItem, native === player.currentItem, native.status == .readyToPlay,
+              VideoNetworkPolicy.canAccelerateResume(status: player.timeControlStatus,
+                  reason: player.reasonForWaitingToPlay, rate: player.rate),
+              VideoNetworkPolicy.hasStartupBuffer(at: player.currentTime(), in: native.loadedTimeRanges)
+        else { return }
+        resumeBufferObserver = nil
+        player.playImmediately(atRate: player.rate)
+    }
+
     private func reportVideoStartIfPlaying() {
         // A positive requested rate can still mean AVPlayer is waiting for data.
         guard !started, !stopped, initialSeekDone, videoPresentationReady,
               player.timeControlStatus == .playing, let native = currentNativeItem,
               native === player.currentItem, native.status == .readyToPlay else { return }
+        resumeBufferObserver = nil
         started = true
         if expandVideoBufferOnStart {
             native.preferredForwardBufferDuration = VideoNetworkPolicy.forwardSeconds(
@@ -988,6 +1007,7 @@ import Network
     }
 
     func pause() {
+        resumeBufferObserver = nil
         videoAutoplayPending = false
         resumeAfterInterruption = false
         if roomControlID != nil { roomCommand?(.pause); return }
@@ -1019,14 +1039,19 @@ import Network
             videoAutoplayPending = false
             if !started, item.Type != "Audio", item.Type != "TvChannel",
                let native = currentNativeItem, native.status == .readyToPlay,
-               native.loadedTimeRanges.contains(where: {
-                   let now = player.currentTime()
-                   return $0.timeRangeValue.containsTime(now) && ($0.timeRangeValue.end - now).seconds >= 1
-               }) {
+               VideoNetworkPolicy.hasStartupBuffer(at: player.currentTime(), in: native.loadedTimeRanges) {
+                resumeBufferObserver = nil
                 player.playImmediately(atRate: presentationRate)
             } else {
                 player.play()
                 player.rate = presentationRate
+                if !started, initialTicks > 0, expandVideoBufferOnStart, playMethod == "DirectPlay",
+                   remux == nil, resumeBufferObserver == nil, let native = currentNativeItem {
+                    // .initial covers a range published between the check above and registration.
+                    resumeBufferObserver = native.observe(\.loadedTimeRanges, options: [.initial, .new]) { [weak self] _, _ in
+                        Task { @MainActor [weak self] in self?.startBufferedResumeIfWaiting() }
+                    }
+                }
             }
         }
     }
@@ -1038,6 +1063,7 @@ import Network
             target = min(target, sharedSongDuration)
         }
         watchedPlayback.reset()
+        resumeBufferObserver = nil
         if roomControlID != nil {
             guard seconds < Double(Int64.max) / 10_000_000 else { return }
             roomCommand?(.seek(UInt64(seconds * 10_000_000))); return
@@ -1140,6 +1166,7 @@ import Network
         statusObserver?.invalidate()
         rateObserver?.invalidate()
         controlObserver?.invalidate()
+        resumeBufferObserver = nil
         artworkTask?.cancel()
         segmentRequest?.cancel()
         episodeRequest?.cancel()

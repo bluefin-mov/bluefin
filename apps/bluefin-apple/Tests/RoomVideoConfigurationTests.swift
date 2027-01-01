@@ -65,6 +65,32 @@ final class RoomVideoConfigurationTests: XCTestCase {
         }
     }
 
+    func testResumeNeedsOneContinuousSecondAtTheSavedPlayhead() {
+        func range(_ start: Int64, _ duration: Int64) -> NSValue {
+            NSValue(timeRange: CMTimeRange(start: CMTime(value: start, timescale: 1000),
+                                           duration: CMTime(value: duration, timescale: 1000)))
+        }
+        let saved = CMTime(value: 51_250_000, timescale: 10_000_000)
+        let opening = range(0, 3000)
+        XCTAssertFalse(VideoNetworkPolicy.hasStartupBuffer(at: saved, in: []))
+        XCTAssertFalse(VideoNetworkPolicy.hasStartupBuffer(at: saved, in: [opening, range(5126, 3000)]))
+        XCTAssertFalse(VideoNetworkPolicy.hasStartupBuffer(at: saved, in: [range(5000, 1124), range(6125, 4000)]))
+        XCTAssertTrue(VideoNetworkPolicy.hasStartupBuffer(at: saved, in: [opening, range(5000, 1125)]))
+        XCTAssertTrue(VideoNetworkPolicy.hasStartupBuffer(at: saved, in: [range(5125, 1250)]))
+        XCTAssertFalse(VideoNetworkPolicy.hasStartupBuffer(at: .invalid, in: [opening]))
+    }
+
+    func testLateResumeBufferOnlyAcceleratesAnActiveBufferingWait() {
+        for reason in [AVPlayer.WaitingReason.toMinimizeStalls, .evaluatingBufferingRate] {
+            XCTAssertTrue(VideoNetworkPolicy.canAccelerateResume(status: .waitingToPlayAtSpecifiedRate, reason: reason, rate: 1))
+            XCTAssertFalse(VideoNetworkPolicy.canAccelerateResume(status: .waitingToPlayAtSpecifiedRate, reason: reason, rate: 0))
+            XCTAssertFalse(VideoNetworkPolicy.canAccelerateResume(status: .paused, reason: reason, rate: 1))
+            XCTAssertFalse(VideoNetworkPolicy.canAccelerateResume(status: .playing, reason: reason, rate: 1))
+        }
+        XCTAssertFalse(VideoNetworkPolicy.canAccelerateResume(status: .waitingToPlayAtSpecifiedRate, reason: .noItemToPlay, rate: 1))
+        XCTAssertFalse(VideoNetworkPolicy.canAccelerateResume(status: .waitingToPlayAtSpecifiedRate, reason: nil, rate: 1))
+    }
+
     func testNetworkRecoveryDoesNotOverrideQualityOrTrustLoopbackThroughput() {
         for mode in [VideoQualityPreference.original, .balanced, .dataSaver] {
             XCTAssertNil(VideoNetworkPolicy.recoveryLimit(quality: mode, source: 12_000_000, throughput: 500_000))

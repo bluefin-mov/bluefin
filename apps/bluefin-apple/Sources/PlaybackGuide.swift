@@ -12,6 +12,20 @@ enum VideoNetworkPolicy {
         playMethod == "DirectPlay" && !localRemux ? 1.25 : 4
     }
 
+    static func hasStartupBuffer(at position: CMTime, in ranges: [NSValue]) -> Bool {
+        guard position.isNumeric else { return false }
+        return ranges.contains {
+            let range = $0.timeRangeValue
+            return range.containsTime(position) && (range.end - position).seconds >= 1
+        }
+    }
+
+    static func canAccelerateResume(status: AVPlayer.TimeControlStatus, reason: AVPlayer.WaitingReason?,
+                                    rate: Float) -> Bool {
+        status == .waitingToPlayAtSpecifiedRate && rate > 0 &&
+            (reason == .toMinimizeStalls || reason == .evaluatingBufferingRate)
+    }
+
     static func recoveryLimit(quality: VideoQualityPreference, source: Int?, throughput: Double?) -> Int? {
         guard quality == .automatic else { return nil }
         // The final hop can be a very fast localhost proxy. Its transfer
