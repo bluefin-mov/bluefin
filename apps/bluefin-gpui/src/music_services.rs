@@ -27,24 +27,33 @@ pub(super) enum Source {
 }
 
 #[cfg(target_family = "wasm")]
-async fn web_playlist(source: Source) -> Result<Option<Vec<String>>, String> {
+enum Selection {
+    Review(String),
+    Automatic(Vec<String>),
+}
+
+#[cfg(target_family = "wasm")]
+async fn web_playlist(source: Source) -> Result<Option<Selection>, String> {
     use std::{cell::RefCell, rc::Rc};
     use wasm_bindgen::closure::Closure;
     // Keep the tracks in Rust. JS receives only playlist names and counts and
     // returns the selected index and user-edited name.
     let choices = Rc::new(RefCell::new(Vec::new()));
     let pending = choices.clone();
+    let staged = std::cell::Cell::new(0usize);
     let parse = Closure::<dyn Fn(Vec<u8>, String) -> String>::new(
         move |bytes: Vec<u8>, name: String| {
             let mut pending = pending.borrow_mut();
             if bytes.is_empty() && name == "__bluefin_reset__" {
                 pending.clear();
+                staged.set(0);
                 return serde_json::json!({"offset":0,"lists":[]}).to_string();
             }
             // File choices replace a preview. A connected service appends bounded
             // pages and returns an explicit index for each playlist.
             if matches!(source, Source::File) {
                 pending.clear();
+                staged.set(0);
             }
             let offset = pending.len();
             match playlist::read(&bytes, &name) {
@@ -57,16 +66,17 @@ async fn web_playlist(source: Source) -> Result<Option<Vec<String>>, String> {
                             })
                         })
                         .collect();
-                    let bytes: usize = pending
+                    // Charge each page once, without reserializing all earlier pages.
+                    let bytes = lists
                         .iter()
-                        .chain(lists.iter())
-                        .try_fold(0usize, |total, list| {
+                        .try_fold(staged.get(), |total, list| {
                             total.checked_add(serde_json::to_vec(list).ok()?.len())
                         })
                         .unwrap_or(usize::MAX);
                     if offset + lists.len() > 200 || bytes > 8 * 1024 * 1024 {
                         return serde_json::json!({"error":"Import up to 200 playlists and 8 MiB at once."}).to_string();
                     }
+                    staged.set(bytes);
                     pending.extend(lists);
                     serde_json::json!({"offset":offset,"lists": summaries}).to_string()
                 }
@@ -82,7 +92,8 @@ async fn web_playlist(source: Source) -> Result<Option<Vec<String>>, String> {
     let Some(selected) = picked.as_string() else {
         return Ok(None);
     };
-    let selections: Vec<(usize, String)> = if selected.trim_start().starts_with('{') {
+    let automatic = selected.trim_start().starts_with('{');
+    let selections: Vec<(usize, String)> = if automatic {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Batch {
@@ -95,7 +106,12 @@ async fn web_playlist(source: Source) -> Result<Option<Vec<String>>, String> {
         vec![serde_json::from_str(&selected).map_err(|_| "Invalid playlist selection.")?]
     };
     let choices = choices.borrow();
-    encode_selections(&choices, selections).map(Some)
+    let mut encoded = encode_selections(&choices, selections)?;
+    if automatic {
+        Ok(Some(Selection::Automatic(encoded)))
+    } else {
+        Ok(encoded.pop().map(Selection::Review))
+    }
 }
 
 #[cfg(not(target_os = "tvos"))]
@@ -226,13 +242,9 @@ impl Bluefin {
                     }
                     match result {
                         #[cfg(target_family = "wasm")]
-                        Ok(mut lists) => {
-                            if lists.len() == 1 && matches!(_source, Source::File) {
-                                app.import_music_playlist(lists.remove(0), cx);
-                            } else {
-                                app.import_music_batch(lists, cx);
-                            }
-                        }
+                        Ok(Selection::Review(list)) => app.import_music_playlist(list, cx),
+                        #[cfg(target_family = "wasm")]
+                        Ok(Selection::Automatic(lists)) => app.import_music_batch(lists, cx),
                         #[cfg(not(target_family = "wasm"))]
                         Ok(mut lists) => {
                             if lists.len() == 1 {

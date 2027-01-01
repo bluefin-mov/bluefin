@@ -104,8 +104,10 @@ try {
           const gate = document.querySelector('#gate')
           const logo = document.querySelector('.signature').getBoundingClientRect()
           const nav = document.querySelector('nav').getBoundingClientRect()
-          const unlock = document.querySelector('#unlock')?.getBoundingClientRect()
-          if (unlock?.height && nav.top-unlock.bottom > 90) return false
+          const actions = document.querySelector('#gate .actions').getBoundingClientRect()
+          // New profiles also have recovery actions below the first button.
+          const notice = document.querySelector('#notice')
+          if (!notice.textContent && nav.top-actions.bottom > 40) return false
           const mid = Math.abs(logo.top+nav.bottom-gate.clientHeight)
           return gate.scrollWidth <= gate.clientWidth && (mid < 3 || gate.scrollHeight > gate.clientHeight)
             && Math.abs(logo.left+logo.right-gate.clientWidth) < 2

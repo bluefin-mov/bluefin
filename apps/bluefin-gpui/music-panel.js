@@ -377,7 +377,9 @@ export function pickMusicServicePlaylist(provider, parse) {
   return new Promise(resolve => {
     box.onclose=() => {
       ++generation; controller.abort(); token=''; lists=[]; client.value=''; box.remove()
-      if (useFile) { reset(); resolve(pickMusicPlaylist(parse)) } else resolve(result)
+      if (useFile) {
+        resolve(pickMusicPlaylist((bytes,name)=>{ reset(); return parse(bytes,name) }))
+      } else resolve(result)
     }
     $('[data-cancel]').onclick=() => box.close()
     $('[data-file]').onclick=() => { useFile=true; box.close() }

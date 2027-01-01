@@ -183,7 +183,10 @@ fn local_round_trip() {
     loop {
         app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
             .unwrap();
-        if window.update(&mut app, |view, _, _| view.music.docked()).unwrap() {
+        if window
+            .update(&mut app, |view, _, _| view.music.docked())
+            .unwrap()
+        {
             break;
         }
         assert!(Instant::now() < deadline, "music collapse did not finish");
@@ -245,7 +248,8 @@ fn local_round_trip() {
                 .status
                 .plan
                 .unwrap()
-                .play_session.clone();
+                .play_session
+                .clone();
             view.music_button(Button::Sing, w, cx);
             assert!(view.music.lyrics);
             assert!(!view.sing.open);
@@ -263,6 +267,14 @@ fn local_round_trip() {
         })
         .unwrap();
     wait!(|p: &Panel, _: &Output| p.lyrics.timed() && !p.vocals);
+    app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+        .unwrap();
+    if let Some(dir) = std::env::var_os("QA_MUSIC_CAPTURE_DIR") {
+        app.capture_screenshot(window.into())
+            .unwrap()
+            .save(PathBuf::from(dir).join("inline-lyrics.png"))
+            .unwrap();
+    }
     window
         .update(&mut app, |view, w, cx| {
             view.sing.lyrics.select(1);
@@ -487,8 +499,20 @@ fn now_playing_keeps_seek_and_transport_in_view() {
                         .child(div().text_xl().child("Synthetic timed line"))
                         .child(div().text_xl().child("Another test line"))
                 });
-                ui.music
-                    .now_playing(&self.1, &out, area, ui.television, false, None, lyrics, cx)
+                div()
+                    .relative()
+                    .size_full()
+                    .child(ui.music.album_background())
+                    .child(ui.music.now_playing(
+                        &self.1,
+                        &out,
+                        area,
+                        ui.television,
+                        false,
+                        None,
+                        lyrics,
+                        cx,
+                    ))
             })
         }
     }
