@@ -110,6 +110,7 @@
 		24415DC1C342F2E9D6F64C72 /* KaraokeAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D9BCFE68C5BB0A2D5703231 /* KaraokeAudio.swift */; };
 		934D1E57547F22FD5B45494B /* NativeRemoteSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7FD475C5DFBA08032DDF6BA /* NativeRemoteSession.swift */; };
 		DC4D9E45C00DF98EE0B7EFB1 /* NativeRemoteVideo.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEA19977A3EF3CB4E995071F /* NativeRemoteVideo.swift */; };
+		E624303D79F2A3E796D7AB88 /* NativeRooms in Resources */ = {isa = PBXBuildFile; fileRef = E2CDE8D34C1A766FB802BA94 /* NativeRooms */; };
 		F67003EC5C16C1BA417D5862 /* NativeRemoteHostInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = D58CBFC5CCA46A6CCB557EF7 /* NativeRemoteHostInput.swift */; };
 		D79A1F14E2171C5AE7FDD714 /* NativeRemoteControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4F83FE4E21529130D295027 /* NativeRemoteControls.swift */; };
 		8244D1955673630619CB0790 /* NativeRemoteAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B54B3509FCCF3B1454DC3C3 /* NativeRemoteAudio.swift */; };
@@ -1938,6 +1939,7 @@
 				F8AEA80934F90BF2DC579F4B /* Assets.xcassets in Resources */,
 				220D7C750B03BA789D7F2D95 /* BluefinAudioCheck.m4a in Resources */,
 				A18604A6D17207CBD4FC1107 /* BluefinOceanStudy.mp4 in Resources */,
+				E624303D79F2A3E796D7AB88 /* NativeRooms in Resources */,
 				24DD2B9721360C1017C630D3 /* PlaybackLicenses in Resources */,
 				D8D2E0847E16AEF1BE05C295 /* PrivacyInfo.xcprivacy in Resources */,
 			);

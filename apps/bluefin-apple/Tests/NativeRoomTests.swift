@@ -26,18 +26,23 @@ import XCTest
     #endif
 
     func testStagedRoomsIncludeTunerReceiversAndAllSixReflectionMaps() throws {
-        // iOS keeps the staged folder. Xcode flattens the tvOS resources.
-        let geometry = Bundle.main.url(forResource: "furnishings", withExtension: "bin",
-                                       subdirectory: "NativeRooms") ??
-                       Bundle.main.url(forResource: "furnishings", withExtension: "bin")
-        #if !BLUEFIN_GPUI_TV
-        try XCTSkipIf(geometry == nil, "Optional room player is not staged")
+        let root = try XCTUnwrap(Bundle.main.resourceURL)
+        let directory = root.appendingPathComponent("NativeRooms", isDirectory: true)
+        let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        #if !BLUEFIN_GPUI_TV && !BLUEFIN_ROOMS
+        try XCTSkipIf(Set(files).isSubset(of: ["README.md"]), "Optional room player is not staged")
         #endif
-        let directory = try XCTUnwrap(geometry).deletingLastPathComponent()
+        for file in files {
+            XCTAssertTrue(file == "README.md" || file.hasSuffix(".bin") || file.hasSuffix(".webp"),
+                          "Unexpected native room resource \(file)")
+        }
         func header(_ name: String) throws -> Data {
             let file = try FileHandle(forReadingFrom: directory.appendingPathComponent(name))
             defer { try? file.close() }
             return try XCTUnwrap(file.read(upToCount: 12))
+        }
+        for name in ["furnishings.bin", "heritage.bin", "lunar.bin"] {
+            XCTAssertEqual(try header(name).count, 12, name)
         }
         XCTAssertEqual(try header("fixtures.bin").prefix(4), Data("BFL3".utf8))
         for id in 0..<6 {

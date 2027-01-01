@@ -46,8 +46,10 @@ out of the application. Use `BLUEFIN_ROOMS` for native Metal room playback.
 
 ### Shared video rooms
 
-Stage the room assets before generating either Apple project. The iPhone and
-Apple TV builds link the same Rust mesh builder, WGSL shaders, lights, camera
+Stage room assets before building. The checked-in Xcode project and XcodeGen
+both copy the `NativeRooms` folder at build time, so staging also works after
+project generation. Use a clean build when replacing a flattened tvOS bundle.
+The iPhone and Apple TV builds link the same Rust mesh builder, WGSL shaders, lights, camera
 and fixed seat layout that the browser uses. AVFoundation remains responsible
 for decoding and progress. Core Video supplies a Metal texture for each new
 frame. A fixed seat uses the same decoder while the first pipeline compiles
