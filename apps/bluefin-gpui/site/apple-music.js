@@ -91,6 +91,61 @@ export function createAppleMusicSource({browser=globalThis, changed=()=>{}, befo
     },
     // Do not await preparation here: authorize must run in the click gesture.
     authorize() { return controller.connect().then(fillPlaylists).then(()=>snapshot()) },
+    // Use the SDK's authenticated channel. Do not mutate browse state, load
+    // artwork or pass provider identifiers or playable URLs to the importer.
+    async importLibrary(signal, collect) {
+      requireAuthorization()
+      const owner=account, music=controller.music, generation=controller.generation
+      const check=()=>{
+        if (signal.aborted || owner!==account || music!==controller.music ||
+            generation!==controller.generation || !authorized()) throw Error('Apple Music import canceled.')
+      }
+      async function read(path,limit) {
+        const items=[], seen=new Set()
+        let next=path
+        while (next) {
+          check()
+          const url=new URL(next,'https://api.music.apple.com')
+          if (url.origin!=='https://api.music.apple.com' || url.pathname!==path ||
+              url.username || url.password || url.hash || seen.has(url.href) || seen.size>=100)
+            throw Error('Apple Music returned an invalid page.')
+          seen.add(url.href)
+          const response=await music.api.music(url.pathname+url.search)
+          check()
+          const page=response?.data
+          if (!Array.isArray(page?.data) || (page.next!=null && typeof page.next!=='string'))
+            throw Error('Apple Music returned an incomplete collection.')
+          if (items.length+page.data.length>limit)
+            throw Error('Apple Music collection is too large.')
+          items.push(...page.data)
+          next=page.next
+        }
+        return items
+      }
+      const emit=(name,items)=>{
+        check()
+        const tracks=[]
+        for (const row of items) {
+          if (!row || kindFor(row)!=='songs') continue
+          const {artists,album,isrc,explicit,durationMs}=descriptor(row)
+          const title=row.attributes?.name
+          if (typeof title!=='string' || !title.trim() || typeof artists[0]!=='string' || !artists[0].trim()) continue
+          tracks.push({title,artists,album:album||undefined,isrc,explicit,durationMs})
+        }
+        if (tracks.length) collect({name,tracks,skipped:items.length-tracks.length})
+      }
+      const playlists=await read('/v1/me/library/playlists',200)
+      const seen=new Set()
+      for (const item of playlists) {
+        const name=item?.attributes?.name, id=item?.id
+        if (item?.type!=='library-playlists' || typeof name!=='string' || !name.trim() ||
+            typeof id!=='string' || !/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}$/.test(id) || seen.has(id)) continue
+        seen.add(id)
+        emit(name,await read('/v1/me/library/playlists/'+id+'/tracks',3000))
+      }
+      emit('Apple Music saved songs',await read('/v1/me/library/songs',3000))
+      check()
+    },
     async list({kind,query='',source='library',more=false}={}) {
       requireAuthorization()
       if (!kinds.includes(kind) || !['library','catalog'].includes(source) || typeof query!=='string' || query.length>512) throw Error('Invalid Apple Music browse request.')

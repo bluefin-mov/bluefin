@@ -344,6 +344,8 @@ if (engine) test('dialog, library, remote playback, import and isolated server a
     const request = route.request(), url = request.url()
     if (url === origin + '/') return route.fulfill({contentType:'text/html', body:
       '<meta name="viewport" content="width=device-width,initial-scale=1"><canvas></canvas>'})
+    if (url === origin + '/home-assistant.js') return route.fulfill({contentType:'text/javascript',
+      body:readFileSync(new URL('../home-assistant.js',import.meta.url),'utf8')})
     if (url === origin + '/adapter.js') return route.fulfill({contentType:'text/javascript',body:source})
     if (!url.startsWith(base)) {
       if (!url.startsWith(origin + '/') || !/\.(woff2|png)$/.test(url)) unexpected.push(url)
@@ -368,6 +370,11 @@ if (engine) test('dialog, library, remote playback, import and isolated server a
       const {command,args,message_id} = JSON.parse(text)
       const send = (result,partial = false) => socket.send(JSON.stringify({message_id,result,partial}))
       const reject = error_code => socket.send(JSON.stringify({message_id,error_code,details:'omit'}))
+      if (command === 'auth/login') {
+        assert.equal(args.username,'listener')
+        assert.equal(args.password,'fixture pass')
+        return send({success:true,access_token:fixture,user})
+      }
       if (command === 'auth') {
         authCount++
         assert.deepEqual(args,{token:fixture})
@@ -385,7 +392,7 @@ if (engine) test('dialog, library, remote playback, import and isolated server a
         : [track,{...track,uri:'https://omit.invalid'}])
       case 'music/artists/library_items': return send([{...track, name:'Test artist', uri:'library://artist/17',media_type:'artist'}])
       case 'music/albums/library_items': return send([{...track, name:'Studio', uri:'library://album/17',media_type:'album'}])
-      case 'music/playlists/library_items': return send([playlist])
+      case 'music/playlists/library_items': return send(args.offset ? [] : [playlist])
       case 'music/artists/artist_tracks':
       case 'music/albums/album_tracks': return send([track])
       case 'music/playlists/playlist_tracks':
@@ -415,7 +422,10 @@ if (engine) test('dialog, library, remote playback, import and isolated server a
   await page.goto(origin)
   await page.addStyleTag({content:readFileSync(new URL('../site/style.css',import.meta.url),'utf8')})
   await page.evaluate(async () => { window.adapter = await import('/adapter.js') })
-  const open = mode => page.evaluate(mode => { window.picked = adapter.openMusicAssistant(mode) },mode)
+  const open = async mode => {
+    await page.evaluate(mode => { window.picked = adapter.openMusicAssistant(mode) },mode)
+    await click('Use a profile token')
+  }
   const close = () => page.evaluate(() => adapter.closeMusicAssistant())
   const outcome = () => page.evaluate(() => picked)
   const btn = name => page.getByRole('button',{name,exact:true})
@@ -566,6 +576,8 @@ if (engine) test('dialog, library, remote playback, import and isolated server a
   await open('import')
   assert(await fit())
   await page.getByText('Import from Music Assistant',{exact:true}).waitFor()
+  assert(await btn('Connect and import').isVisible())
+  await page.getByLabel('Import personal playlists and favorite songs').uncheck()
   await connect()
   await idle()
   assert(await fit())
@@ -582,6 +594,26 @@ if (engine) test('dialog, library, remote playback, import and isolated server a
   assert.equal(commandsSent.filter(c => c.command === 'players/all').length,beforeImportPlayers)
   assert(commandsSent.some(c => c.command === 'music/tracks/library_items' && c.args.favorite && c.args.offset === 1))
   assert.equal(authCount,6)
+  await page.evaluate(() => { window.picked = adapter.openMusicAssistant('import') })
+  await click('Control speakers')
+  assert(await btn('Connect').isVisible())
+  await click('Import music')
+  await click('Home Assistant')
+  await page.getByLabel('Home Assistant address').waitFor()
+  await close()
+  assert.equal(await outcome(),undefined)
+  assert.equal(await page.locator('dialog').count(),0)
+  await page.evaluate(() => { window.picked = adapter.openMusicAssistant('import') })
+  await server.fill(base)
+  await page.getByLabel('Music Assistant username').fill('listener')
+  await page.getByLabel('Music Assistant password').fill('fixture pass')
+  await click('Connect and import')
+  await page.locator('#bf-ma').waitFor({state:'detached'})
+  const batch = JSON.parse(await outcome())
+  assert.equal(batch.imports.length,2)
+  assert(!JSON.stringify(batch).includes(fixture))
+  assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0)
+  assert.equal(authCount,7)
   assert.deepEqual(unexpected,[])
   assert.deepEqual(errors,[])
   for (const req of requests) assert.equal(req.headers.authorization,undefined)
@@ -636,4 +668,24 @@ for (const server of [info,modern]) test('saved song metadata uses profile-bound
   rows[1]=track
   await assert.rejects(client.importRows({kind:'saved'}),/changed/)
   client.close()
+})
+
+test('account sign-in exchanges a short-lived token only on the verified socket', async t => {
+  let mismatch = false
+  const {sent} = socketFixture(t,{respond({command,args},socket,reply) {
+    if (command !== 'auth/login') return false
+    assert.deepEqual(args,{provider_id:'builtin',device_name:'Bluefin',username:'listener',password:'fixture pass '})
+    reply({success:true,access_token:fixture,user:{user_id:mismatch ? 'other' : user.user_id}})
+    return true
+  }})
+  const client = new Connection(base,'fixture pass ',undefined,'listener')
+  await client.connect()
+  assert.equal(client.token,'')
+  assert.equal(client.username,'')
+  assert.deepEqual(sent.map(x=>x.command),['auth/login','auth','info','auth/me','auth/scopes'])
+  assert.deepEqual(sent[1].args,{token:fixture})
+  assert(!JSON.stringify(sent.slice(1)).includes('fixture pass'))
+  client.close()
+  mismatch = true
+  await assert.rejects(new Connection(base,'fixture pass ',undefined,'listener').connect(),/denied/)
 })

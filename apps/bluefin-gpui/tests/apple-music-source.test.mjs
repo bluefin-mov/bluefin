@@ -75,3 +75,41 @@ test('connecting reads all library playlist pages once and stops on disconnect',
   c.loadMore=async()=>{await api.disconnect();lists.next='five'}
   assert.deepEqual((await api.authorize()).rows,[])
 })
+
+test('MusicKit import uses ordered library metadata without forwarding IDs or starting playback',async()=>{
+  const {api,c}=fixture()
+  const track=c.sections.songs.rows[0]
+  const list={type:'library-playlists',id:'p.123',attributes:{name:'Favorite Songs'}}
+  const pages={
+    '/v1/me/library/playlists':{data:[list],next:'/v1/me/library/playlists?offset=1'},
+    '/v1/me/library/playlists?offset=1':{data:[list]},
+    '/v1/me/library/playlists/p.123/tracks':{data:[track,{type:'music-videos'}],next:'/v1/me/library/playlists/p.123/tracks?offset=2'},
+    '/v1/me/library/playlists/p.123/tracks?offset=2':{data:[track]},
+    '/v1/me/library/songs':{data:[track]}
+  }
+  const calls=[],saved=[]
+  c.music.api={music:async path=>{calls.push(path);return {data:pages[path]}}}
+  await api.importLibrary(new AbortController().signal,list=>saved.push(list))
+  assert.deepEqual(calls,Object.keys(pages))
+  assert.deepEqual(saved.map(x=>[x.name,x.tracks.length,x.skipped]),[['Favorite Songs',2,1],['Apple Music saved songs',1,0]])
+  assert.deepEqual(saved[0].tracks[0],saved[0].tracks[1])
+  assert.equal(saved[0].tracks[0].title,'Disposable song')
+  assert.doesNotMatch(JSON.stringify(saved),/library-songs|playParams|p\.123|https:|token|"id":/)
+})
+
+test('MusicKit import stops at account changes, cancellation, malformed or cross-resource next pages',async()=>{
+  for(const scenario of ['swap','abort','disconnect','cross','cycle','other','oversized','malformed']) {
+    const {api,c}=fixture(), abort=new AbortController()
+    let calls=0
+    c.music.api={music:async path=>{
+      calls++
+      if (scenario==='swap') api.bind('other')
+      if (scenario==='abort') abort.abort()
+      if (scenario==='disconnect') await api.disconnect()
+      const next={cross:'https://elsewhere.example/v1/me/library/playlists',cycle:path,other:'/v1/me/library/songs'}[scenario]
+      return {data:{data:scenario==='oversized'?Array(201).fill({}):scenario==='malformed'?null:[],next}}
+    }}
+    await assert.rejects(api.importLibrary(abort.signal,assert.fail))
+    assert.equal(calls,1,scenario)
+  }
+})

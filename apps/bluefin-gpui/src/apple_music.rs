@@ -167,7 +167,7 @@ mod web {
 
 impl Bluefin {
     #[cfg(target_family = "wasm")]
-    fn bind_apple_account(&mut self) -> bool {
+    pub(super) fn bind_apple_account(&mut self) -> bool {
         let scope = self
             .library
             .session

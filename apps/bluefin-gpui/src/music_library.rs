@@ -312,6 +312,20 @@ struct Preview {
     missing: usize,
     ambiguous: usize,
 }
+// Automatic imports combine providers. Collapse only resolved recording IDs,
+// keeping the first position and keeping distinct versions separate.
+fn unique_recordings(ids: &mut Vec<Uuid>) {
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    ids.retain(|id| seen.insert(*id));
+}
+
+#[derive(Default)]
+struct ImportResult {
+    message: String,
+    review: Vec<Unresolved>,
+    retry: Vec<String>,
+}
+
 async fn match_playlist(
     session: bluefin_universal::protocol::Session,
     raw: String,
@@ -512,7 +526,8 @@ pub(super) struct ImportState {
     #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
     choices: Vec<(String, String)>,
     matching: Option<instance::Job<(Preview, Vec<Unresolved>)>>,
-    saving: Option<instance::Job<(String, Vec<Unresolved>)>>,
+    saving: Option<instance::Job<ImportResult>>,
+    pub(super) retry: Vec<String>,
     pub(super) review: Vec<Unresolved>,
     pub(super) review_offset: usize,
     preview: Option<Preview>,
@@ -567,6 +582,7 @@ impl Bluefin {
             self.changed(cx);
             return;
         };
+        self.music_import.retry.clear();
         self.music_import.preview = None;
         self.music_import.review.clear();
         self.music_import.review_offset = 0;
@@ -578,32 +594,36 @@ impl Bluefin {
             let (mut saved, mut unavailable, mut failed) = (0usize, 0usize, 0usize);
             let mut seen = std::collections::HashSet::new();
             let mut lookup = Lookup::default();
+            let mut retry = Vec::new();
             for raw in lists {
-                match match_playlist(session.clone(), raw, &mut lookup).await {
-                    Ok(preview) => {
-                        unavailable += preview.missing + preview.ambiguous;
-                        if preview.ids.is_empty() {
-                            failed += 1;
-                            continue;
-                        }
-                        if !seen.insert(playlist_identity(&preview.name, &preview.ids)) {
-                            continue;
-                        }
-                        match commit_playlist(session.clone(), preview).await {
-                            Ok(message) if !message.contains("different playlist") => saved += 1,
-                            _ => failed += 1,
-                        }
-                    }
-                    Err(_) => failed += 1,
+                let Ok(mut preview) =
+                    match_playlist(session.clone(), raw.clone(), &mut lookup).await
+                else {
+                    retry.push(raw);
+                    continue;
+                };
+                unique_recordings(&mut preview.ids);
+                unavailable += preview.missing + preview.ambiguous;
+                if preview.ids.is_empty() {
+                    failed += 1;
+                    continue;
+                }
+                if !seen.insert(playlist_identity(&preview.name, &preview.ids)) {
+                    continue;
+                }
+                match commit_playlist(session.clone(), preview).await {
+                    Ok(_) => saved += 1,
+                    Err(_) => retry.push(raw),
                 }
             }
-            Ok((
-                format!(
-                    "{} playlists available · {} unavailable songs · {} playlists need attention. Existing playlists preserved.",
-                    saved, unavailable, failed
+            Ok(ImportResult {
+                message: format!(
+                    "{saved} playlists available · {unavailable} unavailable songs · {failed} without matches · {} not saved. Existing playlists preserved.",
+                    retry.len()
                 ),
-                lookup.review,
-            ))
+                review: lookup.review,
+                retry,
+            })
         });
         job.notify_on_completion(cx);
         self.music_import.saving = Some(job);
@@ -631,6 +651,7 @@ impl Bluefin {
             self.changed(cx);
             return;
         };
+        self.music_import.retry.clear();
         self.music_import.preview = None;
         self.music_import.review.clear();
         self.music_import.review_offset = 0;
@@ -656,10 +677,12 @@ impl Bluefin {
         if preview.ids.is_empty() {
             return;
         }
-        let mut job =
-            instance::run(
-                async move { Ok((commit_playlist(session, preview).await?, Vec::new())) },
-            );
+        let mut job = instance::run(async move {
+            Ok(ImportResult {
+                message: commit_playlist(session, preview).await?,
+                ..Default::default()
+            })
+        });
         job.notify_on_completion(cx);
         self.music_import.saving = Some(job);
         self.music_import.notice = "Creating private playlist…".into();
@@ -706,13 +729,15 @@ impl Bluefin {
             .and_then(instance::Job::poll)
         {
             self.music_import.saving = None;
-            let result = result.map(|(message, review)| {
-                if !review.is_empty() {
-                    self.music_import.review = review;
+            let result = result.map(|outcome| {
+                if !outcome.review.is_empty() {
+                    self.music_import.review = outcome.review;
                 }
-                message
+                self.music_import.retry = outcome.retry;
+                outcome.message
             });
             if result.is_ok()
+                && self.music_import.retry.is_empty()
                 && self.music_import.review.is_empty()
                 && self.shelf == Shelf::Music
                 && self.parent.is_none()
@@ -759,6 +784,18 @@ mod import_tests {
 
     use super::*;
     use bluefin_contract::music_services::Track as ImportTrack;
+    #[test]
+    fn automatic_retry_deduplicates_resolved_tracks_without_reordering_editions() {
+        let (a, b, c) = (Uuid::from_u128(17), Uuid::from_u128(2), Uuid::from_u128(9));
+        let mut ids = vec![b, a, b, c, c, a];
+        unique_recordings(&mut ids);
+        assert_eq!(ids, vec![b, a, c]);
+        let before = playlist_identity(" MIX ", &ids);
+        unique_recordings(&mut ids);
+        assert_eq!(before, playlist_identity("mix", &[b, a, c]));
+        assert_eq!(before, playlist_identity("mix", &ids));
+    }
+
     #[test]
     fn playlist_import_identity_is_idempotent_and_preserves_repetitions() {
         let a = Uuid::from_u128(1);

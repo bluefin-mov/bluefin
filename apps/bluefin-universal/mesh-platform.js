@@ -149,9 +149,8 @@ async function loadPersistentRecord(recordName, aad) {
   try {return JSON.stringify({revision:record.revision,value:new TextDecoder('utf-8',{fatal:true}).decode(bytes)});}
   finally {bytes.fill(0);}
 }
-async function savePersistentRecord(recordName, aad, expected, serialized) {
+async function encryptRecord(secret, aad, expected, serialized) {
   if (!Number.isSafeInteger(expected) || expected < 0 || expected >= Number.MAX_SAFE_INTEGER) throw Error('Invalid connection revision');
-  const db = await database(), secret = await key(db);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   let bytes = null;
   if (serialized !== null) {
@@ -161,12 +160,17 @@ async function savePersistentRecord(recordName, aad, expected, serialized) {
       {name:'AES-GCM',iv,additionalData:new TextEncoder().encode(aad)},secret,plain);}
     finally {plain.fill(0);}
   }
+  return {revision:expected+1,iv,bytes};
+}
+async function savePersistentRecord(recordName, aad, expected, serialized) {
+  const db = await database(), secret = await key(db);
+  const encrypted = await encryptRecord(secret,aad,expected,serialized);
   return new Promise((resolve,reject) => {
     const transaction = db.transaction('vault','readwrite'), store = transaction.objectStore('vault');
     const old = store.get(recordName);
     old.onsuccess = () => {
       if ((old.result?.revision || 0) !== expected) {transaction.abort();return;}
-      store.put({revision:expected+1,iv,bytes},recordName);
+      store.put(encrypted,recordName);
     };
     transaction.oncomplete = () => {persistentLifecycle()?.postMessage({type:"journal"});resolve();};
     transaction.onabort = () => reject(Error('Connection changed in another tab. Resume the saved connection.'));
@@ -224,29 +228,52 @@ export async function personalMusicLists(scope, change) {
   if (!/^[a-f0-9-]{36}$/.test(id)) throw Error('Invalid playlist')
   const slot = prefix + '-' + id
   if (read) return JSON.stringify(lists.some(list => list.id === id) ? (await load(slot)).value : null)
+  // Encrypt before opening the transaction. Both revisions must still match
+  // when we commit. A crash or a quota failure can never publish just one half.
+  async function commit(next, record, value) {
+    const db = await database()
+    if (!active()) throw Error('Profile changed')
+    const [directory, entry] = await Promise.all([
+      encryptRecord(owner.libraryKey,prefix,index.revision,JSON.stringify(next)),
+      encryptRecord(owner.libraryKey,slot,record.revision,value)
+    ])
+    if (!active()) throw Error('Profile changed')
+    await new Promise((resolve,reject) => {
+      const tx = db.transaction('vault','readwrite'), store = tx.objectStore('vault')
+      tx.oncomplete = () => resolve()
+      tx.onabort = () => reject(Error('Playlist storage changed or is full. Retry this import.'))
+      for (const [key,revision,encrypted] of [[prefix,index.revision,directory],[slot,record.revision,entry]]) {
+        const read = store.get(key)
+        read.onsuccess = () => {
+          if (!active() || (read.result?.revision ?? 0) !== revision) { tx.abort(); return }
+          store.put(encrypted,key)
+        }
+      }
+    })
+    persistentLifecycle()?.postMessage({type:'journal'})
+  }
   if (remove) {
-    await savePersistentRecord(prefix,prefix,index.revision,JSON.stringify(lists.filter(list=>list.id!==id)))
-    const record = await load(slot)
-    await savePersistentRecord(slot,slot,record.revision,null)
+    if (lists.some(list => list.id === id))
+      await commit(lists.filter(list => list.id !== id), await load(slot), null)
     return 'Removed from this browser.'
   }
   if (!Array.isArray(ids) || !ids.length || ids.length > 3000 || !ids.every(i=>/^[a-f0-9-]{36}$/.test(i)) ||
       typeof name !== 'string' || !name.trim() || name.length > 400) throw Error('Invalid playlist')
-  for (const list of lists) {
-    if (list.name.trim().toLowerCase() !== name.trim().toLowerCase()) continue
-    const existing = await load(prefix + '-' + list.id)
-    if (JSON.stringify(existing.value) === JSON.stringify(ids)) return 'Already in Playlists. No duplicates added.'
-    return 'A different playlist has this name. Import again with a new name.'
-  }
+  const canonical = s => s.trim().replace(/\s+/gu,' ').toLowerCase()
   const data = JSON.stringify(ids)
-  await savePersistentRecord(slot,slot,0,data)
-  if (!active()) throw Error('Profile changed')
-  try {
-    await savePersistentRecord(prefix,prefix,index.revision,JSON.stringify([{id,name,count:ids.length},...lists]))
-  } catch (error) {
-    if (active()) await savePersistentRecord(slot,slot,1,null)
-    throw error
+  for (const list of lists) {
+    if (canonical(list.name) !== canonical(name) && list.id !== id) continue
+    const existing = await load(prefix + '-' + list.id)
+    if (canonical(list.name) === canonical(name) && JSON.stringify(existing.value) === data)
+      return 'Already in Playlists. No duplicates added.'
+    throw Error('A different playlist has this name. Import again with a new name.')
   }
+  // Older builds could leave a tombstone after removal or an orphan after
+  // interruption between writes. Reuse it only for the identical payload.
+  const record = await load(slot)
+  if (record.value !== null && JSON.stringify(record.value) !== data)
+    throw Error('Playlist changed. Choose a new name.')
+  await commit([{id,name,count:ids.length},...lists],record,data)
   return 'Saved to Playlists in this browser.'
 }
 

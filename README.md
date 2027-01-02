@@ -27,6 +27,12 @@ resume it. Hold Select and choose **Details** for the full description.
 media. Open **Settings** to manage sources, Bluefin Connect, appearance and
 playback.
 
+**Bring your music together.** On the web, open **Music → Add Music**.
+[Music Assistant](docs/MUSIC_ASSISTANT_CONNECTION.md) is an optional way
+to import playlists, favorites and saved songs or control speakers. You can
+also [add Bluefin to Music Assistant](docs/MUSIC_ASSISTANT_PROVIDER.md)
+or [trigger Home Assistant automations from Bluefin](docs/HOME_ASSISTANT.md).
+
 **Navigate on Apple TV.** In the [GPUI app](apps/bluefin-gpui/tvos/README.md),
 press Left from the first item in a row to reach the sidebar. Back from a
 main page also reaches it, even after scrolling through many rows. Use Up

@@ -23,7 +23,7 @@ try {
       if (path==='/') {type='text/html';body='<button id="start">Spotify</button><button id="apple">Apple</button><script type="module" src="/fixture.js"></script>'}
       else if(path==='/fixture.js') body=`import {pickMusicServicePlaylist} from '/music-panel.js';
         let offset=0;const parse=bytes=>{if(!bytes.length){offset=0;return '{}'} const list=JSON.parse(new TextDecoder().decode(bytes));window.parsed=list;return JSON.stringify({offset:offset++,lists:[{name:list.name,count:list.tracks.length,skipped:list.skipped}]})};
-        document.querySelector('#start').onclick=()=>{window.pending=pickMusicServicePlaylist('spotify',parse).then(result=>{window.result=result;return result})};
+        document.querySelector('#start').onclick=()=>{window.pending=pickMusicServicePlaylist('spotify',parse,window.registration).then(result=>{window.result=result;return result})};
         document.querySelector('#apple').onclick=()=>{window.pending=pickMusicServicePlaylist('apple',parse).then(result=>{window.result=result;return result})};`
       else if(path==='/music-panel.js')body=source
       else if(path==='/music-auth'){type='text/html';body=read('site/music-auth.html');headers['Content-Security-Policy']="default-src 'none'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'";headers['Cache-Control']='no-store'}
@@ -79,6 +79,7 @@ try {
   await page.reload()
   await page.click('#start')
   await page.locator('[data-all]').uncheck()
+  await page.locator('[data-settings] summary').click()
   await page.locator('[name=client]').fill('a'.repeat(32))
   await page.getByRole('button',{name:'Sign in to Spotify',exact:true}).click()
   await page.locator('[data-choices]').waitFor({state:'visible'}).catch(async error=>{console.log({status:await page.locator('[role=status]').textContent(),requests,errors});throw error})
@@ -92,8 +93,9 @@ try {
   assert.deepEqual(calls,['/v1/me','/v1/me/playlists','/v1/playlists/own/items'])
   assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0)
   await page.reload()
+  await page.evaluate(()=>{window.registration=Promise.resolve(JSON.stringify({clientId:'a'.repeat(32),redirectUri:location.origin+'/music-auth'}))})
   await page.click('#start')
-  await page.locator('[name=client]').fill('a'.repeat(32))
+  assert.equal(await page.locator('[data-settings]').isVisible(),false)
   await page.locator('[data-connect]').click()
   await page.waitForFunction(()=>window.result)
   assert.deepEqual(await page.evaluate(()=>JSON.parse(window.result)),{imports:[[0,'Liked Songs'],[1,'Evening']]})
@@ -101,6 +103,41 @@ try {
   await page.reload()
   assert.equal(await page.locator('dialog').count(),0)
   assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0)
+  for(const callback of ['https://other.example/music-auth',origin+'/music-auth?next=x',origin+'/anything']) {
+    await page.evaluate(redirectUri=>{window.registration=Promise.resolve(JSON.stringify({clientId:'b'.repeat(32),redirectUri}))},callback)
+    await page.click('#start')
+    await page.locator('[data-settings]').waitFor()
+    assert.equal(await page.locator('[data-connect]').isEnabled(),false)
+    await page.click('[data-assistant]')
+    assert.equal(await page.evaluate(()=>window.pending),'music-assistant')
+  }
+  await page.reload()
+  await page.evaluate(()=>{
+    let ready=false,authorized=false
+    window.bluefinAppleMusicSource={
+      snapshot:()=>({prepared:ready,authorized}),
+      async prepare(){ready=true;return this.snapshot()},
+      async authorize(){window.active=navigator.userActivation.isActive;authorized=true},
+      async importLibrary(signal,collect) {
+        for(const name of ['Favorite Songs','Apple Music saved songs']) {
+          collect({name,tracks:[{title:'Song',artists:['Artist']}]})
+          if (window.simulateFailure) throw Error('disconnected')
+        }
+      }
+    }
+  })
+  await page.click('#apple')
+  await page.getByRole('button',{name:'Sign in with Apple Music',exact:true}).click()
+  await page.waitForFunction(()=>window.result)
+  assert.equal(await page.evaluate(()=>window.active),true)
+  assert.deepEqual(await page.evaluate(()=>JSON.parse(window.result)),{imports:[[0,'Favorite Songs'],[1,'Apple Music saved songs']]})
+  await page.evaluate(()=>{window.simulateFailure=true;window.result=null})
+  await page.click('#apple')
+  await page.getByRole('button',{name:'Import from Apple Music',exact:true}).click()
+  await page.getByText(/Nothing was saved/).waitFor()
+  await page.click('[data-cancel]')
+  assert.equal(await page.evaluate(()=>window.pending),null)
+  assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0)
   assert.deepEqual(errors,[])
-  console.log('PASS Chromium: Apple fallback, Spotify PKCE across COOP popup, owned playlists, metadata parse, empty storage, reload')
+  console.log('PASS Chromium: Apple import, failure recovery, library registration, Spotify PKCE across COOP popup, owned playlists, metadata parse, empty storage, reload')
 } finally {await browser.close()}

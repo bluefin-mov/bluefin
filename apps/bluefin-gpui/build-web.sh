@@ -29,6 +29,10 @@ esac
 cargo +nightly build "${features[@]}" --profile web-release --locked --lib --target wasm32-unknown-unknown
 wasm-bindgen --target web --no-typescript --remove-name-section --remove-producers-section --out-dir "$stage" \
     "$target/wasm32-unknown-unknown/web-release/bluefin_gpui.wasm"
+# Load the optional Home Assistant controls only on explicit request.
+for module in "$stage"/snippets/bluefin-gpui-*/music-assistant.js; do
+    if [[ -f "$module" ]]; then cp home-assistant.js "$(dirname "$module")/"; fi
+done
 node --input-type=module - "$stage/bluefin_gpui.js" <<'JS'
 import {readFileSync,writeFileSync} from 'node:fs'
 import {adaptRelaySockets} from './site/relay-socket.mjs'

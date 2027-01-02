@@ -160,8 +160,11 @@ async function publicInfo(base, controller) {
 // Only one in-flight command per socket. MA automatically pushes events after
 // auth. They never satisfy commands, change the selection or trigger playback.
 class Connection {
-  constructor(base, token, disconnected) {
-    check(/^[a-z0-9._~+/=-]{1,4096}$/i.test(token), 'Paste a valid access token from your Music Assistant profile.')
+  constructor(base, token, disconnected, username = '') {
+    this.username = username
+    if (username) {
+      check(bytes(username) <= 256 && token && bytes(token) <= 2048, 'Enter your Music Assistant username and password.')
+    } else check(/^[a-z0-9._~+/=-]{1,4096}$/i.test(token), 'Paste a valid access token from your Music Assistant profile.')
     this.base = base
     this.token = token
     this.disconnected = disconnected
@@ -174,7 +177,7 @@ class Connection {
   close(reason) {
     if (this.closed) return
     this.closed = true
-    this.token = ''
+    this.username = this.token = ''
     this.controller.abort()
     const socket = this.socket
     if (socket) {
@@ -273,11 +276,26 @@ class Connection {
       'The secure socket identifies a different Music Assistant server. Check the server address.')
     this.server = hello.server
     this.schema = hello.schema
+    // Use the server's short-lived account session. Neither Music Assistant
+    // credentials nor its session go through Bluefin Connect or a callback URL.
+    let userId
+    if (this.username) {
+      const pending = this.exchange('auth/login', {provider_id:'builtin', device_name:'Bluefin',
+        username:this.username, password:this.token})
+      this.username = this.token = ''
+      const reply = await pending
+      check(reply?.success === true && typeof reply.access_token === 'string' &&
+        /^[a-z0-9._~+/=-]{1,4096}$/i.test(reply.access_token),
+        'Music Assistant could not sign you in. Check your account or use a profile token.')
+      userId = id(reply.user?.user_id)
+      this.token = reply.access_token
+    }
     const login = this.exchange('auth', {token:this.token})
     this.token = ''
     const result = await login
     check(result?.authenticated === true && result.user?.enabled === true, denied)
     this.subject = id(result.user.user_id)
+    check(!userId || userId === this.subject, denied)
     this.role = id(result.user.role)
     await this.verify()
     check(this.has('players') || this.has('track'), denied)
@@ -510,20 +528,23 @@ const template = `<style>
 <fieldset>
   <div class="stack" id="ma-start">
     <p id="ma-intro">Use your Music Assistant server to browse music, control a player or import playlists and favorite songs into Bluefin.</p>
+    <div class="line"><button id="ma-mode" class="grow">Control speakers</button><button id="ma-home" class="grow">Home Assistant</button></div>
     <label>Server address<input type="url" placeholder="https://music.example.org" maxlength="2048" autocomplete="off" autocapitalize="off" spellcheck="false" autofocus></label>
     <div class="pane stack">
-      <label>Profile token<input type="password" autocomplete="off" spellcheck="false" autocapitalize="off"></label>
-      <p>In Music Assistant, open Settings → Profile and create a long-lived access token. It stays in this panel and is cleared after sign-in.</p>
+      <label id="ma-account">Music Assistant username<input id="ma-username" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="256"></label>
+      <label><span id="ma-secret">Music Assistant password</span><input type="password" autocomplete="off" spellcheck="false" maxlength="4096"></label>
+      <p id="ma-method">Use your Music Assistant account only. Your streaming services sign in separately on your server.</p>
+      <button id="ma-switch">Use a profile token</button>
       <label id="ma-auto-label" hidden><input type="checkbox" id="ma-auto-import"> Import personal playlists and favorite songs</label>
       <label id="ma-saved-label" hidden><input type="checkbox" id="ma-saved"> Import all library songs as a Saved songs playlist (up to 3,000)</label>
       <p id="ma-auto-hint" hidden>Bluefin matches these collections to your library, saves private playlists and preserves existing playlists. Dynamic and empty collections are skipped. No music is copied.</p>
       <button id="ma-connect" class="primary">Connect</button>
     </div>
     <details class="pane">
-      <summary>Connect TIDAL, Deezer or another service</summary>
-      <p>Open your Music Assistant server separately, then Settings → Music → Add a music source. Choose your service, finish its sign-in and let library syncing finish. Return here to connect and choose Playlists or Favorite songs.</p>
-      <p>TIDAL uses an approval code. Deezer requires a paid account and its ARL sign-in token. Enter service credentials only in Music Assistant.</p>
-      <p><a href="https://www.music-assistant.io/music-providers/tidal/" target="_blank" rel="noopener noreferrer">TIDAL setup ↗</a> · <a href="https://www.music-assistant.io/music-providers/deezer/" target="_blank" rel="noopener noreferrer">Deezer setup ↗</a></p>
+      <summary>Set up music services and speakers</summary>
+      <p>Already using Music Assistant? Reuse that server. Open Full Music Assistant below, add a music source in Settings and finish sign-in there. After it syncs, return to Bluefin.</p>
+      <p>Available services, subscription requirements and approved access vary by provider. Bluefin reads only the collections exposed by your server.</p>
+      <p><a href="https://www.music-assistant.io/installation/" target="_blank" rel="noopener noreferrer">Install Music Assistant ↗</a> · <a href="https://www.music-assistant.io/music-providers/jellyfin/" target="_blank" rel="noopener noreferrer">Add Bluefin using Jellyfin ↗</a></p>
     </details>
   </div>
   <div id="ma-direct" hidden>
@@ -600,24 +621,51 @@ export function closeMusicAssistant() { dismiss?.() }
 
 export async function openMusicAssistant(mode = 'browse') {
   if (dismiss) return
-  const importing = mode === 'import'
+  let importing = mode === 'import'
   const box = element('dialog')
   box.id = 'bf-ma'
   box.setAttribute('aria-labelledby', 'bf-ma-title')
   box.innerHTML = template
   const get = selector => box.querySelector(selector)
   const address = get('[type=url]'), password = get('[type=password]'), status = get('[role=status]')
+  const username = get('#ma-username')
+  let home, tokenMode = false
+  const resetLogin = () => { username.value = password.value = '' }
+  get('#ma-switch').onclick = () => {
+    resetLogin()
+    tokenMode = !tokenMode
+    get('#ma-account').hidden = tokenMode
+    get('#ma-secret').textContent = tokenMode ? 'Profile token' : 'Music Assistant password'
+    get('#ma-switch').textContent = tokenMode ? 'Use username and password' : 'Use a profile token'
+    get('#ma-method').textContent = tokenMode ? 'Create a token in Music Assistant → Settings → Profile. It stays in this panel.'
+      : 'Use your Music Assistant account only. Your streaming services sign in separately on your server.'
+    ;(tokenMode ? password : username).focus()
+  }
+  get('#ma-home').onclick = () => run('Opening Home Assistant…', async () => {
+    resetLogin()
+    home = await import('./home-assistant.js')
+    if (!done && box.open) await home.openHomeAssistant()
+  })
   const select = get('select'), search = get('[type=search]'), library = get('.library')
   const queue = get('.queue'), controls = get('#ma-controls'), link = get('#ma-link')
   const app = get('#ma-app'), direct = get('#ma-direct'), start = get('#ma-start')
   const fieldset = get('fieldset'), saveAs = get('[type=text]')
   const panelClass = connected => importing ? 'import-mode' : connected ? 'wide' : ''
-  box.className = panelClass(false)
-  if (importing) {
-    get('#ma-auto-label').hidden = get('#ma-saved-label').hidden = get('#ma-auto-hint').hidden = false
-    get('#bf-ma-title').textContent = 'Import from Music Assistant'
-    get('#ma-intro').textContent = 'Bring playlists and favorite songs from your connected services into Bluefin. Connect your Music Assistant profile, choose a collection and review the matches.'
+  get('#ma-auto-import').checked = true
+  function update() {
+    box.className = panelClass(false)
+    get('#ma-auto-label').hidden = get('#ma-saved-label').hidden = get('#ma-auto-hint').hidden = !importing
+    get('#bf-ma-title').textContent = importing ? 'Import from Music Assistant' : 'Music Assistant'
+    get('#ma-intro').textContent = importing
+      ? 'Use the Music Assistant server you already have. Home Assistant can check for an existing connection.'
+      : 'Browse music and control your speakers. Music Assistant works on its own or with Home Assistant.'
+    get('#ma-mode').textContent = importing ? 'Control speakers' : 'Import music'
+    get('#ma-connect').textContent = importing && (get('#ma-auto-import').checked || get('#ma-saved').checked)
+      ? 'Connect and import' : 'Connect'
   }
+  get('#ma-auto-import').onchange = get('#ma-saved').onchange = update
+  get('#ma-mode').onclick = () => { importing = !importing; update() }
+  update()
   let client, player, active, view, busy = false, done = false
   let finish
   const result = new Promise(resolve => { finish = resolve })
@@ -626,7 +674,8 @@ export async function openMusicAssistant(mode = 'browse') {
     client?.close()
     client = player = active = view = undefined
     select.onchange = null
-    password.value = search.value = saveAs.value = ''
+    resetLogin()
+    search.value = saveAs.value = ''
     for (const node of [select, library, controls, queue, get('.tabs'), get('#ma-frame'),
       get('#ma-list'), get('#ma-user'), get('#ma-playing')]) node.replaceChildren()
     direct.hidden = app.hidden = get('#ma-import').hidden = true
@@ -636,6 +685,7 @@ export async function openMusicAssistant(mode = 'browse') {
   function close(text) {
     if (done) return
     done = true
+    home?.closeHomeAssistant()
     clear()
     window.removeEventListener('pagehide', cancel)
     if (box.open) box.close()
@@ -692,10 +742,10 @@ export async function openMusicAssistant(mode = 'browse') {
     else link.removeAttribute('href')
     get('#ma-full button').textContent = base ? 'Full Music Assistant · ' + new URL(base).host : 'Full Music Assistant'
   }
-  address.oninput = destination
+  address.oninput = () => { resetLogin(); destination() }
   get('#ma-full button').onclick = () => run('', () => {
     const base = client?.base || endpoint(address.value)
-    password.value = ''
+    resetLogin()
     const frame = document.createElement('iframe')
     frame.title = 'Full Music Assistant'
     frame.referrerPolicy = 'no-referrer'
@@ -900,12 +950,14 @@ export async function openMusicAssistant(mode = 'browse') {
   })
 
   get('#ma-connect').onclick = () => run('Verifying server and profile…', async () => {
-    client = new Connection(endpoint(address.value), password.value.trim(), reason => {
+    const account = tokenMode ? '' : username.value.trim()
+    check(tokenMode || account, 'Enter your Music Assistant username.')
+    client = new Connection(endpoint(address.value), tokenMode ? password.value.trim() : password.value, reason => {
       if (done || !app.hidden) return
       clear()
       message(reason, true)
-    })
-    password.value = ''
+    }, account)
+    resetLogin()
     await client.connect()
     if (done) return
     const playlists=get('#ma-auto-import').checked, saved=get('#ma-saved').checked

@@ -196,9 +196,31 @@ impl Bluefin {
             panel = panel.child(links);
         } else if self.shelf == Shelf::Music && self.music_page == Page::Transfer {
             let mut sources = div().flex().flex_col().gap_1();
+            sources = sources.child(
+                link(
+                    "music-assistant-open",
+                    glyph("M3 9v6M7 5v14M11 2v20M15 7v10M19 5v14M23 10v4", false),
+                    "Music Assistant",
+                    "Optional add-on · Import music or control speakers",
+                )
+                .on_click(cx.listener(|this, _, w, cx| this.open_music_assistant(w, cx))),
+            );
             #[cfg(target_family = "wasm")]
             {
-                sources = sources.child(self.apple_music_controls(ink, cx));
+                sources = sources.child(
+                    link(
+                        "music-apple-import",
+                        nav_icon(Shelf::Music),
+                        "Apple Music",
+                        "Your playlists, favorites and saved songs",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_music_services(music_services::Source::Apple, cx)
+                    })),
+                );
+                if self.apple_music.authorized {
+                    sources = sources.child(self.apple_music_controls(ink, cx));
+                }
             }
             sources = sources.child(
                 link(
@@ -226,31 +248,21 @@ impl Bluefin {
                     })),
                 );
             }
-            sources = sources
-                .child(
-                    link(
-                        "music-assistant-open",
-                        glyph("M3 9v6M7 5v14M11 2v20M15 7v10M19 5v14M23 10v4", false),
-                        "Music Assistant",
-                        "Connect your server for Apple Music, TIDAL, Deezer and more",
-                    )
-                    .on_click(cx.listener(|this, _, w, cx| this.open_music_assistant(w, cx))),
+            sources = sources.child(
+                link(
+                    "music-file",
+                    glyph("M5 2h9l5 5v15H5ZM14 2v6h5M9 13h6M9 17h6", false),
+                    "Import music lists",
+                    if cfg!(target_family = "wasm") {
+                        "Choose files or paste songs · no service sign-in"
+                    } else {
+                        "Choose saved playlists or library exports"
+                    },
                 )
-                .child(
-                    link(
-                        "music-file",
-                        glyph("M5 2h9l5 5v15H5ZM14 2v6h5M9 13h6M9 17h6", false),
-                        "Import music lists",
-                        if cfg!(target_family = "wasm") {
-                            "Choose files or paste songs · no service sign-in"
-                        } else {
-                            "Choose saved playlists or library exports"
-                        },
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_music_services(music_services::Source::File, cx)
-                    })),
-                );
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_music_services(music_services::Source::File, cx)
+                })),
+            );
             panel = panel.child(sources);
         }
         if self.shelf == Shelf::Music && self.music_section == MusicSection::Search {
@@ -368,6 +380,22 @@ impl Bluefin {
                         this.changed(cx);
                     })),
             );
+        }
+        #[cfg(not(target_os = "tvos"))]
+        if self.music_page == Page::Transfer
+            && !self.music_import.retry.is_empty()
+            && !self.music_import.busy()
+        {
+            panel = panel.child(
+                self.button("music-import-retry", "Retry unsaved playlists", ink)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.poll_music_import();
+                        let pending = std::mem::take(&mut this.music_import.retry);
+                        if !pending.is_empty() {
+                            this.import_music_batch(pending, cx);
+                        }
+                    })),
+            ).child(div().text_sm().child("Retry here after reconnecting. For a name conflict, import separately under a new name."));
         }
         if self.music_page == Page::Transfer && !self.music_import.review.is_empty() {
             const STEP: usize = 5;

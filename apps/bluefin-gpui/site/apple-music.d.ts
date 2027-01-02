@@ -14,6 +14,10 @@ export interface AppleMusicSource {
   prepare(): Promise<MusicSnapshot>;
   /** Call directly from the user's gesture after prepare() succeeds. */
   authorize(): Promise<MusicSnapshot>;
+  importLibrary(signal: AbortSignal, collect: (collection: {
+    name: string; skipped: number;
+    tracks: {title: string; artists: string[]; album?: string; isrc?: string; explicit?: boolean; durationMs?: number}[];
+  }) => void): Promise<void>;
   list(request: {kind: MusicKind; query?: string; source?: 'library'|'catalog'; more?: boolean}): Promise<MusicPage>;
   detail(id: string, more?: boolean): Promise<MusicPage>;
   play(id: string): Promise<void>;

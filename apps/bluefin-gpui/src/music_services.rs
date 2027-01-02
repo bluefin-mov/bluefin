@@ -16,6 +16,7 @@ extern "C" {
     async fn pick_music_service_playlist(
         provider: &str,
         parse: &wasm_bindgen::JsValue,
+        registration: &wasm_bindgen::JsValue,
     ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
 }
 
@@ -24,16 +25,22 @@ pub(super) enum Source {
     File,
     #[cfg(target_family = "wasm")]
     Spotify,
+    #[cfg(target_family = "wasm")]
+    Apple,
 }
 
 #[cfg(target_family = "wasm")]
 enum Selection {
+    Assistant,
     Review(String),
     Automatic(Vec<String>),
 }
 
 #[cfg(target_family = "wasm")]
-async fn web_playlist(source: Source) -> Result<Option<Selection>, String> {
+async fn web_playlist(
+    source: Source,
+    owner: Option<bluefin_universal::protocol::Session>,
+) -> Result<Option<Selection>, String> {
     use std::{cell::RefCell, rc::Rc};
     use wasm_bindgen::closure::Closure;
     // Keep the tracks in Rust. JS receives only playlist names and counts and
@@ -81,12 +88,56 @@ async fn web_playlist(source: Source) -> Result<Option<Selection>, String> {
     );
     let picked = match source {
         Source::File => pick_music_playlist(parse.as_ref()).await,
-        Source::Spotify => pick_music_service_playlist("spotify", parse.as_ref()).await,
+        Source::Apple => {
+            pick_music_service_playlist("apple", parse.as_ref(), &wasm_bindgen::JsValue::UNDEFINED)
+                .await
+        }
+        Source::Spotify => {
+            // The library session stays in the authenticated transport. Pass
+            // only a public app identifier and registered return URL to JS.
+            let registration = wasm_bindgen_futures::future_to_promise(async move {
+                let Some(session) = owner else {
+                    return Ok(wasm_bindgen::JsValue::NULL);
+                };
+                let Ok(config) = bluefin_universal::protocol::request(
+                    &session.base,
+                    &session.token,
+                    "GET",
+                    "Bluefin/MusicServices/Configuration",
+                    &[],
+                    None,
+                )
+                .await
+                else {
+                    return Ok(wasm_bindgen::JsValue::NULL);
+                };
+                let spotify = &config["spotify"];
+                let (Some(id), Some(uri)) = (
+                    spotify["clientId"].as_str(),
+                    spotify["redirectUri"].as_str(),
+                ) else {
+                    return Ok(wasm_bindgen::JsValue::NULL);
+                };
+                if spotify["configured"] != true
+                    || id.len() != 32
+                    || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                    || uri.len() > 2048
+                {
+                    return Ok(wasm_bindgen::JsValue::NULL);
+                }
+                let public = serde_json::json!({"clientId":id,"redirectUri":uri});
+                Ok(wasm_bindgen::JsValue::from_str(&public.to_string()))
+            });
+            pick_music_service_playlist("spotify", parse.as_ref(), registration.as_ref()).await
+        }
     }
     .map_err(|_| "Could not open playlist importer.")?;
     let Some(selected) = picked.as_string() else {
         return Ok(None);
     };
+    if selected == "music-assistant" {
+        return Ok(Some(Selection::Assistant));
+    }
     let automatic = selected.trim_start().starts_with('{');
     let selections: Vec<(usize, String)> = if automatic {
         #[derive(serde::Deserialize)]
@@ -226,6 +277,10 @@ impl Bluefin {
                 .as_ref()
                 .or(self.on_device.session.as_ref())
                 .cloned();
+            #[cfg(target_family = "wasm")]
+            if matches!(_source, Source::Apple) {
+                self.bind_apple_account();
+            }
             #[cfg(not(target_family = "wasm"))]
             let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
                 files: true,
@@ -235,7 +290,7 @@ impl Bluefin {
             });
             cx.spawn(async move |this, cx| {
                 #[cfg(target_family = "wasm")]
-                let result = match web_playlist(_source).await {
+                let result = match web_playlist(_source, owner.clone()).await {
                     Ok(Some(text)) => Ok(text),
                     Ok(None) => return,
                     Err(error) => Err(error),
@@ -265,6 +320,8 @@ impl Bluefin {
                         return;
                     }
                     match result {
+                        #[cfg(target_family = "wasm")]
+                        Ok(Selection::Assistant) => app.open_assistant_picker(cx),
                         #[cfg(target_family = "wasm")]
                         Ok(Selection::Review(list)) => app.import_music_playlist(list, cx),
                         #[cfg(target_family = "wasm")]

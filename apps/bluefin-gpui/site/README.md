@@ -1014,7 +1014,8 @@ and the saved songs option can also be selected independently. Saved songs
 and favorites become private playlists, without changing account ratings.
 
 Bluefin searches the connected library by title, checks recording evidence,
-and preserves intentional repeats. The review list holds unresolved recordings
+and saves the first occurrence of each matched recording in an automatic import.
+Individual, manually reviewed playlists can retain repeated entries. The review list holds unresolved recordings
 in memory for this import. Select **Search** to check a title and artist in
 Music search. Request actions depend on the matched result and permissions.
 No request is submitted automatically. Switching accounts or clearing the
@@ -1027,24 +1028,32 @@ followed and editorial playlists are excluded. Collections exceeding 3,000
 entries are rejected without partial import. Sign-in defaults to importing
 the owned collections as one batch. Uncheck the automatic option to choose
 one collection. The batch is limited to 200 collections and 8 MiB. Only
-unambiguous library matches are saved. Repeated tracks retain their order.
-Music Assistant offers a separate opt-in for its personal playlists and
-favorites. Apple Music uses MusicKit to load library playlists on connection
-when the deployment is configured. Those entries stay account-bound and
-disappear on disconnect. There is no service
-playback or modification of the Spotify library.
+unambiguous library matches are saved. Bluefin does not modify Spotify.
 
-A Spotify developer app is required. The user can enter their own public Client
-ID in the dialog, or a deployment can set
-`globalThis.bluefinMusicSources = {spotifyClientId: 'PUBLIC_CLIENT_ID'}` before
-opening the importer. Register the exact same-origin `/music-auth` URL shown in
-the dialog in Spotify's dashboard. An optional `spotifyRedirectUri` may select
-another same-origin registered callback. App tier and account allowlisting can
-restrict access; no shared credentials are included in Bluefin. Never supply a
-client secret. Access tokens remain in dialog memory, refresh tokens are
-discarded, and provider tokens never enter Rust, persistent browser storage, or
-the Bluefin server. As required by Spotify's flow, a one-time authorization code
-arrives in the callback query, which the callback immediately removes.
+**Music → Add Music → Music Assistant** works with a separate server.
+Sign in using a built-in Music Assistant account or a profile token. Select
+**Connect and import** for playlists and favorites. Saved songs are optional.
+**Control speakers** and **Home Assistant** never start an import. The latter
+can check for an existing Music Assistant installation, operate available
+players and run explicitly confirmed scenes and scripts. The browser sends
+credentials only to the specified server and forgets them when the panel closes.
+The full Music Assistant view uses its own login and browser storage.
+
+The web client uses the signed-in library's Spotify registration at
+`Bluefin/MusicServices/Configuration` if its callback exactly matches
+`/music-auth` at the site origin. A deployment can also supply
+`globalThis.bluefinMusicSources = {spotifyClientId: 'PUBLIC_CLIENT_ID'}`.
+The personal app option is a fallback. Register the exact redirect URL
+in Spotify's dashboard. Account access depends on the app tier and allowlist.
+Never supply a client secret. Spotify tokens stay in dialog memory. The
+callback immediately removes the single-use authorization code from its URL.
+
+If a provider read fails, retry from the source. Once matching starts,
+**Retry unsaved playlists** reuses only failed collections for this session.
+Browser-local playlists and their index commit together in IndexedDB.
+On a fresh import Bluefin checks existing playlists again before saving.
+A changed playlist with a conflicting name requires manual review.
+Third-party servers without atomic creation may race concurrent clients.
 
 The callback uses BroadcastChannel with random state so that the site's
 strict opener isolation can remain on callback documents. A postMessage fallback
@@ -1055,10 +1064,11 @@ existing HTTPS connection policy permits Spotify's token and API endpoints.
 Spotify authorization adds no third-party scripts.
 
 Apple Music uses Apple's standalone, hosted MusicKit v3 SDK, loaded only after
-**Prepare Apple Music**. A prepared **Connect Apple Music** action must call
-`bluefinAppleMusicSource.authorize()` directly in its click gesture so Apple can
-open its own account login. Library descriptors feed Bluefin's existing library;
-no Apple metadata is imported into Rust storage or exported as playlist files.
+selecting Apple Music on a configured deployment. **Sign in with Apple Music**
+calls `bluefinAppleMusicSource.authorize()` in the click gesture. The importer
+reads the library playlists, including Favorite Songs where available, and saved
+songs. It passes recording metadata for matching and stores private playlists
+of Bluefin IDs. Browsing and subscription playback stay bound to MusicKit.
 The bridge's typed contract is in `site/apple-music.d.ts`. Its change event is
 `bluefin-apple-music-changed`; the library must remove Apple rows whenever
 `authorized` is false. Call `bind(accountKey)` when the active Bluefin account

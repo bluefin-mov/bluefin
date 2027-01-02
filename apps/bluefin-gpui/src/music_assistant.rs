@@ -81,6 +81,10 @@ impl Bluefin {
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     pub(super) fn open_music_assistant(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
+        self.open_assistant_picker(cx);
+    }
+
+    pub(super) fn open_assistant_picker(&mut self, cx: &mut Context<Self>) {
         self.searching = false;
         if attached::available() {
             cx.spawn(async move |this, cx| {

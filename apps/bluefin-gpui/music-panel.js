@@ -300,7 +300,7 @@ export async function authorizeSpotify(clientId, redirectUri, signal) {
   }
 }
 
-export function pickMusicServicePlaylist(provider, parse) {
+export function pickMusicServicePlaylist(provider, parse, registration) {
   if (document.getElementById('bf-music-picker')) return Promise.resolve(null)
   if (!['apple','spotify'].includes(provider)) return Promise.reject(Error('Choose a supported music service.'))
   const box=document.createElement('dialog'), controller=new AbortController()
@@ -316,36 +316,82 @@ export function pickMusicServicePlaylist(provider, parse) {
     #bf-music-picker input[data-all]{flex:none;width:22px;height:22px;min-height:0;margin:0;accent-color:#a5befc}
     #bf-music-picker footer{display:flex;gap:10px;margin-top:15px}#bf-music-picker footer button{flex:1}
     #bf-music-picker a{color:#c4cdff}#bf-music-picker button{cursor:pointer}#bf-music-picker button:disabled{opacity:.5;cursor:default}
+    #bf-music-picker [data-connect],#bf-music-picker [data-assistant]{width:100%;margin-top:10px}
+    #bf-music-picker [data-connect]{background:#c3cff7;color:#101728;font-weight:650}
+    #bf-music-picker summary{cursor:pointer;padding:12px 0}
     #bf-music-picker :focus-visible{outline:3px solid #c4cdff;outline-offset:2px}#bf-music-picker [hidden]{display:none!important}
   </style><form>
     <h2 id="bf-source-title"></h2><p data-intro></p>
-    <section data-setup><label>Spotify app Client ID<input name="client" autocomplete="off" spellcheck="false"></label>
+    <section data-setup><details data-settings hidden><summary>Use a personal Spotify app</summary>
+    <label>Spotify app Client ID<input name="client" autocomplete="off" spellcheck="false"></label>
     <p>Create your own Spotify developer app and register this exact redirect URI: <strong data-callback></strong>. Account access depends on Spotify's app tier and allowlist.</p>
-    <p><a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener noreferrer">Spotify developer dashboard</a></p>
+    <p><a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener noreferrer">Spotify developer dashboard</a></p></details>
     <label class="batch"><input type="checkbox" data-all checked> Automatically save all my playlists and Liked Songs to Bluefin</label>
     <button type="button" data-connect>Sign in to Spotify</button></section>
     <section data-choices hidden><label>Collection<select></select></label>
     <p><a data-source target="_blank" rel="noopener noreferrer">Open in Spotify</a></p>
     <label>Save as<input name="title" maxlength="200" autocomplete="off"></label></section>
     <p role="status" aria-live="polite"></p>
+    <button type="button" data-assistant>Import with Music Assistant</button>
     <footer><button type="button" data-cancel>Cancel</button><button type="button" data-file>Use a file</button><button type="submit" disabled>Match songs</button></footer>
   </form>`
   const $=selector => box.querySelector(selector)
   const client=$('[name=client]'), title=$('[name=title]'), select=$('select'), status=$('[role=status]')
   const connect=$('[data-connect]'), submit=$('[type=submit]'), setup=$('[data-setup]'), choices=$('[data-choices]')
-  const config=globalThis.bluefinMusicSources || {}
-  const callback=new URL(config.spotifyRedirectUri || '/music-auth',location.origin).href
-  client.value=typeof config.spotifyClientId === 'string' ? config.spotifyClientId : ''
+  const config=globalThis.bluefinMusicSources || {}, apple=provider==='apple'
+  const sdk=apple && globalThis.bluefinAppleMusicSource
+  const callback=new URL(!apple && config.spotifyRedirectUri || '/music-auth',location.origin).href
   $('[data-callback]').textContent=callback
   let token='', lists=[], generation=0, result=null, useFile=false, busy=false
-  $('#bf-source-title').textContent=provider === 'spotify' ? 'Import from Spotify' : 'Apple Music import'
-  $('[data-intro]').textContent=provider === 'spotify'
-    ? 'Read your own playlists or Liked Songs, then match them to your Bluefin library. Spotify is never modified. Song metadata is used to match tracks you already have. Review unmatched songs after import. Sign-in tokens stay in memory until this dialog closes.'
-    : 'Direct Apple Music sign-in is unavailable in this browser. You can use Apple Music in the native app or your own Music Assistant connection. To import an exported playlist, use Music on a Mac or PC to export XML or text, then choose Use a file.'
-  const configured=/^[A-Za-z0-9]{16,128}$/.test(client.value)
-  if (configured) for (const el of setup.querySelectorAll('p,label:not(.batch)')) el.hidden=true
-  if (provider === 'apple') { setup.hidden=true; submit.hidden=true }
-  status.textContent=provider === 'spotify' && configured ? '' : provider === 'spotify' ? 'Use a file for Spotify Account data without an app ID. Direct sign-in requires a registered app.' : 'Apple Music XML and text exports are supported.'
+  $('#bf-source-title').textContent=apple ? 'Apple Music import' : 'Import from Spotify'
+  $('[data-intro]').textContent=apple
+    ? 'Match your playlists and saved songs to your Bluefin library, including Favorite Songs when Apple provides it. Apple Music stays unchanged.'
+    : 'Match your own playlists and Liked Songs to your Bluefin library. Spotify stays unchanged. Review missing songs after import.'
+  submit.hidden=true
+  connect.disabled=true
+  async function prepare() {
+    if (apple) {
+      $('.batch').hidden=true
+      connect.textContent='Sign in with Apple Music'
+      status.textContent='Checking Apple Music…'
+      const state=sdk && (sdk.snapshot().prepared ? sdk.snapshot() : await sdk.prepare())
+      if (!box.open) return
+      if (!state?.prepared) {
+        connect.hidden=true
+        status.textContent='Direct Apple Music sign-in is unavailable here. You can import from a linked Music Assistant account.'
+        return
+      }
+      status.textContent=''
+      if (state.authorized) connect.textContent='Import from Apple Music'
+      connect.disabled=false
+      return
+    }
+    // A hosting application can supply a public ID. A connected library
+    // may only suggest one for Bluefin's exact built-in callback.
+    let configured=typeof config.spotifyClientId==='string' && /^[A-Za-z0-9]{16,128}$/.test(config.spotifyClientId)
+    if (configured) client.value=config.spotifyClientId
+    if (!configured && registration) {
+      status.textContent='Checking your library’s Spotify connection…'
+      let timer
+      try {
+        const raw=await Promise.race([registration,new Promise(resolve=>{timer=setTimeout(resolve,6000)})])
+        if (!box.open) return
+        const data=typeof raw==='string' && JSON.parse(raw)
+        if (typeof data?.clientId==='string' && /^[a-f0-9]{32}$/i.test(data.clientId) &&
+            data.redirectUri===location.origin+'/music-auth' && callback===data.redirectUri) {
+          client.value=data.clientId
+          configured=true
+        }
+      } catch {} finally { clearTimeout(timer) }
+    }
+    $('[data-settings]').hidden=!!configured
+    status.textContent=configured ? '' : 'Direct Spotify sign-in isn’t set up for this library. You can import from a linked Music Assistant account.'
+    client.oninput=()=>{
+      connect.disabled=!/^[A-Za-z0-9]{16,128}$/.test(client.value.trim())
+      if (!connect.disabled) status.textContent=''
+    }
+    client.oninput()
+  }
   const validTitle=() => title.value.trim() && [...title.value.trim()].length <= 200 && new TextEncoder().encode(title.value.trim()).length <= 256
   title.oninput=() => { submit.disabled=busy || !lists[select.selectedIndex] || !validTitle() }
   select.onchange=() => {
@@ -368,6 +414,39 @@ export function pickMusicServicePlaylist(provider, parse) {
   connect.onclick=async () => {
     if (busy) return
     busy=true; connect.disabled=true; submit.disabled=true
+    if (apple) {
+      try {
+        status.textContent='Connecting to Apple Music…'
+        if (!sdk.snapshot().authorized) await sdk.authorize()
+        if (!box.open) return
+        if (!sdk.snapshot().authorized) throw Error('Apple Music sign-in did not finish.')
+        const imports=[]
+        let total=0
+        status.textContent='Reading your Apple Music library…'
+        await sdk.importLibrary(controller.signal,list=>{
+          if (!box.open) throw Error('Canceled')
+          const bytes=new TextEncoder().encode(JSON.stringify(list))
+          total+=bytes.length
+          if (imports.length>=200 || total>8*1024*1024 || bytes.length>1000000)
+            throw Error('This library is too large for a single import.')
+          imports.push([stage(bytes,list),list.name])
+          status.textContent='Read '+imports.length+' Apple Music collections…'
+        })
+        if (!box.open) return
+        if (!imports.length) throw Error('No songs available.')
+        result=JSON.stringify({imports})
+        box.close()
+      } catch {
+        if (box.open) {
+          reset()
+          status.textContent='Apple Music import did not finish. Nothing was saved. Check your account and connection or try a smaller library.'
+        }
+      } finally {
+        busy=false
+        connect.disabled=false
+      }
+      return
+    }
     status.textContent='Complete Spotify sign-in in the popup…'
     try {
       const authorized=await authorizeSpotify(client.value.trim(),callback,controller.signal)
@@ -404,7 +483,7 @@ export function pickMusicServicePlaylist(provider, parse) {
       }
       select.replaceChildren()
       lists.forEach((list,i) => select.add(new Option(list.name,String(i))))
-      setup.hidden=true; choices.hidden=false
+      setup.hidden=true; choices.hidden=false; submit.hidden=false
       select.onchange()
       if (issue) status.textContent=issue
     } catch (error) {
@@ -425,6 +504,7 @@ export function pickMusicServicePlaylist(provider, parse) {
     }
     $('[data-cancel]').onclick=() => box.close()
     $('[data-file]').onclick=() => { useFile=true; box.close() }
+    $('[data-assistant]').onclick=() => { result='music-assistant'; box.close() }
     $('form').onsubmit=async event => {
       event.preventDefault()
       if (busy || !token || !validTitle() || !lists[select.selectedIndex]) return
@@ -448,5 +528,6 @@ export function pickMusicServicePlaylist(provider, parse) {
       }
     }
     document.body.append(box); box.showModal()
+    prepare().catch(()=>{ if (box.open) status.textContent='Could not connect to this service. Try Music Assistant or reopen this panel.' })
   })
 }

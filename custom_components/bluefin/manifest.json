@@ -1,0 +1,12 @@
+{
+  "domain": "bluefin",
+  "name": "Bluefin",
+  "codeowners": [],
+  "config_flow": true,
+  "documentation": "https://github.com/bluefin-mov/bluefin/blob/main/docs/HOME_ASSISTANT.md",
+  "integration_type": "service",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/bluefin-mov/bluefin/issues",
+  "requirements": [],
+  "version": "1.0.0"
+}

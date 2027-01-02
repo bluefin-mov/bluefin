@@ -4,11 +4,13 @@ Open **Music → Music Assistant** or choose **Music Assistant** in Sources. Con
 
 1. Enter the HTTPS address where you sign in to Music Assistant. On the web, allow local network access if your browser asks. Use a private network or VPN for a private server.
 2. Sign in to Music Assistant with your own account. On versions that support it, **Full Music Assistant** opens the server’s own interface inside Bluefin. A server or identity provider may require its own top-level browser window.
-3. In Music Assistant, open **Settings → Profile → Long-lived access tokens** and create a token for Bluefin. Paste it only into the masked profile token field. A Bluefin passkey and a Music Assistant token serve different accounts.
-4. Choose **Connect**, then pick a player to control. Check which speaker or group is selected before playing or replacing its queue.
-5. To bring a playlist into Bluefin, choose a static playlist and review the proposed matches. Only confirmed entries are saved to the signed-in Bluefin library. An unavailable or ambiguous recording can require review. Repeated entries keep their positions. A later edit to the original playlist does not change a saved copy.
+3. In the browser choose **Music → Add Music → Music Assistant**. Sign in with a Music Assistant username and password or choose **Use a profile token**. For token access, create a long-lived token under **Settings → Profile** in Music Assistant. Never enter a Spotify, Apple or other upstream password in Bluefin.
+4. Choose **Connect and import** for personal playlists and favorite songs. Optionally include saved songs. Clear both options to review an individual collection. To control a speaker instead, choose **Control speakers**. Native clients with their own connectors may require the profile token and individual import review.
+5. Under **Home Assistant**, check for an existing installation and operate the available media players. This is optional. Use the same server for direct imports. Bluefin does not install a second server or copy a Home Assistant credential into Music Assistant.
 
-To revoke access, delete the token in Music Assistant. Disconnect in Bluefin before changing servers or accounts. Renew expired tokens in Music Assistant.
+An interrupted provider read can be started again. During matching, **Retry unsaved playlists** reuses the failed collections while you stay signed in. Automatic imports keep the first occurrence of a matched song in each playlist. Matching keeps different editions distinct. Identical names and matched tracks in the same order count as one playlist. A different list with the same name stays untouched. For that conflict pick the individual playlist and rename the import.
+
+Closing the browser panel ends its connection. To revoke a saved token, delete it in the Music Assistant profile. For the other direction see [Add Bluefin to Music Assistant](MUSIC_ASSISTANT_PROVIDER.md) and [Bluefin for Home Assistant](HOME_ASSISTANT.md).
 
 ## What runs where
 

@@ -1,0 +1,44 @@
+{
+  "title": "Bluefin",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect Bluefin",
+        "description": "Use a non-administrator Bluefin account. Home Assistant stores a user session and shows this account’s player names and playback states.",
+        "data": {
+          "url": "Bluefin HTTPS server URL",
+          "username": "Username",
+          "password": "Password",
+          "controls": "Allow Home Assistant to control compatible players"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reconnect Bluefin",
+        "description": "Sign in again with the same Bluefin account.",
+        "data": {
+          "username": "Username",
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to connect to Bluefin. Check the server address, certificate and availability.",
+      "invalid_url": "Enter an HTTPS server URL without credentials, query or fragment.",
+      "invalid_auth": "Sign-in failed. Check your credentials and account permissions."
+    },
+    "abort": {
+      "already_configured": "This Bluefin account is already connected.",
+      "wrong_account": "Reconnect with the original Bluefin account.",
+      "reauth_successful": "Bluefin reconnected."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "controls": "Allow Home Assistant to control compatible players"
+        }
+      }
+    }
+  }
+}
