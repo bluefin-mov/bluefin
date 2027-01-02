@@ -8,6 +8,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.setup import async_setup_component
 
 from custom_components.bluefin.api import Unavailable, players, server_url
@@ -41,6 +42,8 @@ async def test_playback(hass, controls, caplog):
     token, password = uuid4().hex, uuid4().hex
     commands, events = [], []
     sockets = asyncio.Queue()
+    video = uuid4().hex
+    marker_calls = []
     player = {
         "Id": "abc",
         "DeviceId": "target",
@@ -62,6 +65,21 @@ async def test_playback(hass, controls, caplog):
                 {"User": {"Id": "u"}, "ServerId": "s", "AccessToken": token}
             )
         assert f'Token="{token}"' in auth
+        if request.path == "/MediaSegments/" + video:
+            assert request.query.get("includeSegmentTypes") == "Commercial"
+            marker_calls.append(True)
+            return web.json_response(
+                {
+                    "Items": [
+                        {
+                            "Type": "Commercial",
+                            "ItemId": video,
+                            "StartTicks": 10000000,
+                            "EndTicks": 30000000,
+                        }
+                    ]
+                }
+            )
         if request.path == "/Sessions":
             return web.json_response(rows)
         if request.path == "/socket":
@@ -120,6 +138,7 @@ async def test_playback(hass, controls, caplog):
             "password": password,
             "url": str(server.make_url("/")),
             "controls": controls,
+            "commercials": controls,
         }
 
         async def configure(data):
@@ -153,8 +172,12 @@ async def test_playback(hass, controls, caplog):
                 await asyncio.sleep(0.01)
             assert events[-1]["action"] == action
 
-        player["NowPlayingItem"] = {"Id": "item", "Name": "Private title"}
-        player["PlayState"] = {"CanSeek": True}
+        player["NowPlayingItem"] = {
+            "Id": video,
+            "Type": "Movie",
+            "Name": "Private title",
+        }
+        player["PlayState"] = {"CanSeek": True, "PositionTicks": 9999999}
         await send("started")
         await send("started")
         state = hass.states.get(entity)
@@ -171,12 +194,40 @@ async def test_playback(hass, controls, caplog):
                     blocking=True,
                 )
 
+            with pytest.raises(HomeAssistantError):
+                await command(
+                    "play_media",
+                    media_content_type="track",
+                    media_content_id="Private title",
+                )
+            player["UserId"] = "different"
+            with pytest.raises(HomeAssistantError):
+                await command("media_pause")
+            player["UserId"] = "u"
             await command("media_pause")
             await command("media_seek", seek_position=1.25)
             assert commands == [
                 ("/Sessions/abc/Playing/Pause", {}),
                 ("/Sessions/abc/Playing/Seek", {"seekPositionTicks": "12500000"}),
             ]
+            marker = "binary_sensor.bluefin_screen_commercial_break"
+            for ticks, expected in [
+                (9999999, "off"),
+                (10000000, "on"),
+                (29999999, "on"),
+                (30000000, "off"),
+                (15000000, "on"),
+            ]:
+                player["PlayState"]["PositionTicks"] = ticks
+                await send("started")
+                for _ in range(100):
+                    if hass.states.is_state(marker, expected):
+                        break
+                    await asyncio.sleep(0.01)
+                assert hass.states.get(marker).state == expected
+            assert marker_calls == [True]
+        else:
+            assert not marker_calls and not hass.states.async_all("binary_sensor")
         player["PlayState"]["IsPaused"] = True
         await send("paused")
         await asyncio.wait_for(triggered.wait(), 2)
@@ -185,6 +236,8 @@ async def test_playback(hass, controls, caplog):
         await send("resumed")
         player.pop("NowPlayingItem")
         await send("stopped")
+        if controls:
+            assert hass.states.is_state(marker, "off")
         assert events == [
             {"action": a, "player_id": state.attributes["player_id"]}
             for a in ("started", "paused", "resumed", "stopped")

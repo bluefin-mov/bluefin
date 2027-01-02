@@ -6,7 +6,11 @@ from uuid import uuid4
 
 import aiohttp
 import pytest
+from homeassistant.components.media_player.intent import async_setup_intents
 from homeassistant.core import callback
+from homeassistant.helpers import intent
+
+from custom_components.bluefin.api import DOMAIN
 
 
 @pytest.mark.skipif(
@@ -94,10 +98,10 @@ async def test_real_server(hass, tmp_path, unused_tcp_port):
                 await asyncio.sleep(0.25)
             async with http.ws_connect("/socket") as ws:
                 await http.post(
-                    "/Sessions/Capabilities?supportsMediaControl=true&playableMediaTypes=Video"
+                    "/Sessions/Capabilities?supportsMediaControl=true&playableMediaTypes=Video&supportedCommands=Mute,Unmute"
                 )
                 flow = await hass.config_entries.flow.async_init(
-                    "bluefin", context={"source": "user"}
+                    DOMAIN, context={"source": "user"}
                 )
                 result = await hass.config_entries.flow.async_configure(
                     flow["flow_id"],
@@ -106,6 +110,8 @@ async def test_real_server(hass, tmp_path, unused_tcp_port):
                         "username": "admin",
                         "password": password,
                         "controls": True,
+                        "search": True,
+                        "commercials": True,
                     },
                 )
                 await hass.async_block_till_done()
@@ -119,22 +125,76 @@ async def test_real_server(hass, tmp_path, unused_tcp_port):
                 hass.bus.async_listen("bluefin_playback", record)
                 await asyncio.sleep(0.5)
                 assert hass.states.get("media_player.bluefin_screen").state == "idle"
+                await async_setup_intents(hass)
+                await intent.async_handle(
+                    hass,
+                    "conversation",
+                    "HassMediaSearchAndPlay",
+                    {
+                        "name": {"value": "Bluefin Screen"},
+                        "search_query": {"value": items[0]["Name"]},
+                        "media_class": {"value": "movie"},
+                    },
+                )
+                while (frame := await ws.receive_json())["MessageType"] != "Play":
+                    pass
+                assert frame["Data"]["PlayCommand"] == "PlayNow"
+                assert frame["Data"]["ItemIds"] == [items[0]["Id"]]
+                # The voice blueprint uses the action directly for a room that
+                # may have needed waking before the search could run.
+                await hass.services.async_call(
+                    "media_player",
+                    "play_media",
+                    {
+                        "entity_id": "media_player.bluefin_screen",
+                        "media_content_id": items[0]["Name"],
+                        "media_content_type": "all",
+                    },
+                    blocking=True,
+                )
+                while (frame := await ws.receive_json())["MessageType"] != "Play":
+                    pass
+                assert frame["Data"]["ItemIds"] == [items[0]["Id"]]
                 body = {"ItemId": items[0]["Id"]}
                 await http.post("/Sessions/Playing", json=body)
                 assert await asyncio.wait_for(events.get(), 5) == "started"
-                await hass.services.async_call(
-                    "media_player",
-                    "media_pause",
-                    {"entity_id": "media_player.bluefin_screen"},
-                    blocking=True,
+                await intent.async_handle(
+                    hass,
+                    "conversation",
+                    "HassMediaPause",
+                    {"name": {"value": "Bluefin Screen"}},
                 )
                 while (frame := await ws.receive_json())["MessageType"] != "Playstate":
                     pass
                 assert frame["Data"]["Command"] == "Pause"
+                for mute in [True, False]:
+                    await hass.services.async_call(
+                        "media_player",
+                        "volume_mute",
+                        {
+                            "entity_id": "media_player.bluefin_screen",
+                            "is_volume_muted": mute,
+                        },
+                        blocking=True,
+                    )
+                    while (frame := await ws.receive_json())[
+                        "MessageType"
+                    ] != "GeneralCommand":
+                        pass
+                    assert frame["Data"]["Name"] == ("Mute" if mute else "Unmute")
                 await http.post(
                     "/Sessions/Playing/Progress", json={**body, "IsPaused": True}
                 )
                 assert await asyncio.wait_for(events.get(), 5) == "paused"
+                await intent.async_handle(
+                    hass,
+                    "conversation",
+                    "HassMediaUnpause",
+                    {"name": {"value": "Bluefin Screen"}},
+                )
+                while (frame := await ws.receive_json())["MessageType"] != "Playstate":
+                    pass
+                assert frame["Data"]["Command"] == "Unpause"
                 await http.post("/Sessions/Playing/Stopped", json=body)
                 assert await asyncio.wait_for(events.get(), 5) == "stopped"
                 await hass.config_entries.async_remove(entry.entry_id)

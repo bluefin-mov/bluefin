@@ -1,0 +1,98 @@
+blueprint:
+  name: Bluefin · Mute marked commercial breaks
+  domain: automation
+  description: >-
+    Pick a commercial sensor for this specific player, the player being watched,
+    and the TV, soundbar or receiver that actually produces audio. A trusted
+    external break sensor also works. Requires reported mute state and explicit
+    mute and unmute actions. Does not use microphone audio or volume heuristics.
+  input:
+    marker:
+      name: Commercial break sensor or dedicated break timer
+      selector:
+        entity:
+          filter:
+            - domain: binary_sensor
+            - domain: timer
+    player:
+      name: Playback device
+      selector:
+        entity:
+          filter:
+            - domain: media_player
+    output:
+      name: Audio output
+      selector:
+        entity:
+          filter:
+            - domain: media_player
+    only_when:
+      name: Optional room, app or input conditions
+      default: []
+      selector:
+        condition: {}
+    maximum:
+      name: Maximum mute duration in seconds if the end marker is lost
+      default: 240
+      selector:
+        number:
+          min: 10
+          max: 900
+          unit_of_measurement: s
+          mode: box
+mode: single
+max_exceeded: silent
+variables:
+  output: !input output
+  player: !input player
+  marker: !input marker
+  original_source: "{{ state_attr(output, 'source') }}"
+  original_app: "{{ state_attr(player, 'app_id') }}"
+  original_input: "{{ state_attr(player, 'source') }}"
+triggers:
+  - trigger: state
+    entity_id: !input marker
+    to: ["on", active]
+conditions:
+  - condition: and
+    conditions: !input only_when
+  - condition: template
+    value_template: >-
+      {{ trigger.from_state is not none and trigger.from_state.state in ['off', 'idle', 'unknown']
+         and is_state(player, 'playing') and has_value(output)
+         and not is_state(output, 'off')
+         and state_attr(output, 'is_volume_muted') is sameas false
+         and (state_attr(output, 'supported_features') | int(0) | bitwise_and(8)) != 0 }}
+actions:
+  - action: media_player.volume_mute
+    target:
+      entity_id: !input output
+    data:
+      is_volume_muted: true
+  - wait_template: "{{ state_attr(output, 'is_volume_muted') is sameas true }}"
+    timeout: "00:00:05"
+    continue_on_timeout: false
+  - wait_template: >-
+      {{ states(marker) not in ['on', 'active'] or not has_value(output)
+         or states(output) in ['off', 'standby']
+         or states(player) not in ['playing', 'paused', 'buffering']
+         or state_attr(output, 'is_volume_muted') is not sameas true
+         or state_attr(output, 'source') != original_source
+         or state_attr(player, 'source') != original_input
+         or state_attr(player, 'app_id') != original_app }}
+    timeout:
+      seconds: !input maximum
+    continue_on_timeout: true
+  - condition: template
+    value_template: >-
+      {{ has_value(output) and has_value(player) and not is_state(player, 'off')
+         and states(output) not in ['off', 'standby']
+         and state_attr(output, 'is_volume_muted') is sameas true
+         and state_attr(output, 'source') == original_source
+         and state_attr(player, 'source') == original_input
+         and state_attr(player, 'app_id') == original_app }}
+  - action: media_player.volume_mute
+    target:
+      entity_id: !input output
+    data:
+      is_volume_muted: false

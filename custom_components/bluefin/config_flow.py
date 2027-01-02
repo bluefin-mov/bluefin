@@ -59,13 +59,19 @@ class BluefinFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     await Client(http, data).logout()
                     return self.async_abort(reason="already_configured")
                 return self.async_create_entry(
-                    title="Bluefin", data=data, options={"controls": form["controls"]}
+                    title="Bluefin",
+                    data=data,
+                    options={
+                        k: form.get(k, False)
+                        for k in ("controls", "search", "commercials")
+                    },
                 )
 
         fields = {}
         if not entry:
             fields[vol.Required("url")] = str
-            fields[vol.Required("controls", default=False)] = bool
+            for key in ("controls", "search", "commercials"):
+                fields[vol.Required(key, default=False)] = bool
         fields[vol.Required("username")] = str
         fields[vol.Required("password")] = TextSelector(
             TextSelectorConfig(type=TextSelectorType.PASSWORD)
@@ -84,8 +90,9 @@ class BluefinOptions(config_entries.OptionsFlowWithReload):
             data_schema=vol.Schema(
                 {
                     vol.Required(
-                        "controls", default=self.config_entry.options["controls"]
+                        key, default=self.config_entry.options.get(key, False)
                     ): bool
+                    for key in ("controls", "search", "commercials")
                 }
             ),
         )

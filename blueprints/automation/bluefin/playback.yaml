@@ -1,0 +1,54 @@
+blueprint:
+  name: Bluefin · Room scenes from actual playback
+  domain: automation
+  description: >-
+    Control room lighting, blinds, inputs or other devices on confirmed player state
+    changes. Give each room its own automation. Reconnecting to an existing session
+    does not apply a scene.
+  input:
+    player:
+      name: Playback device
+      selector:
+        entity:
+          filter:
+            - domain: media_player
+    playing:
+      name: Playback started or resumed
+      default: []
+      selector:
+        action: {}
+    paused:
+      name: Playback paused
+      default: []
+      selector:
+        action: {}
+    stopped:
+      name: Playback stopped
+      default: []
+      selector:
+        action: {}
+mode: restart
+triggers:
+  - trigger: state
+    entity_id: !input player
+    from: [idle, paused, buffering]
+    to: playing
+    id: playing
+  - trigger: state
+    entity_id: !input player
+    from: playing
+    to: paused
+    id: paused
+  - trigger: state
+    entity_id: !input player
+    from: [playing, paused, buffering]
+    to: [idle, "off"]
+    id: stopped
+actions:
+  - choose:
+      - conditions: "{{ trigger.id == 'playing' }}"
+        sequence: !input playing
+      - conditions: "{{ trigger.id == 'paused' }}"
+        sequence: !input paused
+      - conditions: "{{ trigger.id == 'stopped' }}"
+        sequence: !input stopped

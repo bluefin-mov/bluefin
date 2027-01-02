@@ -9,7 +9,9 @@
           "url": "Bluefin HTTPS server URL",
           "username": "Username",
           "password": "Password",
-          "controls": "Allow Home Assistant to control compatible players"
+          "controls": "Allow Home Assistant to control compatible players",
+          "search": "Allow Assist to search this library by title (requires controls, titles can appear in traces)",
+          "commercials": "Provide commercial break sensors from Bluefin playback markers"
         }
       },
       "reauth_confirm": {
@@ -36,7 +38,9 @@
     "step": {
       "init": {
         "data": {
-          "controls": "Allow Home Assistant to control compatible players"
+          "controls": "Allow Home Assistant to control compatible players",
+          "search": "Allow Assist to search this library by title (requires controls, titles can appear in traces)",
+          "commercials": "Provide commercial break sensors from Bluefin playback markers"
         }
       }
     }

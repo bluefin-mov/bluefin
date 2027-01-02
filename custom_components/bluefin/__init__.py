@@ -18,7 +18,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .api import DOMAIN, MAX_BYTES, Client, InvalidAuth, Player, Unavailable, players
 
-PLATFORMS = [Platform.MEDIA_PLAYER]
+PLATFORMS = [Platform.MEDIA_PLAYER, Platform.BINARY_SENSOR]
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -31,12 +31,15 @@ class Playback(DataUpdateCoordinator[dict[str, Player]]):
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry):
         super().__init__(hass, _LOGGER, config_entry=entry, name=DOMAIN)
         self.entry = entry
+        self.segment_slots = asyncio.Semaphore(4)
         trace = aiohttp.TraceConfig()
         trace.on_request_redirect.append(_refuse_redirect)
         http = async_create_clientsession(
             hass, trace_configs=[trace], cookie_jar=aiohttp.DummyCookieJar()
         )
-        self.client = Client(http, entry.data)
+        self.client = Client(
+            http, entry.data, positions=entry.options.get("commercials", False)
+        )
 
     def player_id(self, session_id: str) -> str:
         return uuid5(UUID(int=0), f"{self.entry.unique_id}:{session_id}").hex
@@ -100,7 +103,13 @@ class Playback(DataUpdateCoordinator[dict[str, Player]]):
             if frame.get("MessageType") == "ForceKeepAlive":
                 await socket.send_json({"MessageType": "KeepAlive"})
             elif frame.get("MessageType") == "Sessions":
-                self.apply(players(frame.get("Data"), self.entry.data))
+                self.apply(
+                    players(
+                        frame.get("Data"),
+                        self.entry.data,
+                        positions=self.client.positions,
+                    )
+                )
 
     async def listen(self) -> None:
         """Rebaseline after a disconnect, backing off between attempts."""

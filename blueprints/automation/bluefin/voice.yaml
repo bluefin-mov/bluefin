@@ -1,0 +1,72 @@
+blueprint:
+  name: Bluefin · Play by voice in one room
+  domain: automation
+  description: >-
+    Pick one player, change the room name in the sentence and keep {title}.
+    Prepare the TV and input here. Use the playback blueprint for lights and
+    shades so a voice request alone cannot trigger them.
+  input:
+    player:
+      name: Bluefin player
+      selector:
+        entity:
+          filter:
+            - domain: media_player
+              integration: bluefin
+    sentence:
+      name: Assist sentence
+      default: "play {title} in [the] living room"
+      selector:
+        text: {}
+    kind:
+      name: What to play
+      default: all
+      selector:
+        select:
+          options:
+            - all
+            - track
+            - album
+            - artist
+            - playlist
+            - audiobook
+            - movie
+            - episode
+            - tvshow
+            - video
+            - recording
+            - channel
+    prepare:
+      name: Wake devices and select inputs first
+      default: []
+      selector:
+        action: {}
+mode: single
+max_exceeded: silent
+variables:
+  player: !input player
+triggers:
+  - trigger: conversation
+    command: !input sentence
+conditions:
+  - condition: template
+    value_template: "{{ trigger.slots.title | default('') | trim | length > 0 }}"
+actions:
+  - sequence: !input prepare
+  - wait_template: >-
+      {{ has_value(player) and state_attr(player, 'voice_ready') == true }}
+    timeout: "00:00:30"
+    continue_on_timeout: true
+  - if:
+      - condition: template
+        value_template: "{{ not wait.completed }}"
+    then:
+      - set_conversation_response: "The Bluefin player is not ready for voice control."
+      - stop: Player unavailable
+  - action: media_player.play_media
+    target:
+      entity_id: !input player
+    data:
+      media_content_type: !input kind
+      media_content_id: "{{ trigger.slots.title | trim }}"
+  - set_conversation_response: "I sent the request to Bluefin."

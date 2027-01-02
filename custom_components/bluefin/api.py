@@ -56,9 +56,16 @@ class Player:
     paused: bool
     remote: bool
     seekable: bool
+    kind: str | None
+    position: int | None
+    muted: bool | None
+    can_mute: bool
+    formats: frozenset[str]
 
 
-def players(rows: Any, config: Mapping[str, Any]) -> dict[str, Player]:
+def players(
+    rows: Any, config: Mapping[str, Any], *, positions: bool = False
+) -> dict[str, Player]:
     if not isinstance(rows, list):
         raise Unavailable
     result = {}
@@ -78,24 +85,44 @@ def players(rows: Any, config: Mapping[str, Any]) -> dict[str, Player]:
             item is not None and not isinstance(item, dict)
         ):
             raise Unavailable
+        if session_id in result:
+            raise Unavailable
+        ticks = state.get("PositionTicks") if positions else None
+        commands = row.get("SupportedCommands") or []
+        formats = row.get("PlayableMediaTypes") or []
+        if not isinstance(commands, list) or not isinstance(formats, list):
+            raise Unavailable
+        kind = item.get("Type") if item else None
         result[session_id] = Player(
             name=str(row.get("DeviceName") or "Player")[:64],
             item=identifier(item.get("Id")) if item is not None else None,
             paused=state.get("IsPaused") is True,
             remote=row.get("SupportsRemoteControl") is True,
             seekable=state.get("CanSeek") is True,
+            kind=kind if isinstance(kind, str) else None,
+            position=ticks if type(ticks) is int and 0 <= ticks < 2**63 else None,
+            muted=state.get("IsMuted") if type(state.get("IsMuted")) is bool else None,
+            can_mute="Mute" in commands and "Unmute" in commands,
+            formats=frozenset(x for x in formats if isinstance(x, str)),
         )
     return result
 
 
 class Client:
-    def __init__(self, http: aiohttp.ClientSession, config: Mapping[str, Any]):
+    def __init__(
+        self,
+        http: aiohttp.ClientSession,
+        config: Mapping[str, Any],
+        *,
+        positions: bool = False,
+    ):
+        self.positions = positions
         self.http = http
         self.config = config
         self.url = server_url(config["url"])
         identity = (
             'MediaBrowser Client="Bluefin Home Assistant", Device="Home Assistant", '
-            f'DeviceId="{identifier(config["device_id"])}", Version="1.0.0"'
+            f'DeviceId="{identifier(config["device_id"])}", Version="1.1.0"'
         )
         if token := config.get("access_token"):
             identity += f', Token="{identifier(token)}"'
@@ -114,7 +141,10 @@ class Client:
                     allow_redirects=False,
                 ) as response,
             ):
-                if response.status in (401, 403):
+                if response.status == 401 or (
+                    response.status == 403
+                    and path in {"/Users/AuthenticateByName", "/Sessions"}
+                ):
                     raise InvalidAuth
                 if response.status == 204:
                     return None
@@ -136,7 +166,9 @@ class Client:
             pass  # Removal must work even when the server is offline.
 
     async def snapshot(self) -> dict[str, Player]:
-        return players(await self.request("/Sessions"), self.config)
+        return players(
+            await self.request("/Sessions"), self.config, positions=self.positions
+        )
 
 
 async def login(http: aiohttp.ClientSession, form: Mapping[str, Any]) -> dict:

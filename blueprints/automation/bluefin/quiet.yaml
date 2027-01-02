@@ -1,0 +1,39 @@
+blueprint:
+  name: Bluefin · Timed commercial break by voice
+  domain: automation
+  description: >-
+    For sources with no ad markers, create a dedicated Timer helper and use it
+    in the mute automation as the commercial sensor. The sentence starts that
+    timer. Cancel the timer to end the break early.
+  input:
+    timer:
+      name: Commercial break timer
+      selector:
+        entity:
+          filter:
+            - domain: timer
+    sentence:
+      name: Assist sentence for this room
+      default: "quiet the living room for commercials"
+      selector:
+        text: {}
+    duration:
+      name: Break length in seconds
+      default: 120
+      selector:
+        number:
+          min: 10
+          max: 900
+          unit_of_measurement: s
+          mode: box
+mode: single
+triggers:
+  - trigger: conversation
+    command: !input sentence
+actions:
+  - action: timer.start
+    target:
+      entity_id: !input timer
+    data:
+      duration: !input duration
+  - set_conversation_response: "I started the break timer."
